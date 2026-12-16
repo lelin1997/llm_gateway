@@ -189,6 +189,8 @@ type Target struct {
 	EndpointURL            string `json:"endpoint_url"`
 	AllowPrivateAuthorized bool   `json:"allow_private_authorized,omitempty"`
 	CredentialRef          string `json:"credential_ref"`
+	AuthHeader             string `json:"auth_header,omitempty"`
+	AuthPrefix             string `json:"auth_prefix,omitempty"`
 }
 
 // UpstreamRequest is the provider-prepared native outbound request before signing.

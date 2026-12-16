@@ -41,6 +41,7 @@ const (
 	CodeInvalidRequest      ErrorCode = "INVALID_REQUEST"
 	CodeUpstreamError       ErrorCode = "UPSTREAM_ERROR"
 	CodeUpstreamTimeout     ErrorCode = "UPSTREAM_TIMEOUT"
+	CodeServiceUnavailable  ErrorCode = "SERVICE_UNAVAILABLE"
 	CodeSSRFBlocked         ErrorCode = "SSRF_BLOCKED"
 	CodeRequestCanceled     ErrorCode = "REQUEST_CANCELED"
 	CodeInternalError       ErrorCode = "INTERNAL_ERROR"
@@ -121,6 +122,8 @@ func DefaultHTTPStatus(code ErrorCode) int {
 		return http.StatusBadRequest
 	case CodeUpstreamTimeout:
 		return http.StatusGatewayTimeout
+	case CodeServiceUnavailable:
+		return http.StatusServiceUnavailable
 	case CodeUpstreamError:
 		return http.StatusBadGateway
 	case CodeRequestCanceled:

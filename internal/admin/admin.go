@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"llm-gateway/internal/config"
 	"llm-gateway/internal/core"
 	"llm-gateway/internal/kernel"
 )
@@ -486,12 +487,11 @@ func (h *Handler) handleAudit(w http.ResponseWriter, r *http.Request, id core.Id
 }
 
 func decodeBoundedConfig(r io.Reader) (kernel.GatewayConfig, error) {
-	var cfg kernel.GatewayConfig
-	dec := json.NewDecoder(io.LimitReader(r, 2<<20))
-	if err := dec.Decode(&cfg); err != nil {
+	raw, err := io.ReadAll(io.LimitReader(r, 2<<20))
+	if err != nil {
 		return kernel.GatewayConfig{}, err
 	}
-	return cfg, nil
+	return config.ParseGatewayConfig(raw)
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

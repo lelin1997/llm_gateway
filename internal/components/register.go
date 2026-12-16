@@ -16,6 +16,9 @@ func RegisterAll(reg *kernel.Registry) error {
 	if err := reg.Register(ModelRateLimitType, NewModelRateLimit, ModelRateLimitDescriptor()); err != nil {
 		return err
 	}
+	if err := reg.Register(QuotaGuardType, NewQuotaGuard, QuotaGuardDescriptor()); err != nil {
+		return err
+	}
 	if err := reg.Register(CacheMockType, NewCacheMock, CacheMockDescriptor()); err != nil {
 		return err
 	}

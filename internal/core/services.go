@@ -93,6 +93,43 @@ type AttemptLedger interface {
 	RecoverOnStartup(ctx context.Context) (int, error)
 }
 
+// QuotaReserveRequest specifies atomic limits checked & reserved before an upstream attempt.
+type QuotaReserveRequest struct {
+	LeaseID               string
+	TenantID              string
+	Model                 string
+	Channel               string
+	EstimatedTokens       int64
+	EstimatedCostMicroUSD int64
+	RPMLimit              int64
+	TPMLimit              int64
+	ConcurrencyLimit      int64
+	ChannelRPMLimit       int64
+	DailyBudgetMicroUSD   int64
+	LeaseTTL              time.Duration
+}
+
+// QuotaSettleRequest settles reserved tokens/cost and releases the concurrency lease idempotently.
+type QuotaSettleRequest struct {
+	LeaseID           string
+	TenantID          string
+	Model             string
+	Channel           string
+	ReservedTokens    int64
+	ActualTokens      int64
+	ReservedCostMicro int64
+	ActualCostMicro   int64
+	Uncertain         bool
+	ReservedAt        time.Time
+}
+
+// QuotaService provides atomic shared quota, TPM reserve/settle, concurrency leases, and budget control.
+type QuotaService interface {
+	Reserve(ctx context.Context, req QuotaReserveRequest) error
+	Settle(ctx context.Context, req QuotaSettleRequest) error
+	ReleaseLease(ctx context.Context, leaseID, tenantID, model string) error
+}
+
 // InMemoryCredentialStore is a thread-safe credential store for M0/testing.
 type InMemoryCredentialStore struct {
 	mu    sync.RWMutex

@@ -4,11 +4,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
-	"sync"
 	"sync/atomic"
 	"time"
 
 	"llm-gateway/internal/core"
+	"llm-gateway/internal/health"
 	"llm-gateway/internal/kernel"
 )
 
@@ -16,35 +16,34 @@ const RouterCatalogType = "router_catalog"
 
 // CatalogCandidate defines one model->channel->endpoint mapping entry.
 type CatalogCandidate struct {
-	Model            string  `json:"model"`
-	Channel          string  `json:"channel"`
-	Provider         string  `json:"provider"`
-	EndpointURL      string  `json:"endpoint_url"`
-	CredentialRef    string  `json:"credential_ref"`
-	AllowPrivate     bool    `json:"allow_private"`
-	Priority         int     `json:"priority"`          // lower is higher priority
-	Weight           int     `json:"weight"`            // >= 1
-	CostPer1KTokens  float64 `json:"cost_per_1k_tokens"`
+	Model           string  `json:"model"`
+	Channel         string  `json:"channel"`
+	Provider        string  `json:"provider"`
+	EndpointURL     string  `json:"endpoint_url"`
+	CredentialRef   string  `json:"credential_ref"`
+	AuthHeader      string  `json:"auth_header,omitempty"`
+	AuthPrefix      string  `json:"auth_prefix,omitempty"`
+	AllowPrivate    bool    `json:"allow_private"`
+	Priority        int     `json:"priority"` // lower is higher priority
+	Weight          int     `json:"weight"`   // >= 1
+	CostPer1KTokens float64 `json:"cost_per_1k_tokens"`
 }
 
-// RouterCatalog implements multi-model, multi-channel routing with priority, round_robin, weighted, lowest_cost, and passive health cooldown.
+// RouterCatalog implements multi-model, multi-channel routing with priority, round_robin, weighted, lowest_cost, and CircuitBreaker health tracking.
 type RouterCatalog struct {
 	id         string
 	strategy   string
-	cooldown   time.Duration
 	routes     map[string][]CatalogCandidate
 	rrCounter  atomic.Uint64
 	weightTick atomic.Uint64
-
-	healthMu    sync.RWMutex
-	cooldownMap map[string]time.Time
+	breaker    *health.CircuitBreaker
 }
 
 func RouterCatalogDescriptor() core.ComponentDescriptor {
 	return core.ComponentDescriptor{
 		Type:        RouterCatalogType,
-		Version:     "1.0.0",
-		Description: "Logical-model to channel/endpoint catalog router with priority, round_robin, weighted, and lowest_cost strategies",
+		Version:     "1.1.0",
+		Description: "Logical-model to channel/endpoint catalog router with priority, round_robin, weighted, lowest_cost, and circuit breaker",
 		Schema: core.ConfigSchema{
 			Fields: []core.FieldSchema{
 				{
@@ -60,7 +59,23 @@ func RouterCatalogDescriptor() core.ComponentDescriptor {
 					Default:     10,
 					Min:         core.PtrFloat64(1),
 					Max:         core.PtrFloat64(3600),
-					Description: "Passive unhealthy cooldown duration in seconds",
+					Description: "Circuit breaker open cooldown duration in seconds",
+				},
+				{
+					Name:        "failure_threshold",
+					Type:        core.FieldInt,
+					Default:     2,
+					Min:         core.PtrFloat64(1),
+					Max:         core.PtrFloat64(100),
+					Description: "Consecutive failures before opening circuit breaker",
+				},
+				{
+					Name:        "half_open_probes",
+					Type:        core.FieldInt,
+					Default:     1,
+					Min:         core.PtrFloat64(1),
+					Max:         core.PtrFloat64(10),
+					Description: "Concurrent probe requests allowed in half-open state",
 				},
 				{
 					Name:        "routes",
@@ -80,6 +95,15 @@ func NewRouterCatalog(id string, cfg map[string]any, _ kernel.ComponentDeps) (ke
 	if cooldownSec <= 0 {
 		cooldownSec = 10
 	}
+	failThresh, _ := cfg["failure_threshold"].(int)
+	if failThresh <= 0 {
+		failThresh = 2
+	}
+	halfOpenProbes, _ := cfg["half_open_probes"].(int)
+	if halfOpenProbes <= 0 {
+		halfOpenProbes = 1
+	}
+
 	rawRoutes, _ := cfg["routes"].(map[string]any)
 	routesBytes, err := json.Marshal(rawRoutes)
 	if err != nil {
@@ -111,11 +135,10 @@ func NewRouterCatalog(id string, cfg map[string]any, _ kernel.ComponentDeps) (ke
 	}
 
 	return &RouterCatalog{
-		id:          id,
-		strategy:    strategy,
-		cooldown:    time.Duration(cooldownSec) * time.Second,
-		routes:      routes,
-		cooldownMap: make(map[string]time.Time),
+		id:       id,
+		strategy: strategy,
+		routes:   routes,
+		breaker:  health.NewCircuitBreaker(failThresh, time.Duration(cooldownSec)*time.Second, halfOpenProbes),
 	}, nil
 }
 
@@ -150,16 +173,14 @@ func (rc *RouterCatalog) beforeAttempt(actx *kernel.AttemptContext) kernel.Actio
 		st["tried_channels"] = tried
 	}
 
-	// Filter by identity authorization and untried channels first.
 	var authorized []CatalogCandidate
 	var healthy []CatalogCandidate
-	now := time.Now()
 	for _, c := range candidates {
 		if !id.AllowsModel(c.Model) || !id.AllowsChannel(c.Channel) {
 			continue
 		}
 		authorized = append(authorized, c)
-		if !tried[c.Channel] && !rc.isCoolingDown(c.Channel, now) {
+		if !tried[c.Channel] && rc.breaker.Allow(c.Channel) {
 			healthy = append(healthy, c)
 		}
 	}
@@ -170,14 +191,14 @@ func (rc *RouterCatalog) beforeAttempt(actx *kernel.AttemptContext) kernel.Actio
 
 	pool := healthy
 	if len(pool) == 0 {
-		// Fall back to any untried authorized candidate (even if cooling down), then all authorized.
+		// Fall back to already-tried channels only if their circuit is not Open (allows retrying a single-channel route).
 		for _, c := range authorized {
-			if !tried[c.Channel] {
+			if rc.breaker.State(c.Channel) != health.StateOpen {
 				pool = append(pool, c)
 			}
 		}
 		if len(pool) == 0 {
-			pool = authorized
+			return kernel.Reject(core.NewError(core.CodeServiceUnavailable, core.SourceComponent, "all upstream channels exhausted or circuit open", true))
 		}
 	}
 
@@ -192,6 +213,8 @@ func (rc *RouterCatalog) beforeAttempt(actx *kernel.AttemptContext) kernel.Actio
 		EndpointURL:            chosen.EndpointURL,
 		AllowPrivateAuthorized: chosen.AllowPrivate,
 		CredentialRef:          chosen.CredentialRef,
+		AuthHeader:             chosen.AuthHeader,
+		AuthPrefix:             chosen.AuthPrefix,
 	}
 	if err := actx.SetTarget(target); err != nil {
 		return kernel.Reject(err)
@@ -250,28 +273,14 @@ func (rc *RouterCatalog) onAttemptEnd(actx *kernel.AttemptContext) kernel.Action
 		return kernel.Continue()
 	}
 	if actx.Outcome() == core.AttemptSuccess {
-		rc.healthMu.Lock()
-		delete(rc.cooldownMap, target.Channel)
-		rc.healthMu.Unlock()
+		rc.breaker.RecordSuccess(target.Channel)
 		return kernel.Continue()
 	}
 
 	err := actx.Error()
 	if err != nil && err.Retryable {
-		rc.healthMu.Lock()
-		rc.cooldownMap[target.Channel] = time.Now().Add(rc.cooldown)
-		rc.healthMu.Unlock()
+		rc.breaker.RecordFailure(target.Channel)
 		return kernel.SuggestRetry("retryable upstream error; catalog router suggests fallback")
 	}
 	return kernel.Continue()
-}
-
-func (rc *RouterCatalog) isCoolingDown(channel string, now time.Time) bool {
-	rc.healthMu.RLock()
-	until, ok := rc.cooldownMap[channel]
-	rc.healthMu.RUnlock()
-	if !ok {
-		return false
-	}
-	return now.Before(until)
 }

@@ -43,6 +43,7 @@ type Registrar interface {
 type ComponentDeps struct {
 	Metrics core.MetricsSink
 	Audit   core.AuditSink
+	Quota   core.QuotaService
 }
 
 // Component is implemented by every governance module.

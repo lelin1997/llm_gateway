@@ -164,7 +164,12 @@ func (t *SafeTransport) Dispatch(ctx context.Context, sealed *SealedRequest, ori
 		if err != nil {
 			return nil, core.NewError(core.CodeAuthFailed, core.SourceKernel, "failed to resolve upstream credential", false).WithCause(err)
 		}
-		httpReq.Header.Set("Authorization", "Bearer "+secret)
+		hdr := sealed.snapshot.Target.AuthHeader
+		if hdr == "" {
+			httpReq.Header.Set("Authorization", "Bearer "+secret)
+		} else {
+			httpReq.Header.Set(hdr, sealed.snapshot.Target.AuthPrefix+secret)
+		}
 	}
 
 	resp, err := t.client.Do(httpReq)
@@ -201,9 +206,10 @@ func (t *SafeTransport) checkRedirect(req *http.Request, via []*http.Request) er
 	if err := validateTargetHost(ctx, req.URL.Hostname(), isPrivateAllowed(ctx)); err != nil {
 		return err
 	}
-	// Never forward Authorization credentials to a redirected host.
+	// Never forward Authorization or API-key credentials to a redirected host.
 	if len(via) > 0 && req.URL.Host != via[0].URL.Host {
 		req.Header.Del("Authorization")
+		req.Header.Del("x-api-key")
 	}
 	return nil
 }
