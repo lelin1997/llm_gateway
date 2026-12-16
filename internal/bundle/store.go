@@ -58,6 +58,9 @@ type PackageRecord struct {
 	InstalledAt      *time.Time     `json:"installed_at,omitempty"`
 	InstalledBy      string         `json:"installed_by,omitempty"`
 	LastError        string         `json:"last_error,omitempty"`
+	// DefaultConfig is an optional instance config template validated against JSONSchema; used as the
+	// starting point when mounting new instances. It never contains secrets (only x-secret-ref names).
+	DefaultConfig map[string]any `json:"default_config,omitempty"`
 }
 
 func PackageKey(id, version string) string {
@@ -181,6 +184,31 @@ func (s *Store) List() []PackageRecord {
 		return out[i].ID < out[j].ID
 	})
 	return out
+}
+
+// SetDefaultConfig validates cfg against the package JSON Schema and stores it as the mounting template.
+// A nil/empty cfg clears the template.
+func (s *Store) SetDefaultConfig(id, version string, cfg map[string]any) (PackageRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := PackageKey(id, version)
+	rec, ok := s.packages[key]
+	if !ok {
+		return PackageRecord{}, fmt.Errorf("package %s not found", key)
+	}
+	if len(cfg) == 0 {
+		rec.DefaultConfig = nil
+	} else {
+		if _, err := core.ValidateAndApplyJSONSchema(rec.JSONSchema, cfg); err != nil {
+			return PackageRecord{}, fmt.Errorf("default config invalid: %w", err)
+		}
+		rec.DefaultConfig = cfg
+	}
+	s.packages[key] = rec
+	if err := s.saveIndexLocked(); err != nil {
+		return PackageRecord{}, err
+	}
+	return rec, nil
 }
 
 func (s *Store) Get(id, version string) (PackageRecord, bool) {

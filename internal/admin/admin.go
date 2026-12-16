@@ -273,6 +273,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.handlePackagesInstall(w, r, id)
 	case "/api/v1/packages/uninstall":
 		h.handlePackagesUninstall(w, r, id)
+	case "/api/v1/packages/default-config":
+		h.handlePackagesDefaultConfig(w, r, id)
 	case "/api/v1/workers":
 		h.handleWorkersList(w, r)
 	case "/api/v1/resources":
@@ -1393,6 +1395,42 @@ func (h *Handler) handlePackagesInstall(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"installed": true, "package": rec})
+}
+
+func (h *Handler) handlePackagesDefaultConfig(w http.ResponseWriter, r *http.Request, id core.Identity) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+		return
+	}
+	if id.Role != core.RolePlatformAdmin {
+		writeJSONError(w, http.StatusForbidden, "FORBIDDEN", "only platform_admin may set package default config")
+		return
+	}
+	if h.bundles == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, string(core.CodeServiceUnavailable), "bundle store not configured")
+		return
+	}
+	var req struct {
+		ID      string         `json:"id"`
+		Version string         `json:"version"`
+		Config  map[string]any `json:"config"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 256*1024)).Decode(&req); err != nil || req.ID == "" || req.Version == "" {
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), "id and version are required")
+		return
+	}
+	rec, err := h.bundles.SetDefaultConfig(req.ID, req.Version, req.Config)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), err.Error())
+		return
+	}
+	if h.audit != nil {
+		h.audit.Record(r.Context(), core.AuditEvent{
+			Timestamp: time.Now().UTC(), TenantID: id.TenantID, APIKeyID: id.APIKeyID,
+			EventType: "package_default_config", Outcome: "ok", Metadata: map[string]string{"package": rec.ID + "@" + rec.Version},
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"updated": true, "package": rec})
 }
 
 func (h *Handler) handlePackagesUninstall(w http.ResponseWriter, r *http.Request, id core.Identity) {

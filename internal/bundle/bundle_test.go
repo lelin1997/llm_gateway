@@ -343,3 +343,62 @@ func TestUnseenZIPComponentUploadApproveInstallTwoInstancesAndOrderA12_01(t *tes
 		t.Fatalf("expected DescribeChains to expose real H02 HookOrder, got %s", string(descJSON))
 	}
 }
+
+func TestPackageDefaultConfigValidatePersistAndClear(t *testing.T) {
+	reg := kernel.NewRegistry()
+	_ = components.RegisterAll(reg)
+	metrics := core.NewInMemoryMetrics()
+	audit := core.NewInMemoryAudit()
+	creds := core.NewInMemoryCredentialStore(nil)
+	tr := transport.NewSafeTransport(creds, transport.Config{})
+	sup, err := worker.NewSupervisor(t.TempDir(), worker.ServiceDeps{Metrics: metrics, Audit: audit, AuxClient: tr})
+	if err != nil {
+		t.Fatalf("NewSupervisor: %v", err)
+	}
+	defer sup.Shutdown()
+
+	dir := filepath.Join(t.TempDir(), "bundles")
+	store, err := bundle.NewStore(dir, reg, sup)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	binBytes := compileExampleBinary(t, "./examples/components/echo_guard", "-X main.componentVersion=1.0.0")
+	mRaw, _ := os.ReadFile(filepath.Join("..", "..", "examples", "components", "echo_guard", "manifest.yaml"))
+	var m bundle.Manifest
+	_ = yaml.Unmarshal(mRaw, &m)
+	m.Platform = runtime.GOOS + "/" + runtime.GOARCH
+	sRaw, _ := os.ReadFile(filepath.Join("..", "..", "examples", "components", "echo_guard", "config.schema.json"))
+	rec, err := store.UploadZIP(buildValidZip(t, m, string(sRaw), binBytes, nil), "padmin")
+	if err != nil {
+		t.Fatalf("UploadZIP: %v", err)
+	}
+
+	if _, err := store.SetDefaultConfig(rec.ID, rec.Version, map[string]any{"mode": "bogus"}); err == nil {
+		t.Fatalf("expected enum-violating default config to be rejected")
+	}
+	if got, _ := store.Get(rec.ID, rec.Version); len(got.DefaultConfig) != 0 {
+		t.Fatalf("rejected default config must not be stored, got %v", got.DefaultConfig)
+	}
+	if _, err := store.SetDefaultConfig(rec.ID, rec.Version, map[string]any{"mode": "audit", "threshold": 0.5}); err != nil {
+		t.Fatalf("valid default config rejected: %v", err)
+	}
+	if _, err := store.SetDefaultConfig("nope", "9.9.9", map[string]any{}); err == nil {
+		t.Fatalf("expected unknown package error")
+	}
+
+	reloaded, err := bundle.NewStore(dir, reg, sup)
+	if err != nil {
+		t.Fatalf("reload store: %v", err)
+	}
+	got, ok := reloaded.Get(rec.ID, rec.Version)
+	if !ok || got.DefaultConfig["mode"] != "audit" {
+		t.Fatalf("default config not persisted across reload: ok=%v cfg=%v", ok, got.DefaultConfig)
+	}
+
+	if _, err := reloaded.SetDefaultConfig(rec.ID, rec.Version, nil); err != nil {
+		t.Fatalf("clear: %v", err)
+	}
+	if got, _ := reloaded.Get(rec.ID, rec.Version); len(got.DefaultConfig) != 0 {
+		t.Fatalf("expected cleared, got %v", got.DefaultConfig)
+	}
+}

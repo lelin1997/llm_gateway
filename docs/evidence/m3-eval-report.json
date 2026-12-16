@@ -1,6 +1,6 @@
 {
   "suite_name": "auto_model_rule_baseline",
-  "generated_at": "2026-12-16T08:46:07.438636Z",
+  "generated_at": "2026-12-16T09:26:27.340802Z",
   "total": 10,
   "passed": 10,
   "failed": 0,
@@ -12,7 +12,7 @@
       "passed": true,
       "status": 200,
       "selected_model": "gpt-4o-mini",
-      "latency_ms": 1.813,
+      "latency_ms": 2.017,
       "hook_trace": [
         {
           "hook": "H02",
@@ -77,7 +77,7 @@
       "passed": true,
       "status": 200,
       "selected_model": "gpt-4o-mini",
-      "latency_ms": 0.702,
+      "latency_ms": 0.764,
       "hook_trace": [
         {
           "hook": "H02",
@@ -142,7 +142,7 @@
       "passed": true,
       "status": 200,
       "selected_model": "claude-3-5-sonnet",
-      "latency_ms": 0.624,
+      "latency_ms": 0.672,
       "hook_trace": [
         {
           "hook": "H02",
@@ -207,7 +207,7 @@
       "passed": true,
       "status": 200,
       "selected_model": "claude-3-5-sonnet",
-      "latency_ms": 0.656,
+      "latency_ms": 0.621,
       "hook_trace": [
         {
           "hook": "H02",
@@ -272,7 +272,7 @@
       "passed": true,
       "status": 200,
       "selected_model": "claude-3-5-sonnet",
-      "latency_ms": 0.767,
+      "latency_ms": 0.708,
       "hook_trace": [
         {
           "hook": "H02",
@@ -337,7 +337,7 @@
       "passed": true,
       "status": 200,
       "selected_model": "gpt-4o",
-      "latency_ms": 0.759,
+      "latency_ms": 0.749,
       "hook_trace": [
         {
           "hook": "H02",
@@ -402,7 +402,7 @@
       "passed": true,
       "status": 200,
       "selected_model": "gpt-4o",
-      "latency_ms": 0.742,
+      "latency_ms": 0.725,
       "hook_trace": [
         {
           "hook": "H02",
@@ -467,7 +467,7 @@
       "passed": true,
       "status": 200,
       "selected_model": "gpt-4o-mini",
-      "latency_ms": 0.597,
+      "latency_ms": 0.644,
       "hook_trace": [
         {
           "hook": "H02",
@@ -532,7 +532,7 @@
       "passed": true,
       "status": 200,
       "selected_model": "gpt-4o-mini",
-      "latency_ms": 0.72,
+      "latency_ms": 0.761,
       "hook_trace": [
         {
           "hook": "H02",
@@ -597,7 +597,7 @@
       "passed": true,
       "status": 200,
       "selected_model": "gpt-4o",
-      "latency_ms": 0.562,
+      "latency_ms": 0.547,
       "hook_trace": [
         {
           "hook": "H02",
