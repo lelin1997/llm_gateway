@@ -1,0 +1,598 @@
+package kernel
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"net/http"
+	"strings"
+	"sync"
+
+	"llm-gateway/internal/core"
+)
+
+// RequestContext holds isolated per-request state, immutable trusted metadata, and revision stamps.
+type RequestContext struct {
+	mu              sync.RWMutex
+	ctx             context.Context
+	cancelFn        context.CancelCauseFunc
+	requestID       string
+	snapshotVersion string
+	pipelineID      string
+	identity        core.Identity
+
+	currentHook core.HookID
+
+	reqHeaders http.Header
+	logicalReq *core.LogicalRequest
+
+	contentRevision       int64
+	nativeContentRevision int64
+	approvedContentRev    int64
+	approvedNativeRev     int64
+	approvedPolicyVersion string
+	approvedContentHash   string
+
+	compState map[string]map[string]any
+
+	hookTrace []HookExecutionRecord
+	finalErr  *core.GatewayError
+	usage     core.Usage
+}
+
+// HookExecutionRecord captures actual Hook invocations for observability and tests.
+type HookExecutionRecord struct {
+	Hook         core.HookID `json:"hook"`
+	InstanceID   string      `json:"instance_id"`
+	Action       ActionKind  `json:"action"`
+	AttemptIndex int         `json:"attempt_index,omitempty"`
+}
+
+func newRequestContext(ctx context.Context, reqID, snapVersion, pipelineID string, id core.Identity, headers http.Header) *RequestContext {
+	cctx, cancel := context.WithCancelCause(ctx)
+	return &RequestContext{
+		ctx:             cctx,
+		cancelFn:        cancel,
+		requestID:       reqID,
+		snapshotVersion: snapVersion,
+		pipelineID:      pipelineID,
+		identity:        id.Clone(),
+		reqHeaders:      headers.Clone(),
+		compState:       make(map[string]map[string]any),
+	}
+}
+
+func (r *RequestContext) Context() context.Context {
+	return r.ctx
+}
+
+func (r *RequestContext) RequestID() string {
+	return r.requestID
+}
+
+func (r *RequestContext) SnapshotVersion() string {
+	return r.snapshotVersion
+}
+
+func (r *RequestContext) PipelineID() string {
+	return r.pipelineID
+}
+
+// Identity returns a deep copy of the trusted bound identity (immutable).
+func (r *RequestContext) Identity() core.Identity {
+	return r.identity.Clone()
+}
+
+func (r *RequestContext) CurrentHook() core.HookID {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.currentHook
+}
+
+func (r *RequestContext) setCurrentHook(h core.HookID) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.currentHook = h
+}
+
+// Cancel triggers cooperative cancellation for the entire request.
+func (r *RequestContext) Cancel(reason string) {
+	if r.cancelFn != nil {
+		r.cancelFn(core.NewError(core.CodeRequestCanceled, core.SourceKernel, reason, false).WithRequestID(r.requestID))
+	}
+}
+
+// RequestHeaders returns a sanitized copy of client request headers (credentials stripped).
+func (r *RequestContext) RequestHeaders() http.Header {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return core.RedactHeaders(r.reqHeaders)
+}
+
+// SetRequestHeader modifies non-sensitive headers strictly during H01.
+func (r *RequestContext) SetRequestHeader(key, val string) *core.GatewayError {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.currentHook != core.H01OnRequestHeaders {
+		return core.NewError(core.CodeIllegalAction, core.SourceKernel, "request headers may only be modified in H01", false).WithRequestID(r.requestID)
+	}
+	if isImmutableRequestHeader(key) {
+		return core.NewError(core.CodeImmutableField, core.SourceKernel, "cannot modify immutable authentication/routing header", false).WithRequestID(r.requestID)
+	}
+	r.reqHeaders.Set(key, val)
+	return nil
+}
+
+// DelRequestHeader deletes non-sensitive headers strictly during H01.
+func (r *RequestContext) DelRequestHeader(key string) *core.GatewayError {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.currentHook != core.H01OnRequestHeaders {
+		return core.NewError(core.CodeIllegalAction, core.SourceKernel, "request headers may only be modified in H01", false).WithRequestID(r.requestID)
+	}
+	if isImmutableRequestHeader(key) {
+		return core.NewError(core.CodeImmutableField, core.SourceKernel, "cannot delete immutable authentication/routing header", false).WithRequestID(r.requestID)
+	}
+	r.reqHeaders.Del(key)
+	return nil
+}
+
+func isImmutableRequestHeader(key string) bool {
+	lk := strings.ToLower(strings.TrimSpace(key))
+	switch lk {
+	case "authorization", "x-api-key", "proxy-authorization", "x-gateway-pipeline", "x-gateway-entrypoint", "x-gateway-model", "host":
+		return true
+	}
+	return false
+}
+
+// LogicalRequest returns a deep copy of the parsed logical request.
+func (r *RequestContext) LogicalRequest() *core.LogicalRequest {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.logicalReq.Clone()
+}
+
+func (r *RequestContext) setLogicalRequestInitial(req *core.LogicalRequest) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.logicalReq = req.Clone()
+	r.contentRevision++
+}
+
+// SetLogicalRequest updates the logical request in H02 and invalidates prior content approvals.
+func (r *RequestContext) SetLogicalRequest(req *core.LogicalRequest) *core.GatewayError {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.currentHook != core.H02OnRequestReady {
+		return core.NewError(core.CodeIllegalAction, core.SourceKernel, "logical request may only be modified in H02", false).WithRequestID(r.requestID)
+	}
+	if req == nil {
+		return core.NewError(core.CodeInvalidRequest, core.SourceComponent, "cannot set nil logical request", false).WithRequestID(r.requestID)
+	}
+	r.logicalReq = req.Clone()
+	r.contentRevision++
+	// Invalidate previous content guard approval whenever logical content changes.
+	r.approvedContentRev = 0
+	r.approvedPolicyVersion = ""
+	r.approvedContentHash = ""
+	return nil
+}
+
+// TryMutateIdentity rejects any attempt to alter immutable identity fields.
+func (r *RequestContext) TryMutateIdentity(_ core.Identity) *core.GatewayError {
+	return core.NewError(core.CodeImmutableField, core.SourceKernel, "trusted identity is immutable", false).WithRequestID(r.requestID)
+}
+
+// TryMutateSnapshotVersion rejects any attempt to alter immutable snapshot version.
+func (r *RequestContext) TryMutateSnapshotVersion(_ string) *core.GatewayError {
+	return core.NewError(core.CodeImmutableField, core.SourceKernel, "snapshot version is immutable for active request", false).WithRequestID(r.requestID)
+}
+
+// ApproveContent stamps mandatory guard approval bound to current revisions and policy version.
+func (r *RequestContext) ApproveContent(policyVersion, digest string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.approvedContentRev = r.contentRevision
+	r.approvedNativeRev = r.nativeContentRevision
+	r.approvedPolicyVersion = policyVersion
+	r.approvedContentHash = digest
+}
+
+// IsContentApproved verifies whether mandatory guard approval matches current content & native revisions and policy version.
+func (r *RequestContext) IsContentApproved(policyVersion, expectedDigest string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.approvedPolicyVersion == "" || r.approvedPolicyVersion != policyVersion {
+		return false
+	}
+	if r.approvedContentRev != r.contentRevision || r.approvedNativeRev != r.nativeContentRevision {
+		return false
+	}
+	if expectedDigest != "" && r.approvedContentHash != expectedDigest {
+		return false
+	}
+	return true
+}
+
+func (r *RequestContext) bumpNativeContentRevision() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.nativeContentRevision++
+	r.approvedNativeRev = -1
+	r.approvedPolicyVersion = ""
+}
+
+// ComponentState returns an isolated per-instance state map inside this request.
+func (r *RequestContext) ComponentState(instanceID string) map[string]any {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	st, ok := r.compState[instanceID]
+	if !ok {
+		st = make(map[string]any)
+		r.compState[instanceID] = st
+	}
+	return st
+}
+
+func (r *RequestContext) recordHook(rec HookExecutionRecord) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.hookTrace = append(r.hookTrace, rec)
+}
+
+// HookTrace returns a copy of all hook invocations recorded for this request.
+func (r *RequestContext) HookTrace() []HookExecutionRecord {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return append([]HookExecutionRecord(nil), r.hookTrace...)
+}
+
+func (r *RequestContext) setFinalError(err *core.GatewayError) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.finalErr = err
+}
+
+func (r *RequestContext) FinalError() *core.GatewayError {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.finalErr
+}
+
+func (r *RequestContext) addUsage(u core.Usage) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.usage.PromptTokens += u.PromptTokens
+	r.usage.CompletionTokens += u.CompletionTokens
+	r.usage.TotalTokens += u.TotalTokens
+	r.usage.CachedTokens += u.CachedTokens
+	if u.Estimated {
+		r.usage.Estimated = true
+	}
+	if u.Unknown {
+		r.usage.Unknown = true
+	}
+}
+
+func (r *RequestContext) Usage() core.Usage {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.usage
+}
+
+// AttemptContext holds isolated state for a single upstream attempt.
+type AttemptContext struct {
+	mu           sync.RWMutex
+	req          *RequestContext
+	attemptIndex int
+
+	targetSet          bool
+	target             core.Target
+	targetRevision     int64
+	authorizedRev      int64
+	quotaReservedRev   int64
+
+	nativeReq          *core.UpstreamRequest
+	upstreamHeaders    http.Header
+	outcome            core.AttemptOutcome
+	attemptErr         *core.GatewayError
+	sentToWire         bool
+	retrySuggested     bool
+	retryReason        string
+	attemptUsage       core.Usage
+}
+
+func newAttemptContext(req *RequestContext, idx int) *AttemptContext {
+	return &AttemptContext{
+		req:          req,
+		attemptIndex: idx,
+		outcome:      core.AttemptNotSent,
+	}
+}
+
+func (a *AttemptContext) Request() *RequestContext {
+	return a.req
+}
+
+func (a *AttemptContext) AttemptIndex() int {
+	return a.attemptIndex
+}
+
+func (a *AttemptContext) Target() (core.Target, bool) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.target, a.targetSet
+}
+
+// SetTarget selects or switches the upstream target in H03 and invalidates old target auth/quota approvals.
+func (a *AttemptContext) SetTarget(t core.Target) *core.GatewayError {
+	if a.req.CurrentHook() != core.H03BeforeUpstreamAttempt {
+		return core.NewError(core.CodeIllegalAction, core.SourceKernel, "target may only be set in H03", false).WithRequestID(a.req.RequestID())
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.target = t
+	a.targetSet = true
+	a.targetRevision++
+	a.authorizedRev = 0
+	a.quotaReservedRev = 0
+	return nil
+}
+
+// MarkTargetAuthorized records that target authorization succeeded for the current targetRevision.
+func (a *AttemptContext) MarkTargetAuthorized() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.authorizedRev = a.targetRevision
+}
+
+// MarkQuotaReserved records that quota reservation succeeded for the current targetRevision.
+func (a *AttemptContext) MarkQuotaReserved() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.quotaReservedRev = a.targetRevision
+}
+
+func (a *AttemptContext) IsTargetApproved() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.targetSet && a.targetRevision > 0 && a.authorizedRev == a.targetRevision && a.quotaReservedRev == a.targetRevision
+}
+
+func (a *AttemptContext) setNativeRequest(u *core.UpstreamRequest) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.nativeReq = u
+}
+
+// NativeRequest returns a copy of the provider-prepared native request (available in H11).
+func (a *AttemptContext) NativeRequest() (*core.UpstreamRequest, *core.GatewayError) {
+	if a.req.CurrentHook() != core.H11OnUpstreamRequestReady {
+		return nil, core.NewError(core.CodeIllegalAction, core.SourceKernel, "native request is only accessible in H11", false).WithRequestID(a.req.RequestID())
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.nativeReq.Clone(), nil
+}
+
+// nativeRequestInternal exposes the internal reference to Kernel/Transport seal verification.
+func (a *AttemptContext) nativeRequestInternal() *core.UpstreamRequest {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.nativeReq
+}
+
+// SetNativeBody updates the native body strictly in H11 and forces content guard re-verification.
+func (a *AttemptContext) SetNativeBody(body []byte) *core.GatewayError {
+	if a.req.CurrentHook() != core.H11OnUpstreamRequestReady {
+		return core.NewError(core.CodeIllegalAction, core.SourceKernel, "native body may only be modified in H11", false).WithRequestID(a.req.RequestID())
+	}
+	a.mu.Lock()
+	if a.nativeReq == nil {
+		a.mu.Unlock()
+		return core.NewError(core.CodeInvalidRequest, core.SourceKernel, "native request not prepared", false).WithRequestID(a.req.RequestID())
+	}
+	a.nativeReq.Body = append([]byte(nil), body...)
+	a.mu.Unlock()
+	a.req.bumpNativeContentRevision()
+	return nil
+}
+
+// SetNativeHeader updates a non-sensitive native header strictly in H11.
+func (a *AttemptContext) SetNativeHeader(key, val string) *core.GatewayError {
+	if a.req.CurrentHook() != core.H11OnUpstreamRequestReady {
+		return core.NewError(core.CodeIllegalAction, core.SourceKernel, "native headers may only be modified in H11", false).WithRequestID(a.req.RequestID())
+	}
+	lk := strings.ToLower(strings.TrimSpace(key))
+	if lk == "authorization" || lk == "host" || lk == "x-api-key" {
+		return core.NewError(core.CodeImmutableField, core.SourceKernel, "cannot modify protected credential or host header in H11", false).WithRequestID(a.req.RequestID())
+	}
+	a.mu.Lock()
+	if a.nativeReq == nil {
+		a.mu.Unlock()
+		return core.NewError(core.CodeInvalidRequest, core.SourceKernel, "native request not prepared", false).WithRequestID(a.req.RequestID())
+	}
+	if a.nativeReq.Headers == nil {
+		a.nativeReq.Headers = make(http.Header)
+	}
+	a.nativeReq.Headers.Set(key, val)
+	a.mu.Unlock()
+	return nil
+}
+
+// TrySetNativeTarget rejects changing URL or Target in H11.
+func (a *AttemptContext) TrySetNativeTarget(_ string) *core.GatewayError {
+	return core.NewError(core.CodeImmutableField, core.SourceKernel, "cannot switch upstream target or URL in H11", false).WithRequestID(a.req.RequestID())
+}
+
+func (a *AttemptContext) setUpstreamHeaders(h http.Header) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.upstreamHeaders = h.Clone()
+}
+
+func (a *AttemptContext) UpstreamHeaders() http.Header {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return core.RedactHeaders(a.upstreamHeaders)
+}
+
+func (a *AttemptContext) Outcome() core.AttemptOutcome {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.outcome
+}
+
+func (a *AttemptContext) setOutcome(o core.AttemptOutcome, err *core.GatewayError) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.outcome = o
+	a.attemptErr = err
+}
+
+func (a *AttemptContext) Error() *core.GatewayError {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.attemptErr
+}
+
+func (a *AttemptContext) markSentToWire() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.sentToWire = true
+}
+
+func (a *AttemptContext) SentToWire() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.sentToWire
+}
+
+func (a *AttemptContext) SetAttemptUsage(u core.Usage) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.attemptUsage = u
+}
+
+func (a *AttemptContext) AttemptUsage() core.Usage {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.attemptUsage
+}
+
+// NativeDigest computes SHA-256 of the current native request body for content guard verification.
+func (a *AttemptContext) NativeBodyDigest() string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.nativeReq == nil {
+		return ""
+	}
+	sum := sha256.Sum256(a.nativeReq.Body)
+	return hex.EncodeToString(sum[:])
+}
+
+// StreamContext holds isolated per-response-stream state.
+type StreamContext struct {
+	mu              sync.RWMutex
+	req             *RequestContext
+	committed       bool
+	statusCode      int
+	respHeaders     http.Header
+	compState       map[string]map[string]any
+	maxBufferEvents int
+	maxBufferBytes  int
+}
+
+func newStreamContext(req *RequestContext, status int, headers http.Header, maxBufEvents, maxBufBytes int) *StreamContext {
+	if headers == nil {
+		headers = make(http.Header)
+	}
+	if maxBufEvents <= 0 {
+		maxBufEvents = 256
+	}
+	if maxBufBytes <= 0 {
+		maxBufBytes = 2 << 20
+	}
+	return &StreamContext{
+		req:             req,
+		statusCode:      status,
+		respHeaders:     headers.Clone(),
+		compState:       make(map[string]map[string]any),
+		maxBufferEvents: maxBufEvents,
+		maxBufferBytes:  maxBufBytes,
+	}
+}
+
+func (s *StreamContext) Request() *RequestContext {
+	return s.req
+}
+
+func (s *StreamContext) Committed() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.committed
+}
+
+func (s *StreamContext) markCommitted() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.committed = true
+}
+
+func (s *StreamContext) ResponseStatus() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.statusCode
+}
+
+func (s *StreamContext) SetResponseStatus(code int) *core.GatewayError {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.committed {
+		return core.NewError(core.CodePostCommitMutation, core.SourceKernel, "cannot change response status after headers committed", false).WithRequestID(s.req.RequestID())
+	}
+	if s.req.CurrentHook() != core.H07OnResponseHeaders {
+		return core.NewError(core.CodeIllegalAction, core.SourceKernel, "response status may only be changed in H07", false).WithRequestID(s.req.RequestID())
+	}
+	s.statusCode = code
+	return nil
+}
+
+func (s *StreamContext) ResponseHeaders() http.Header {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.respHeaders.Clone()
+}
+
+func (s *StreamContext) SetResponseHeader(key, val string) *core.GatewayError {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.committed {
+		return core.NewError(core.CodePostCommitMutation, core.SourceKernel, "cannot modify response header after commit", false).WithRequestID(s.req.RequestID())
+	}
+	if s.req.CurrentHook() != core.H07OnResponseHeaders {
+		return core.NewError(core.CodeIllegalAction, core.SourceKernel, "response headers may only be modified in H07", false).WithRequestID(s.req.RequestID())
+	}
+	s.respHeaders.Set(key, val)
+	return nil
+}
+
+func (s *StreamContext) ComponentState(instanceID string) map[string]any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.compState[instanceID]
+	if !ok {
+		st = make(map[string]any)
+		s.compState[instanceID] = st
+	}
+	return st
+}
+
+func (s *StreamContext) MaxBufferEvents() int {
+	return s.maxBufferEvents
+}
+
+func (s *StreamContext) MaxBufferBytes() int {
+	return s.maxBufferBytes
+}

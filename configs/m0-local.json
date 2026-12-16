@@ -1,0 +1,100 @@
+{
+  "version": "m0-v1",
+  "policy_version": "v1",
+  "max_body_bytes": 1048576,
+  "max_attempts": 2,
+  "mandatory_components": ["mandatory_guard"],
+  "tenants": [
+    {
+      "id": "tenant-demo",
+      "default_pipeline_id": "pipe-default",
+      "allowed_pipelines": ["pipe-default"],
+      "allowed_models": ["gpt-mock", "*"],
+      "allowed_channels": ["mock-primary", "mock-fallback"]
+    }
+  ],
+  "api_keys": [
+    {
+      "id": "key-demo",
+      "tenant_id": "tenant-demo",
+      "subject_id": "user-demo",
+      "role": "caller",
+      "key_sha256": "3a9049c62b74d338ebcabad13065aa0a5435e1efdba0176c9c17a5bfa1fac5ff",
+      "revoked": false
+    }
+  ],
+  "pipelines": [
+    {
+      "id": "pipe-default",
+      "components": [
+        {
+          "id": "guard-1",
+          "type": "mandatory_guard",
+          "config": {
+            "policy_version": "v1",
+            "blocked_patterns": ["BLOCK_ME"]
+          }
+        },
+        {
+          "id": "cache-1",
+          "type": "cache_mock",
+          "config": {
+            "hit_prefix": "CACHE_HIT:",
+            "cached_content": "cached-response-ok"
+          }
+        },
+        {
+          "id": "cost-1",
+          "type": "request_cost_predictor",
+          "config": {
+            "price_per_1k_input_tokens": 0.002,
+            "price_per_1k_output_tokens": 0.006,
+            "max_estimated_cost_usd": 1.0,
+            "default_output_tokens": 256
+          }
+        },
+        {
+          "id": "router-1",
+          "type": "router_basic",
+          "config": {
+            "model": "gpt-mock",
+            "channel": "mock-primary",
+            "provider": "mock-openai",
+            "endpoint_url": "MOCK_UPSTREAM",
+            "credential_ref": "mock-upstream-key",
+            "allow_private": true
+          }
+        },
+        {
+          "id": "ratelimit-1",
+          "type": "model_ratelimit",
+          "config": {
+            "max_requests": 1000
+          }
+        },
+        {
+          "id": "buf-a",
+          "type": "sse_buffer_filter",
+          "config": {
+            "buffer_size": 2,
+            "split_factor": 1,
+            "tag": "A"
+          }
+        },
+        {
+          "id": "buf-b",
+          "type": "sse_buffer_filter",
+          "config": {
+            "buffer_size": 2,
+            "split_factor": 1,
+            "tag": "B"
+          }
+        },
+        {
+          "id": "audit-1",
+          "type": "telemetry_audit"
+        }
+      ]
+    }
+  ]
+}

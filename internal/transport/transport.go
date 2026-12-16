@@ -1,0 +1,344 @@
+package transport
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"strings"
+	"time"
+
+	"llm-gateway/internal/core"
+)
+
+type ctxKey string
+
+const allowPrivateCtxKey ctxKey = "allow_private_authorized"
+
+// ContextWithAllowPrivate marks whether the Kernel explicitly authorized a private endpoint for this target.
+func ContextWithAllowPrivate(ctx context.Context, allow bool) context.Context {
+	return context.WithValue(ctx, allowPrivateCtxKey, allow)
+}
+
+func isPrivateAllowed(ctx context.Context) bool {
+	v, _ := ctx.Value(allowPrivateCtxKey).(bool)
+	return v
+}
+
+// Config configures SafeTransport timeouts and limits.
+type Config struct {
+	ConnectTimeout   time.Duration
+	TTFBTimeout      time.Duration
+	IdleTimeout      time.Duration
+	MaxResponseBytes int64
+}
+
+// SealedRequest is an immutable snapshot of an UpstreamRequest approved after H11 & PreDispatch checks.
+type SealedRequest struct {
+	snapshot       *core.UpstreamRequest
+	approvedDigest string
+}
+
+// ApprovedDigest returns the cryptographic digest computed at Seal time.
+func (s *SealedRequest) ApprovedDigest() string {
+	if s == nil {
+		return ""
+	}
+	return s.approvedDigest
+}
+
+// SafeTransport enforces SSRF protection, redirect validation, post-H11 tamper detection, and credential injection.
+type SafeTransport struct {
+	client *http.Client
+	creds  core.CredentialStore
+	cfg    Config
+}
+
+// NewSafeTransport creates a controlled outbound HTTP transport.
+func NewSafeTransport(creds core.CredentialStore, cfg Config) *SafeTransport {
+	if cfg.ConnectTimeout <= 0 {
+		cfg.ConnectTimeout = 5 * time.Second
+	}
+	if cfg.TTFBTimeout <= 0 {
+		cfg.TTFBTimeout = 30 * time.Second
+	}
+	if cfg.IdleTimeout <= 0 {
+		cfg.IdleTimeout = 60 * time.Second
+	}
+	if cfg.MaxResponseBytes <= 0 {
+		cfg.MaxResponseBytes = 16 << 20
+	}
+
+	dialer := &net.Dialer{
+		Timeout:   cfg.ConnectTimeout,
+		KeepAlive: 30 * time.Second,
+	}
+
+	rt := &http.Transport{
+		Proxy:                 nil, // Never silently bypass SSRF policy via ambient proxy env vars.
+		MaxIdleConns:          128,
+		IdleConnTimeout:       cfg.IdleTimeout,
+		ResponseHeaderTimeout: cfg.TTFBTimeout,
+		TLSHandshakeTimeout:   cfg.ConnectTimeout,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return ssrfSafeDialContext(ctx, dialer, network, addr)
+		},
+	}
+
+	st := &SafeTransport{
+		creds: creds,
+		cfg:   cfg,
+	}
+	st.client = &http.Client{
+		Transport: rt,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return st.checkRedirect(req, via)
+		},
+	}
+	return st
+}
+
+// CloseIdleConnections closes any idle keep-alive connections held by the underlying http.Transport.
+func (t *SafeTransport) CloseIdleConnections() {
+	if t != nil && t.client != nil {
+		t.client.CloseIdleConnections()
+	}
+}
+
+// Seal freezes an approved UpstreamRequest immediately before Dispatch.
+func (t *SafeTransport) Seal(req *core.UpstreamRequest) (*SealedRequest, error) {
+	if req == nil {
+		return nil, core.NewError(core.CodeInvalidRequest, core.SourceKernel, "cannot seal nil upstream request", false)
+	}
+	parsed, err := url.Parse(req.URL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return nil, core.NewError(core.CodeInvalidRequest, core.SourceKernel, "invalid upstream URL scheme or host", false)
+	}
+	cp := req.Clone()
+	return &SealedRequest{
+		snapshot:       cp,
+		approvedDigest: cp.Digest(),
+	}, nil
+}
+
+// Dispatch verifies zero tampering since Seal, injects the trusted credential, and sends the request.
+func (t *SafeTransport) Dispatch(ctx context.Context, sealed *SealedRequest, originalRef *core.UpstreamRequest) (*http.Response, error) {
+	if sealed == nil || sealed.snapshot == nil {
+		return nil, core.NewError(core.CodeInvalidRequest, core.SourceKernel, "missing sealed request", false)
+	}
+	if sealed.snapshot.Digest() != sealed.approvedDigest {
+		return nil, core.NewError(core.CodeTamperDetected, core.SourceKernel, "sealed upstream request integrity mismatch", false)
+	}
+	if originalRef != nil && originalRef.Digest() != sealed.approvedDigest {
+		return nil, core.NewError(core.CodeTamperDetected, core.SourceKernel, "upstream request modified after H11/seal", false)
+	}
+
+	// Pre-validate URL host/IP before opening TCP socket for crisp SSRF error classification.
+	allowPrivate := sealed.snapshot.Target.AllowPrivateAuthorized
+	parsed, err := url.Parse(sealed.snapshot.URL)
+	if err != nil {
+		return nil, core.NewError(core.CodeInvalidRequest, core.SourceKernel, "invalid sealed URL", false)
+	}
+	if err := validateTargetHost(ctx, parsed.Hostname(), allowPrivate); err != nil {
+		return nil, err
+	}
+
+	reqCtx := ContextWithAllowPrivate(ctx, allowPrivate)
+	httpReq, err := http.NewRequestWithContext(reqCtx, sealed.snapshot.Method, sealed.snapshot.URL, bytes.NewReader(sealed.snapshot.Body))
+	if err != nil {
+		return nil, core.NewError(core.CodeInvalidRequest, core.SourceKernel, "failed to construct outbound request", false).WithCause(err)
+	}
+	httpReq.Header = sealed.snapshot.Headers.Clone()
+
+	// Trusted credential injection happens strictly here, never into originalRef or Component state.
+	if ref := sealed.snapshot.Target.CredentialRef; ref != "" {
+		if t.creds == nil {
+			return nil, core.NewError(core.CodeAuthFailed, core.SourceKernel, "credential store unavailable", false)
+		}
+		secret, err := t.creds.Resolve(ref)
+		if err != nil {
+			return nil, core.NewError(core.CodeAuthFailed, core.SourceKernel, "failed to resolve upstream credential", false).WithCause(err)
+		}
+		httpReq.Header.Set("Authorization", "Bearer "+secret)
+	}
+
+	resp, err := t.client.Do(httpReq)
+	if err != nil {
+		var gwErr *core.GatewayError
+		if errors.As(err, &gwErr) {
+			return nil, gwErr
+		}
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return nil, core.NewError(core.CodeRequestCanceled, core.SourceClient, "request canceled during upstream dispatch", false).WithCause(err)
+		}
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) || isTimeoutErr(err) {
+			return nil, core.NewError(core.CodeUpstreamTimeout, core.SourceUpstream, "upstream request timed out", true).WithCause(err)
+		}
+		return nil, core.NewError(core.CodeUpstreamError, core.SourceUpstream, "upstream transport failure", true).WithCause(err)
+	}
+
+	// Bound response body size via LimitedReader wrapper when non-streaming or safety cap.
+	resp.Body = &limitedReadCloser{
+		rc:    resp.Body,
+		limit: t.cfg.MaxResponseBytes,
+	}
+	return resp, nil
+}
+
+func (t *SafeTransport) checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 3 {
+		return core.NewError(core.CodeSSRFBlocked, core.SourceKernel, "too many upstream redirects", false)
+	}
+	if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+		return core.NewError(core.CodeSSRFBlocked, core.SourceKernel, "redirect to disallowed scheme blocked", false)
+	}
+	ctx := req.Context()
+	if err := validateTargetHost(ctx, req.URL.Hostname(), isPrivateAllowed(ctx)); err != nil {
+		return err
+	}
+	// Never forward Authorization credentials to a redirected host.
+	if len(via) > 0 && req.URL.Host != via[0].URL.Host {
+		req.Header.Del("Authorization")
+	}
+	return nil
+}
+
+func ssrfSafeDialContext(ctx context.Context, dialer *net.Dialer, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, core.NewError(core.CodeSSRFBlocked, core.SourceKernel, "invalid upstream host:port", false).WithCause(err)
+	}
+	allowPrivate := isPrivateAllowed(ctx)
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, core.NewError(core.CodeUpstreamError, core.SourceUpstream, fmt.Sprintf("DNS lookup failed for %q", host), true).WithCause(err)
+	}
+	if len(ips) == 0 {
+		return nil, core.NewError(core.CodeUpstreamError, core.SourceUpstream, "DNS resolved zero addresses", true)
+	}
+	var allowedIPs []net.IPAddr
+	for _, ipAddr := range ips {
+		ip, ok := netip.AddrFromSlice(ipAddr.IP)
+		if !ok {
+			continue
+		}
+		ip = ip.Unmap()
+		if isBlockedIP(ip, allowPrivate) {
+			return nil, core.NewError(core.CodeSSRFBlocked, core.SourceKernel, fmt.Sprintf("SSRF blocked target IP %s", ip.String()), false)
+		}
+		allowedIPs = append(allowedIPs, ipAddr)
+	}
+	if len(allowedIPs) == 0 {
+		return nil, core.NewError(core.CodeSSRFBlocked, core.SourceKernel, "no permitted IP addresses for target", false)
+	}
+	// Dial the validated literal IP directly to prevent DNS rebinding TOCTOU.
+	dialAddr := net.JoinHostPort(allowedIPs[0].IP.String(), port)
+	return dialer.DialContext(ctx, network, dialAddr)
+}
+
+func validateTargetHost(ctx context.Context, hostname string, allowPrivate bool) error {
+	if hostname == "" {
+		return core.NewError(core.CodeSSRFBlocked, core.SourceKernel, "empty target hostname", false)
+	}
+	if ip, err := netip.ParseAddr(hostname); err == nil {
+		if isBlockedIP(ip.Unmap(), allowPrivate) {
+			return core.NewError(core.CodeSSRFBlocked, core.SourceKernel, fmt.Sprintf("SSRF blocked target IP %s", ip.String()), false)
+		}
+		return nil
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, hostname)
+	if err != nil {
+		return core.NewError(core.CodeUpstreamError, core.SourceUpstream, fmt.Sprintf("DNS resolution failed for %q", hostname), true).WithCause(err)
+	}
+	for _, ipAddr := range ips {
+		ip, ok := netip.AddrFromSlice(ipAddr.IP)
+		if !ok {
+			continue
+		}
+		if isBlockedIP(ip.Unmap(), allowPrivate) {
+			return core.NewError(core.CodeSSRFBlocked, core.SourceKernel, fmt.Sprintf("SSRF blocked resolved IP %s", ip.String()), false)
+		}
+	}
+	return nil
+}
+
+func isBlockedIP(ip netip.Addr, allowPrivate bool) bool {
+	if !ip.IsValid() || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalMulticast() || ip.IsLinkLocalUnicast() {
+		return true
+	}
+	if ip.IsLoopback() || ip.IsPrivate() {
+		return !allowPrivate
+	}
+	// Block CGNAT 100.64.0.0/10 unless private authorized.
+	cgnat := netip.MustParsePrefix("100.64.0.0/10")
+	if cgnat.Contains(ip) {
+		return !allowPrivate
+	}
+	return false
+}
+
+func isTimeoutErr(err error) bool {
+	type netTimeout interface {
+		Timeout() bool
+	}
+	var nt netTimeout
+	return errors.As(err, &nt) && nt.Timeout()
+}
+
+type limitedReadCloser struct {
+	rc    io.ReadCloser
+	limit int64
+	read  int64
+}
+
+func (l *limitedReadCloser) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if l.read >= l.limit {
+		var extra [1]byte
+		en, err := l.rc.Read(extra[:])
+		if en > 0 {
+			return 0, core.NewError(core.CodeBodyTooLarge, core.SourceUpstream, "upstream response exceeded max limit", false)
+		}
+		if err != nil {
+			return 0, err
+		}
+		return 0, io.EOF
+	}
+	maxRead := int64(len(p))
+	if l.read+maxRead > l.limit {
+		maxRead = l.limit - l.read
+	}
+	n, err := l.rc.Read(p[:maxRead])
+	l.read += int64(n)
+	return n, err
+}
+
+func (l *limitedReadCloser) Close() error {
+	return l.rc.Close()
+}
+
+// ReadBoundedBody reads an HTTP body up to maxBytes, returning CodeBodyTooLarge if exceeded.
+func ReadBoundedBody(r io.Reader, maxBytes int64) ([]byte, error) {
+	if r == nil {
+		return nil, nil
+	}
+	lr := io.LimitReader(r, maxBytes+1)
+	b, err := io.ReadAll(lr)
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > maxBytes {
+		return nil, core.NewError(core.CodeBodyTooLarge, core.SourceClient, "request body exceeds maximum allowed size", false)
+	}
+	if strings.Contains(string(b), "\x00") {
+		return nil, core.NewError(core.CodeInvalidRequest, core.SourceClient, "request body contains null bytes", false)
+	}
+	return b, nil
+}
