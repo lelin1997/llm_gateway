@@ -22,6 +22,8 @@ type GatewayConfig struct {
 	MaxBodyBytes        int64                              `json:"max_body_bytes"`
 	MaxAttempts         int                                `json:"max_attempts"`
 	MandatoryComponents []string                           `json:"mandatory_components"`
+	DefaultPipelineID   string                             `json:"default_pipeline_id,omitempty"`
+	UserGroups          []UserGroupConfig                  `json:"user_groups,omitempty"`
 	Tenants             []TenantConfig                     `json:"tenants"`
 	APIKeys             []APIKeyConfig                     `json:"api_keys"`
 	ComponentInstances  map[string]ComponentInstanceConfig `json:"component_instances,omitempty"`
@@ -38,6 +40,17 @@ type TenantConfig struct {
 	AllowedChannels   []string `json:"allowed_channels"`
 }
 
+type UserGroupConfig struct {
+	ID                string   `json:"id"`
+	Name              string   `json:"name,omitempty"`
+	TenantID          string   `json:"tenant_id,omitempty"`
+	Description       string   `json:"description,omitempty"`
+	DefaultPipelineID string   `json:"default_pipeline_id,omitempty"`
+	AllowedPipelines  []string `json:"allowed_pipelines,omitempty"`
+	AllowedModels     []string `json:"allowed_models,omitempty"`
+	AllowedChannels   []string `json:"allowed_channels,omitempty"`
+}
+
 type APIKeyConfig struct {
 	ID                string    `json:"id"`
 	TenantID          string    `json:"tenant_id"`
@@ -45,6 +58,7 @@ type APIKeyConfig struct {
 	Role              core.Role `json:"role"`
 	KeySHA256         string    `json:"key_sha256"`
 	Revoked           bool      `json:"revoked"`
+	GroupIDs          []string  `json:"group_ids,omitempty"`
 	DefaultPipelineID string    `json:"default_pipeline_id,omitempty"`
 	AllowedPipelines  []string  `json:"allowed_pipelines,omitempty"`
 	AllowedModels     []string  `json:"allowed_models,omitempty"`
@@ -193,6 +207,8 @@ type Snapshot struct {
 	MaxBodyBytes        int64
 	MaxAttempts         int
 	MandatoryComponents []string
+	DefaultPipelineID   string
+	UserGroups          map[string]UserGroupConfig
 	Tenants             map[string]TenantConfig
 	KeysBySHA256        map[string]APIKeyConfig
 	Pipelines           map[string]*CompiledPipeline
@@ -280,6 +296,8 @@ func CompileSnapshot(cfg GatewayConfig, reg *Registry, deps ComponentDeps) (*Sna
 		MaxBodyBytes:        cfg.MaxBodyBytes,
 		MaxAttempts:         cfg.MaxAttempts,
 		MandatoryComponents: append([]string(nil), cfg.MandatoryComponents...),
+		DefaultPipelineID:   strings.TrimSpace(cfg.DefaultPipelineID),
+		UserGroups:          make(map[string]UserGroupConfig, len(cfg.UserGroups)),
 		Tenants:             make(map[string]TenantConfig, len(cfg.Tenants)),
 		KeysBySHA256:        make(map[string]APIKeyConfig, len(cfg.APIKeys)),
 		Pipelines:           make(map[string]*CompiledPipeline, len(cfg.Pipelines)),
@@ -297,12 +315,35 @@ func CompileSnapshot(cfg GatewayConfig, reg *Registry, deps ComponentDeps) (*Sna
 		}
 		snap.Tenants[t.ID] = t
 	}
+	for _, g := range cfg.UserGroups {
+		if strings.TrimSpace(g.ID) == "" {
+			return nil, fmt.Errorf("user group id cannot be empty")
+		}
+		if _, dup := snap.UserGroups[g.ID]; dup {
+			return nil, fmt.Errorf("duplicate user group id %q", g.ID)
+		}
+		if g.TenantID != "" {
+			if _, ok := snap.Tenants[g.TenantID]; !ok {
+				return nil, fmt.Errorf("user group %q references unknown tenant %q", g.ID, g.TenantID)
+			}
+		}
+		snap.UserGroups[g.ID] = g
+	}
 	for _, k := range cfg.APIKeys {
 		if k.KeySHA256 == "" || k.TenantID == "" {
 			return nil, fmt.Errorf("api key %q requires key_sha256 and tenant_id", k.ID)
 		}
 		if _, ok := snap.Tenants[k.TenantID]; !ok {
 			return nil, fmt.Errorf("api key %q references unknown tenant %q", k.ID, k.TenantID)
+		}
+		for _, gid := range k.GroupIDs {
+			grp, ok := snap.UserGroups[gid]
+			if !ok {
+				return nil, fmt.Errorf("api key %q references unknown group %q", k.ID, gid)
+			}
+			if grp.TenantID != "" && grp.TenantID != k.TenantID {
+				return nil, fmt.Errorf("api key %q (tenant %q) cannot join group %q (tenant %q)", k.ID, k.TenantID, gid, grp.TenantID)
+			}
 		}
 		if _, dup := snap.KeysBySHA256[k.KeySHA256]; dup {
 			return nil, fmt.Errorf("duplicate api key digest for %q", k.ID)
@@ -327,7 +368,42 @@ func CompileSnapshot(cfg GatewayConfig, reg *Registry, deps ComponentDeps) (*Sna
 		snap.allInstances = append(snap.allInstances, instances...)
 	}
 
-	// Validate tenant & key default pipelines exist.
+	// Validate global, group, tenant & key default/allowed pipelines exist.
+	if snap.DefaultPipelineID != "" {
+		if _, ok := snap.Pipelines[snap.DefaultPipelineID]; !ok {
+			return nil, fmt.Errorf("global default_pipeline_id %q does not exist", snap.DefaultPipelineID)
+		}
+	}
+	for _, g := range snap.UserGroups {
+		if g.DefaultPipelineID != "" {
+			if _, ok := snap.Pipelines[g.DefaultPipelineID]; !ok {
+				return nil, fmt.Errorf("user group %q default_pipeline_id %q does not exist", g.ID, g.DefaultPipelineID)
+			}
+		}
+		for _, pid := range g.AllowedPipelines {
+			if pid == "" || pid == "*" {
+				continue
+			}
+			if _, ok := snap.Pipelines[pid]; !ok {
+				return nil, fmt.Errorf("user group %q allowed_pipelines references unknown pipeline %q", g.ID, pid)
+			}
+		}
+	}
+	for _, k := range cfg.APIKeys {
+		if k.DefaultPipelineID != "" {
+			if _, ok := snap.Pipelines[k.DefaultPipelineID]; !ok {
+				return nil, fmt.Errorf("api key %q default_pipeline_id %q does not exist", k.ID, k.DefaultPipelineID)
+			}
+		}
+		for _, pid := range k.AllowedPipelines {
+			if pid == "" || pid == "*" {
+				continue
+			}
+			if _, ok := snap.Pipelines[pid]; !ok {
+				return nil, fmt.Errorf("api key %q allowed_pipelines references unknown pipeline %q", k.ID, pid)
+			}
+		}
+	}
 	for _, t := range cfg.Tenants {
 		if t.DefaultPipelineID != "" {
 			if _, ok := snap.Pipelines[t.DefaultPipelineID]; !ok {

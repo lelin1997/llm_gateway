@@ -4,6 +4,15 @@
   "max_body_bytes": 1048576,
   "max_attempts": 2,
   "mandatory_components": ["mandatory_guard"],
+  "default_pipeline_id": "pipe-default",
+  "user_groups": [
+    {
+      "id": "group-dev",
+      "name": "研发默认组",
+      "tenant_id": "tenant-demo",
+      "description": "默认研发调用者分组"
+    }
+  ],
   "tenants": [
     {
       "id": "tenant-demo",

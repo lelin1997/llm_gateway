@@ -36,15 +36,45 @@ func BindIdentity(headers http.Header, snap *Snapshot) (core.Identity, *core.Gat
 		return core.Identity{}, core.NewError(core.CodeAuthFailed, core.SourceKernel, "tenant not found for API key", false)
 	}
 
-	defaultPipe := tenant.DefaultPipelineID
+	// Default pipeline precedence: per-user > per-group > tenant > global default.
+	defaultPipe := snap.DefaultPipelineID
+	if tenant.DefaultPipelineID != "" {
+		defaultPipe = tenant.DefaultPipelineID
+	}
+	for _, gid := range matchedKey.GroupIDs {
+		if grp, ok := snap.UserGroups[gid]; ok && (grp.TenantID == "" || grp.TenantID == tenant.ID) {
+			if grp.DefaultPipelineID != "" {
+				defaultPipe = grp.DefaultPipelineID
+				break
+			}
+		}
+	}
 	if matchedKey.DefaultPipelineID != "" {
 		defaultPipe = matchedKey.DefaultPipelineID
 	}
 
-	allowedPipes := tenant.AllowedPipelines
-	if len(matchedKey.AllowedPipelines) > 0 {
-		allowedPipes = intersectStrings(tenant.AllowedPipelines, matchedKey.AllowedPipelines)
+	// Authorized pipelines: tenant grants + global default route + group grants + user grants.
+	allowedPipes := append([]string(nil), tenant.AllowedPipelines...)
+	if snap.DefaultPipelineID != "" {
+		allowedPipes = appendUniqueString(allowedPipes, snap.DefaultPipelineID)
 	}
+	for _, gid := range matchedKey.GroupIDs {
+		if grp, ok := snap.UserGroups[gid]; ok && (grp.TenantID == "" || grp.TenantID == tenant.ID) {
+			for _, pid := range grp.AllowedPipelines {
+				allowedPipes = appendUniqueString(allowedPipes, pid)
+			}
+			if grp.DefaultPipelineID != "" {
+				allowedPipes = appendUniqueString(allowedPipes, grp.DefaultPipelineID)
+			}
+		}
+	}
+	for _, pid := range matchedKey.AllowedPipelines {
+		allowedPipes = appendUniqueString(allowedPipes, pid)
+	}
+	if matchedKey.DefaultPipelineID != "" {
+		allowedPipes = appendUniqueString(allowedPipes, matchedKey.DefaultPipelineID)
+	}
+
 	allowedModels := tenant.AllowedModels
 	if len(matchedKey.AllowedModels) > 0 {
 		allowedModels = intersectStrings(tenant.AllowedModels, matchedKey.AllowedModels)
@@ -59,6 +89,7 @@ func BindIdentity(headers http.Header, snap *Snapshot) (core.Identity, *core.Gat
 		SubjectID:         matchedKey.SubjectID,
 		APIKeyID:          matchedKey.ID,
 		Role:              matchedKey.Role,
+		GroupIDs:          append([]string(nil), matchedKey.GroupIDs...),
 		DefaultPipelineID: defaultPipe,
 		AllowedPipelines:  allowedPipes,
 		AllowedModels:     allowedModels,
@@ -110,6 +141,13 @@ func slicesContains(list []string, v string) bool {
 		}
 	}
 	return false
+}
+
+func appendUniqueString(list []string, v string) []string {
+	if v == "" || slicesContains(list, v) {
+		return list
+	}
+	return append(list, v)
 }
 
 // SelectPipeline deterministically selects and authorizes a Pipeline before H01 runs.

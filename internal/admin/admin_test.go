@@ -250,4 +250,51 @@ func TestAdminRBACPublishRollbackRevokeAndMetrics(t *testing.T) {
 	if w := doAdmin("POST", "/api/v1/credentials/delete", "tadmin-secret", map[string]string{"ref": "sg-llm-key"}); w.Code != http.StatusOK {
 		t.Fatalf("expected 200 own-tenant credential delete, got %d body=%s", w.Code, w.Body.String())
 	}
+
+	// Revoked k-caller cannot be modified (returns 400)!
+	if w := doAdmin("POST", "/api/v1/keys/update", "tadmin-secret", map[string]any{
+		"key_id": "k-caller", "update_groups": true, "group_ids": []string{},
+	}); w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 revoked key update, got %d body=%s", w.Code, w.Body.String())
+	}
+
+	// Group upsert + member key sync + /api/v1/keys/update + /api/v1/groups/delete using active k-tadmin
+	if w := doAdmin("POST", "/api/v1/groups/upsert", "padmin-secret", map[string]any{
+		"id":                  "group-vip",
+		"name":                "VIP 研发组",
+		"tenant_id":           "t1",
+		"default_pipeline_id": "p1",
+		"allowed_pipelines":   []string{"p1"},
+		"sync_members":        true,
+		"member_key_ids":      []string{"k-tadmin"},
+	}); w.Code != http.StatusOK {
+		t.Fatalf("expected 200 group upsert, got %d body=%s", w.Code, w.Body.String())
+	}
+	// Cross-tenant group creation by tenant_admin MUST be rejected 403!
+	if w := doAdmin("POST", "/api/v1/groups/upsert", "tadmin-secret", map[string]any{
+		"id": "group-hack", "tenant_id": "t2",
+	}); w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 cross-tenant group upsert, got %d body=%s", w.Code, w.Body.String())
+	}
+	wTen := doAdmin("GET", "/api/v1/tenants", "tadmin-secret", nil)
+	if wTen.Code != http.StatusOK || !strings.Contains(wTen.Body.String(), "group-vip") || !strings.Contains(wTen.Body.String(), "default_pipeline_id") {
+		t.Fatalf("expected user_groups and default_pipeline_id in /api/v1/tenants, got %d body=%s", wTen.Code, wTen.Body.String())
+	}
+	if w := doAdmin("POST", "/api/v1/keys/update", "tadmin-secret", map[string]any{
+		"key_id":            "k-tadmin",
+		"update_groups":     true,
+		"group_ids":         []string{"group-vip"},
+		"update_pipelines":  true,
+		"allowed_pipelines": []string{"p1"},
+	}); w.Code != http.StatusOK {
+		t.Fatalf("expected 200 key update, got %d body=%s", w.Code, w.Body.String())
+	}
+	if w := doAdmin("POST", "/api/v1/groups/delete", "padmin-secret", map[string]string{"id": "group-vip"}); w.Code != http.StatusOK {
+		t.Fatalf("expected 200 group delete, got %d body=%s", w.Code, w.Body.String())
+	}
+	// Deleting group MUST clean up group_ids from member key k-tadmin!
+	wTenAfter := doAdmin("GET", "/api/v1/tenants", "padmin-secret", nil)
+	if strings.Contains(wTenAfter.Body.String(), "group-vip") {
+		t.Fatalf("expected group-vip completely cleaned from groups and member keys, got %s", wTenAfter.Body.String())
+	}
 }

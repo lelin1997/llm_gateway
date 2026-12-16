@@ -2847,12 +2847,24 @@
       const summaryPanel = el("div", "panel");
       const sHead = el("div", "panel-header");
       const sLeft = el("div");
-      sLeft.appendChild(el("h3", "panel-title", "Pipeline「" + chain.pipeline_id + "」编排属性与绑定关系"));
+      const isGlobalDef = state.activeConfig.default_pipeline_id === chain.pipeline_id;
+      const titleRow = el("div", "row-actions");
+      titleRow.appendChild(el("h3", "panel-title", "Pipeline「" + chain.pipeline_id + "」编排属性与授权范围"));
+      if (isGlobalDef) {
+        titleRow.appendChild(buildStatusTag("★ 全局默认线路（所有用户默认走此链）", "ok"));
+      }
+      sLeft.appendChild(titleRow);
 
-      const authorizedTenants = (state.activeConfig.tenants || []).filter(function (t) {
-        return (t.allowed_pipelines || []).includes(chain.pipeline_id) || t.default_pipeline_id === chain.pipeline_id;
-      }).map(function (t) {
-        return t.default_pipeline_id === chain.pipeline_id ? (t.id + " (默认)") : t.id;
+      const authGroups = (state.activeConfig.user_groups || []).filter(function (g) {
+        return (g.allowed_pipelines || []).includes(chain.pipeline_id) || g.default_pipeline_id === chain.pipeline_id;
+      }).map(function (g) {
+        const label = g.name || g.id;
+        return g.default_pipeline_id === chain.pipeline_id ? (label + " (组默认)") : label;
+      });
+      const authUsers = (state.activeConfig.api_keys || []).filter(function (k) {
+        return !k.revoked && ((k.allowed_pipelines || []).includes(chain.pipeline_id) || k.default_pipeline_id === chain.pipeline_id);
+      }).map(function (k) {
+        return k.default_pipeline_id === chain.pipeline_id ? (k.subject_id + " (个人默认)") : k.subject_id;
       });
       const entryKeys = Object.keys(state.activeConfig.entrypoint_mappings || {}).filter(function (k) {
         return state.activeConfig.entrypoint_mappings[k] === chain.pipeline_id;
@@ -2866,14 +2878,30 @@
         "p",
         "panel-desc",
         "组件实例: " + ((chain.components && chain.components.length) || 0) +
-        " · 授权租户: " + (authorizedTenants.length ? authorizedTenants.join(", ") : "无") +
+        " · 授权分组: " + (authGroups.length ? authGroups.join(", ") : "未单独按组授权") +
+        " · 授权个人: " + (authUsers.length ? authUsers.join(", ") : "无") +
         " · 入口映射: " + (entryKeys.length ? entryKeys.join(", ") : "无") +
         " · 模型映射: " + (modelKeys.length ? modelKeys.join(", ") : "无") +
-        (customHooks.length ? (" · 自定义顺序 Hook: " + customHooks.join(", ")) : " · 默认 Pipeline 顺序")
+        (customHooks.length ? (" · 自定义顺序 Hook: " + customHooks.join(", ")) : " · 默认顺序")
       ));
       sHead.appendChild(sLeft);
 
       const sActions = el("div", "toolbar-group");
+      if (!isGlobalDef) {
+        const setDefBtn = el("button", "btn btn-secondary btn-sm", "设为全局默认线路");
+        setDefBtn.type = "button";
+        setDefBtn.addEventListener("click", async function () {
+          try {
+            await mutateAndPublishConfig(function (draft) {
+              draft.default_pipeline_id = chain.pipeline_id;
+            }, "已将「" + chain.pipeline_id + "」设为全局默认线路（所有用户默认走此链）");
+            await renderPipelines();
+          } catch (err) {
+            showToast("设置全局默认线路失败: " + (err.message || String(err)), "error");
+          }
+        });
+        sActions.appendChild(setDefBtn);
+      }
       if (customHooks.length > 0) {
         const resetOrderBtn = el("button", "btn btn-secondary btn-sm", "重置 Hook 顺序");
         resetOrderBtn.type = "button";
@@ -3135,10 +3163,10 @@
   }
 
   function openNewPipelineDrawer() {
-    const existingTenants = (state.activeConfig && state.activeConfig.tenants) || [];
+    const groups = (state.activeConfig && state.activeConfig.user_groups) || [];
     openDrawer({
       title: "新建 Pipeline",
-      subtitle: "自动挂载平台强制组件 (mandatory_guard) 与可选基础路由组件，并同步租户授权。",
+      subtitle: "自动挂载 mandatory_guard 与可选基础路由组件；默认不主动暴露给未授权用户，可按需设为全局默认或授权给用户组。",
       renderBody: function (body) {
         const idInput = el("input");
         idInput.type = "text";
@@ -3151,17 +3179,34 @@
         includeRouterLabel.appendChild(includeRouter);
         includeRouterLabel.appendChild(el("span", "", "同时挂载默认 router_catalog（包含 gpt-4o-mini 路由）"));
 
-        const grantAllLabel = el("label", "checkbox-row");
-        const grantAllTenants = el("input");
-        grantAllTenants.type = "checkbox";
-        grantAllTenants.checked = true;
-        grantAllLabel.appendChild(grantAllTenants);
-        grantAllLabel.appendChild(el("span", "", "创建后授权给当前全部租户 (共 " + existingTenants.length + " 个租户)"));
+        const setGlobalDefLabel = el("label", "checkbox-row");
+        const setGlobalDefCheck = el("input");
+        setGlobalDefCheck.type = "checkbox";
+        setGlobalDefCheck.checked = false;
+        setGlobalDefLabel.appendChild(setGlobalDefCheck);
+        setGlobalDefLabel.appendChild(el("span", "", "创建后设为全局默认线路（所有用户默认改走此 Pipeline）"));
+
+        const groupChecks = [];
+        const groupBox = el("div", "form-group");
+        if (groups.length > 0) {
+          groupBox.appendChild(el("label", "", "可选：直接授权给用户组"));
+          groups.forEach(function (g) {
+            const lbl = el("label", "checkbox-row");
+            const chk = el("input");
+            chk.type = "checkbox";
+            chk.checked = false;
+            lbl.appendChild(chk);
+            lbl.appendChild(el("span", "", (g.name || g.id) + " (" + g.id + ")"));
+            groupBox.appendChild(lbl);
+            groupChecks.push({ id: g.id, chk: chk });
+          });
+        }
 
         const errBox = el("div", "alert alert-danger hidden");
         body.appendChild(buildFormField("新 Pipeline ID", idInput, "建议使用小写字母、数字和连字符。"));
         body.appendChild(includeRouterLabel);
-        body.appendChild(grantAllLabel);
+        body.appendChild(setGlobalDefLabel);
+        if (groups.length > 0) body.appendChild(groupBox);
         body.appendChild(errBox);
 
         body._submitHandler = async function () {
@@ -3206,11 +3251,16 @@
               });
             }
             draft.pipelines.push({ id: pid, components: comps });
-            if (grantAllTenants.checked) {
-              (draft.tenants || []).forEach(function (t) {
-                t.allowed_pipelines = Array.from(new Set((t.allowed_pipelines || []).concat([pid])));
-              });
+            if (setGlobalDefCheck.checked) {
+              draft.default_pipeline_id = pid;
             }
+            const grantedGroups = {};
+            groupChecks.forEach(function (gc) { if (gc.chk.checked) grantedGroups[gc.id] = true; });
+            (draft.user_groups || []).forEach(function (g) {
+              if (grantedGroups[g.id]) {
+                g.allowed_pipelines = Array.from(new Set((g.allowed_pipelines || []).concat([pid])));
+              }
+            });
           }, "Pipeline「" + pid + "」已创建并生效");
 
           state.selectedPipelineId = pid;
@@ -3308,6 +3358,13 @@
       title: "编辑 Pipeline · " + pipelineId,
       subtitle: "支持重命名 Pipeline、调整组件执行顺序/启停/移除、绑定租户授权及入口/模型路由映射。",
       renderBody: function (body) {
+        const globalDefLabel = el("label", "checkbox-row");
+        const globalDefCheck = el("input");
+        globalDefCheck.type = "checkbox";
+        globalDefCheck.checked = active.default_pipeline_id === pipelineId;
+        globalDefLabel.appendChild(globalDefCheck);
+        globalDefLabel.appendChild(el("span", "", "设为全局默认线路（所有用户默认走此 Pipeline）"));
+
         const idInput = el("input");
         idInput.type = "text";
         idInput.value = pipelineId;
@@ -3330,6 +3387,7 @@
         resetHookOrderLabel.appendChild(el("span", "", "保存时清空自定义 Hook 顺序覆盖 (全部按下方组件顺序编译)"));
 
         body.appendChild(buildFormField("Pipeline ID (重命名将自动级联更新所有绑定引用)", idInput, "不能包含空格；同一网关快照内唯一。"));
+        body.appendChild(globalDefLabel);
 
         const mapRow = el("div", "form-row-2");
         mapRow.appendChild(buildFormField("入口路径映射 (entrypoint_mappings)", entryInput, "多个路径用英文逗号分隔。"));
@@ -3402,13 +3460,76 @@
         }
         renderCompRows();
 
-        const tenantControls = [];
-        const tenantSection = el("div", "form-group");
-        tenantSection.appendChild(el("label", "", "租户访问授权与默认绑定"));
-        const tenants = (active && active.tenants) || [];
-        if (tenants.length === 0) {
-          tenantSection.appendChild(el("div", "text-sm muted", "暂无租户记录"));
+        const groupControls = [];
+        const groupSection = el("div", "form-group");
+        groupSection.appendChild(el("label", "", "按用户组授权（组内成员自动获得权限）"));
+        const userGroups = (active && active.user_groups) || [];
+        if (userGroups.length === 0) {
+          groupSection.appendChild(el("div", "text-sm muted", "暂无用户组，可在「用户与密钥 → 用户分组」创建。"));
         } else {
+          const allKeys = (active && active.api_keys) || [];
+          const gRows = userGroups.map(function (g) {
+            const allowCheck = el("input");
+            allowCheck.type = "checkbox";
+            allowCheck.checked = (g.allowed_pipelines || []).includes(pipelineId) || g.default_pipeline_id === pipelineId;
+
+            const defCheck = el("input");
+            defCheck.type = "checkbox";
+            defCheck.checked = g.default_pipeline_id === pipelineId;
+            defCheck.addEventListener("change", function () { if (defCheck.checked) allowCheck.checked = true; });
+            allowCheck.addEventListener("change", function () { if (!allowCheck.checked) defCheck.checked = false; });
+
+            const memberCount = allKeys.filter(function (k) {
+              return !k.revoked && (k.group_ids || []).includes(g.id);
+            }).length;
+            groupControls.push({ groupId: g.id, allowCheck: allowCheck, defCheck: defCheck });
+            return [
+              el("span", "mono", (g.name || g.id) + " (" + g.id + ")"),
+              el("span", "num text-sm", memberCount + " 人"),
+              allowCheck,
+              defCheck
+            ];
+          });
+          groupSection.appendChild(buildTable(["用户组", "成员数", "允许使用", "设为该组默认"], gRows));
+        }
+        body.appendChild(groupSection);
+
+        const keyControls = [];
+        const keySection = el("div", "form-group");
+        keySection.appendChild(el("label", "", "按个人（用户 / API Key）授权"));
+        const activeKeys = ((active && active.api_keys) || []).filter(function (k) { return !k.revoked; });
+        if (activeKeys.length === 0) {
+          keySection.appendChild(el("div", "text-sm muted", "暂无有效 API Key。"));
+        } else {
+          const kRows = activeKeys.map(function (k) {
+            const allowCheck = el("input");
+            allowCheck.type = "checkbox";
+            allowCheck.checked = (k.allowed_pipelines || []).includes(pipelineId) || k.default_pipeline_id === pipelineId;
+
+            const defCheck = el("input");
+            defCheck.type = "checkbox";
+            defCheck.checked = k.default_pipeline_id === pipelineId;
+            defCheck.addEventListener("change", function () { if (defCheck.checked) allowCheck.checked = true; });
+            allowCheck.addEventListener("change", function () { if (!allowCheck.checked) defCheck.checked = false; });
+
+            keyControls.push({ keyId: k.id, allowCheck: allowCheck, defCheck: defCheck });
+            return [
+              el("span", "mono", k.subject_id + " (" + k.id + ")"),
+              el("span", "text-sm muted", (k.group_ids && k.group_ids.length) ? k.group_ids.join(", ") : "-"),
+              allowCheck,
+              defCheck
+            ];
+          });
+          keySection.appendChild(buildTable(["用户 (Key)", "所属分组", "允许使用", "设为个人默认"], kRows));
+        }
+        body.appendChild(keySection);
+
+        const tenantControls = [];
+        const tenantDetails = el("details", "form-group");
+        const tenantSummary = el("summary", "text-sm muted", "高级：租户级授权覆盖（兼容多租户隔离）");
+        tenantDetails.appendChild(tenantSummary);
+        const tenants = (active && active.tenants) || [];
+        if (tenants.length > 0) {
           const tRows = tenants.map(function (t) {
             const allowCheck = el("input");
             allowCheck.type = "checkbox";
@@ -3433,9 +3554,9 @@
               el("span", "text-sm muted", t.default_pipeline_id || "-")
             ];
           });
-          tenantSection.appendChild(buildTable(["租户 ID", "允许使用", "设为默认", "原默认 Pipeline"], tRows));
+          tenantDetails.appendChild(buildTable(["租户 ID", "允许使用", "设为默认", "原默认 Pipeline"], tRows));
         }
-        body.appendChild(tenantSection);
+        body.appendChild(tenantDetails);
 
         const errBox = el("div", "alert alert-danger hidden");
         body.appendChild(errBox);
@@ -3519,7 +3640,61 @@
               draft.model_mappings[mk] = newId;
             });
 
-            // 同步租户权限与重命名级联更新 API Keys
+            // 同步全局默认线路、用户组权限、个人权限与租户权限（含重命名级联）
+            if (globalDefCheck.checked) {
+              draft.default_pipeline_id = newId;
+            } else if (draft.default_pipeline_id === pipelineId) {
+              draft.default_pipeline_id = "";
+            }
+
+            const ctrlByGroup = {};
+            groupControls.forEach(function (ctrl) { ctrlByGroup[ctrl.groupId] = ctrl; });
+            (draft.user_groups || []).forEach(function (g) {
+              let allowed = replacePipelineIDInList(g.allowed_pipelines, pipelineId, newId);
+              if (g.default_pipeline_id === pipelineId) {
+                g.default_pipeline_id = newId;
+              }
+              const ctrl = ctrlByGroup[g.id];
+              if (ctrl) {
+                if (ctrl.allowCheck.checked) {
+                  if (!allowed.includes(newId)) allowed.push(newId);
+                } else {
+                  allowed = allowed.filter(function (pid) { return pid !== newId; });
+                }
+                if (ctrl.defCheck.checked) {
+                  g.default_pipeline_id = newId;
+                  if (!allowed.includes(newId)) allowed.push(newId);
+                } else if (g.default_pipeline_id === newId) {
+                  g.default_pipeline_id = "";
+                }
+              }
+              g.allowed_pipelines = allowed;
+            });
+
+            const ctrlByKey = {};
+            keyControls.forEach(function (ctrl) { ctrlByKey[ctrl.keyId] = ctrl; });
+            (draft.api_keys || []).forEach(function (k) {
+              let allowed = replacePipelineIDInList(k.allowed_pipelines, pipelineId, newId);
+              if (k.default_pipeline_id === pipelineId) {
+                k.default_pipeline_id = newId;
+              }
+              const ctrl = ctrlByKey[k.id];
+              if (ctrl) {
+                if (ctrl.allowCheck.checked) {
+                  if (!allowed.includes(newId)) allowed.push(newId);
+                } else {
+                  allowed = allowed.filter(function (pid) { return pid !== newId; });
+                }
+                if (ctrl.defCheck.checked) {
+                  k.default_pipeline_id = newId;
+                  if (!allowed.includes(newId)) allowed.push(newId);
+                } else if (k.default_pipeline_id === newId) {
+                  k.default_pipeline_id = "";
+                }
+              }
+              k.allowed_pipelines = allowed;
+            });
+
             const ctrlByTenant = {};
             tenantControls.forEach(function (ctrl) { ctrlByTenant[ctrl.tenantId] = ctrl; });
             (draft.tenants || []).forEach(function (t) {
@@ -3543,17 +3718,6 @@
               }
               t.allowed_pipelines = allowed;
             });
-
-            if (newId !== pipelineId) {
-              (draft.api_keys || []).forEach(function (k) {
-                if (k.default_pipeline_id === pipelineId) {
-                  k.default_pipeline_id = newId;
-                }
-                if (Array.isArray(k.allowed_pipelines)) {
-                  k.allowed_pipelines = replacePipelineIDInList(k.allowed_pipelines, pipelineId, newId);
-                }
-              });
-            }
           }, "Pipeline「" + newId + "」已保存并热更新生效");
 
           state.selectedPipelineId = newId;
@@ -3698,9 +3862,9 @@
         const copyAuthLabel = el("label", "checkbox-row");
         const copyAuthCheck = el("input");
         copyAuthCheck.type = "checkbox";
-        copyAuthCheck.checked = true;
+        copyAuthCheck.checked = false;
         copyAuthLabel.appendChild(copyAuthCheck);
-        copyAuthLabel.appendChild(el("span", "", "同步赋予相同租户对新 Pipeline 的访问权限 (allowed_pipelines)"));
+        copyAuthLabel.appendChild(el("span", "", "同步赋予相同用户组 / 租户对新 Pipeline 的访问权限"));
 
         const errBox = el("div", "alert alert-danger hidden");
         body.appendChild(buildFormField("目标新 Pipeline ID", idInput, "建议包含环境或实验标识，例如 " + sourcePipelineId + "-canary。"));
@@ -3724,6 +3888,11 @@
             draft.pipelines.push(cloned);
 
             if (copyAuthCheck.checked) {
+              (draft.user_groups || []).forEach(function (g) {
+                if ((g.allowed_pipelines || []).includes(sourcePipelineId) || g.default_pipeline_id === sourcePipelineId) {
+                  g.allowed_pipelines = Array.from(new Set((g.allowed_pipelines || []).concat([newId])));
+                }
+              });
               (draft.tenants || []).forEach(function (t) {
                 if ((t.allowed_pipelines || []).includes(sourcePipelineId) || t.default_pipeline_id === sourcePipelineId) {
                   t.allowed_pipelines = Array.from(new Set((t.allowed_pipelines || []).concat([newId])));
@@ -3772,21 +3941,28 @@
       showToast("网关至少需要保留一条 Pipeline，无法删除唯一链路。", "warn");
       return;
     }
+    if (active.default_pipeline_id === pipelineId) {
+      showToast("当前 Pipeline 是全局默认线路，请先将其他 Pipeline 设为全局默认后再删除。", "error");
+      return;
+    }
+    const blockingGroups = (active.user_groups || []).filter(function (g) {
+      return g.default_pipeline_id === pipelineId;
+    }).map(function (g) { return "Group:" + (g.name || g.id); });
     const blockingTenants = (active.tenants || []).filter(function (t) {
       return t.default_pipeline_id === pipelineId;
     }).map(function (t) { return "Tenant:" + t.id; });
     const blockingKeys = (active.api_keys || []).filter(function (k) {
       return k.default_pipeline_id === pipelineId;
     }).map(function (k) { return "Key:" + k.id; });
-    const blockers = blockingTenants.concat(blockingKeys);
+    const blockers = blockingGroups.concat(blockingKeys, blockingTenants);
     if (blockers.length > 0) {
-      showToast("请先在「编辑 Pipeline」或租户配置中修改默认绑定 (" + blockers.join(", ") + ") 后再删除。", "error");
+      showToast("请先取消默认线路绑定 (" + blockers.join(", ") + ") 后再删除。", "error");
       return;
     }
 
     const ok = await showConfirm({
       title: "删除 Pipeline",
-      message: "确定永久删除 Pipeline「" + pipelineId + "」及其内联组件实例配置吗？系统会同步清理租户权限列表和入口/模型映射。",
+      message: "确定永久删除 Pipeline「" + pipelineId + "」及其内联组件实例配置吗？系统会同步清理用户组、用户、租户权限和入口/模型映射。",
       confirmText: "确认删除并发布",
       danger: true
     });
@@ -3797,7 +3973,14 @@
         if ((draft.pipelines || []).length <= 1) {
           throw new Error("至少保留一条 Pipeline");
         }
+        if (draft.default_pipeline_id === pipelineId) {
+          throw new Error("全局默认线路不可直接删除");
+        }
         draft.pipelines = (draft.pipelines || []).filter(function (p) { return p.id !== pipelineId; });
+        (draft.user_groups || []).forEach(function (g) {
+          if (g.default_pipeline_id === pipelineId) g.default_pipeline_id = "";
+          g.allowed_pipelines = (g.allowed_pipelines || []).filter(function (pid) { return pid !== pipelineId; });
+        });
         (draft.tenants || []).forEach(function (t) {
           if (t.default_pipeline_id === pipelineId) {
             throw new Error("租户 " + t.id + " 仍将 " + pipelineId + " 作为默认 Pipeline");
@@ -3851,6 +4034,8 @@
 
     if (state.subTab.tenants === "tenants") {
       setPrimaryCTA("+ 新建租户", function () { openTenantDrawer(null); }, !isPlatformAdmin());
+    } else if (state.subTab.tenants === "groups") {
+      setPrimaryCTA("+ 新建用户组", function () { openUserGroupDrawer(null); }, false);
     } else if (state.subTab.tenants === "credentials") {
       setPrimaryCTA("+ 新增外部凭证", function () { openCredentialDrawer(null); }, false);
     } else if (state.subTab.tenants === "resources") {
@@ -3865,7 +4050,8 @@
     const topPanel = el("div", "panel");
     const toolbar = el("div", "toolbar");
     toolbar.appendChild(buildSegmented([
-      { id: "keys", label: "API Keys 管理" },
+      { id: "keys", label: "API Keys / 用户" },
+      { id: "groups", label: "用户分组" },
       { id: "tenants", label: "租户与配额策略" },
       { id: "credentials", label: "外部服务凭证库" },
       { id: "resources", label: "受信外部资源" }
@@ -3916,6 +4102,8 @@
       clearEl(bodyBox);
       if (state.subTab.tenants === "keys") {
         renderKeysTable(bodyBox);
+      } else if (state.subTab.tenants === "groups") {
+        renderUserGroupsTable(bodyBox);
       } else if (state.subTab.tenants === "credentials") {
         renderCredentialsTable(bodyBox);
       } else if (state.subTab.tenants === "resources") {
@@ -3940,12 +4128,21 @@
       });
     });
 
+    const globalDef = (state.tenantsData && state.tenantsData.default_pipeline_id) || "";
     const panel = el("div", "panel");
+    if (globalDef) {
+      panel.appendChild(el("div", "alert alert-info", "当前全局默认线路: " + globalDef + "（未单独设置分组/个人默认线路的用户将默认走该 Pipeline）"));
+    }
     const rows = filtered.map(function (k) {
       const act = el("div", "row-actions");
       if (k.revoked) {
         act.appendChild(el("span", "muted text-sm", "已失效"));
       } else {
+        const accessBtn = el("button", "btn btn-secondary btn-sm", "分组与线路");
+        accessBtn.type = "button";
+        accessBtn.addEventListener("click", function () { openEditKeyAccessDrawer(k); });
+        act.appendChild(accessBtn);
+
         const revBtn = el("button", "btn btn-danger-outline btn-sm", "吊销密钥");
         revBtn.type = "button";
         revBtn.addEventListener("click", async function () {
@@ -3970,10 +4167,15 @@
         act.appendChild(revBtn);
       }
 
+      const routeHint = k.default_pipeline_id
+        ? (k.default_pipeline_id + " (个人)")
+        : ((k.group_ids && k.group_ids.length) ? "按分组/默认" : (globalDef ? globalDef + " (全局)" : "继承租户"));
       return [
         el("span", "mono", k.id),
         el("span", "mono", k.tenant_id),
         k.subject_id || "-",
+        el("span", "text-sm", (k.group_ids && k.group_ids.length) ? k.group_ids.join(", ") : "-"),
+        el("span", "mono text-sm", routeHint),
         buildStatusTag(ROLE_LABELS[k.role] || k.role, k.role === "platform_admin" ? "warn" : "neutral"),
         el("span", "mono", k.key_digest_prefix || "-"),
         k.revoked ? buildStatusTag("已吊销", "danger") : buildStatusTag("有效", "ok"),
@@ -3982,11 +4184,343 @@
     });
 
     panel.appendChild(buildTable(
-      ["Key ID", "所属租户", "主体 (Subject)", "角色", "SHA-256 摘要前缀", "状态", "操作"],
+      ["Key ID", "所属租户", "用户 (Subject)", "所属分组", "默认线路", "角色", "摘要前缀", "状态", "操作"],
       rows,
       { emptyText: "暂无匹配的 API Key。" }
     ));
     container.appendChild(panel);
+  }
+
+  function renderUserGroupsTable(container) {
+    const groups = (state.tenantsData && state.tenantsData.user_groups) || [];
+    const keys = (state.tenantsData && state.tenantsData.api_keys) || [];
+    const globalDef = (state.tenantsData && state.tenantsData.default_pipeline_id) || "";
+    const panel = el("div", "panel");
+    const h = el("div", "panel-header");
+    const hl = el("div");
+    hl.appendChild(el("h3", "panel-title", "用户分组管理 (" + groups.length + ")"));
+    hl.appendChild(el("p", "panel-desc", "将 API Key / 用户归类到不同分组，按组授予专属 Pipeline 权限及组默认线路。"));
+    h.appendChild(hl);
+    panel.appendChild(h);
+
+    const rows = groups.map(function (g) {
+      const members = keys.filter(function (k) {
+        return !k.revoked && (k.group_ids || []).includes(g.id);
+      });
+      const act = el("div", "row-actions");
+      const editBtn = el("button", "btn btn-secondary btn-sm", "编辑成员与线路");
+      editBtn.type = "button";
+      editBtn.addEventListener("click", function () { openUserGroupDrawer(g); });
+      act.appendChild(editBtn);
+
+      const delBtn = el("button", "btn btn-danger-outline btn-sm", "删除");
+      delBtn.type = "button";
+      delBtn.addEventListener("click", async function () {
+        const ok = await showConfirm({
+          title: "删除用户组",
+          message: "确定删除用户组「" + (g.name || g.id) + " (" + g.id + ")」吗？组内成员将退回默认线路规则。",
+          confirmText: "确认删除",
+          danger: true
+        });
+        if (!ok) return;
+        try {
+          await apiFetch("/api/v1/groups/delete", { method: "POST", json: { id: g.id } });
+          showToast("用户组 " + g.id + " 已删除", "success");
+          await renderTenants();
+        } catch (err) {
+          showToast("删除失败: " + (err.message || String(err)), "error");
+        }
+      });
+      act.appendChild(delBtn);
+
+      return [
+        el("span", "mono", g.id),
+        g.name || "-",
+        el("span", "mono text-sm", g.tenant_id || "全平台"),
+        el("span", "text-sm", members.length ? (members.map(function (m) { return m.subject_id || m.id; }).join(", ") + " (" + members.length + ")") : "0 人"),
+        el("span", "mono", g.default_pipeline_id || (globalDef ? "继承全局 (" + globalDef + ")" : "-")),
+        el("span", "mono text-sm", (g.allowed_pipelines && g.allowed_pipelines.length) ? g.allowed_pipelines.join(", ") : "-"),
+        act
+      ];
+    });
+
+    panel.appendChild(buildTable(
+      ["组 ID", "组名称", "作用域", "组内成员", "组默认线路", "额外授权 Pipeline", "操作"],
+      rows,
+      { emptyText: "暂无用户组，请点击右上角「+ 新建用户组」创建。" }
+    ));
+    container.appendChild(panel);
+  }
+
+  function openUserGroupDrawer(existing) {
+    const isEdit = Boolean(existing);
+    const tenants = (state.tenantsData && state.tenantsData.tenants) || [];
+    const pipelines = (state.pipelinesData && state.pipelinesData.chains) || [];
+    const allKeys = ((state.tenantsData && state.tenantsData.api_keys) || []).filter(function (k) { return !k.revoked; });
+
+    openDrawer({
+      title: isEdit ? ("编辑用户组 · " + existing.id) : "新建用户组",
+      subtitle: "将用户归入分组并分配默认 Pipeline 与额外允许的 Pipeline；组成员自动继承组权限。",
+      renderBody: function (body) {
+        const idInput = el("input");
+        idInput.type = "text";
+        idInput.placeholder = "例如 group-vip";
+        idInput.value = isEdit ? existing.id : "";
+        if (isEdit) idInput.readOnly = true;
+
+        const nameInput = el("input");
+        nameInput.type = "text";
+        nameInput.placeholder = "例如 VIP 业务线";
+        nameInput.value = isEdit ? (existing.name || "") : "";
+
+        const tenantSel = el("select");
+        if (isPlatformAdmin()) {
+          const allOpt = el("option", "", "全平台共享（不限租户）");
+          allOpt.value = "";
+          tenantSel.appendChild(allOpt);
+        }
+        tenants.forEach(function (t) {
+          const opt = el("option", "", t.id);
+          opt.value = t.id;
+          tenantSel.appendChild(opt);
+        });
+        if (isEdit) {
+          tenantSel.value = existing.tenant_id || "";
+        } else if (!isPlatformAdmin() && state.session && state.session.tenant_id) {
+          tenantSel.value = state.session.tenant_id;
+          tenantSel.disabled = true;
+        } else if (tenants[0]) {
+          tenantSel.value = tenants[0].id;
+        }
+
+        const defPipeSel = el("select");
+        const inhOpt = el("option", "", "不单独覆盖（走全局 / 租户默认）");
+        inhOpt.value = "";
+        defPipeSel.appendChild(inhOpt);
+        pipelines.forEach(function (c) {
+          const opt = el("option", "", c.pipeline_id);
+          opt.value = c.pipeline_id;
+          defPipeSel.appendChild(opt);
+        });
+        if (isEdit && existing.default_pipeline_id) {
+          defPipeSel.value = existing.default_pipeline_id;
+        }
+
+        const descInput = el("input");
+        descInput.type = "text";
+        descInput.placeholder = "例如 高并发模型与严格审计分组";
+        descInput.value = isEdit ? (existing.description || "") : "";
+
+        const allowChecks = [];
+        const allowBox = el("div", "form-group");
+        allowBox.appendChild(el("label", "", "允许访问的 Pipeline（除全局默认外）"));
+        const curAllowed = (isEdit && existing.allowed_pipelines) || [];
+        pipelines.forEach(function (c) {
+          const lbl = el("label", "checkbox-row");
+          const chk = el("input");
+          chk.type = "checkbox";
+          chk.checked = curAllowed.includes(c.pipeline_id);
+          lbl.appendChild(chk);
+          lbl.appendChild(el("span", "mono", c.pipeline_id));
+          allowBox.appendChild(lbl);
+          allowChecks.push({ id: c.pipeline_id, chk: chk });
+        });
+
+        const memberChecks = [];
+        const memberBox = el("div", "form-group");
+        memberBox.appendChild(el("label", "", "组内成员 (用户 / API Keys)"));
+        if (allKeys.length === 0) {
+          memberBox.appendChild(el("div", "text-sm muted", "暂无有效 API Key"));
+        } else {
+          allKeys.forEach(function (k) {
+            const lbl = el("label", "checkbox-row");
+            const chk = el("input");
+            chk.type = "checkbox";
+            chk.checked = isEdit && (k.group_ids || []).includes(existing.id);
+            lbl.appendChild(chk);
+            lbl.appendChild(el("span", "", (k.subject_id || k.id) + " (" + k.id + " · " + k.tenant_id + ")"));
+            memberBox.appendChild(lbl);
+            memberChecks.push({ id: k.id, tenantId: k.tenant_id, chk: chk });
+          });
+        }
+
+        const errBox = el("div", "alert alert-danger hidden");
+        const r1 = el("div", "form-row-2");
+        r1.appendChild(buildFormField("用户组 ID *", idInput));
+        r1.appendChild(buildFormField("显示名称", nameInput));
+        body.appendChild(r1);
+        const r2 = el("div", "form-row-2");
+        r2.appendChild(buildFormField("所属租户作用域", tenantSel));
+        r2.appendChild(buildFormField("组默认 Pipeline", defPipeSel));
+        body.appendChild(r2);
+        body.appendChild(buildFormField("分组说明", descInput));
+        body.appendChild(allowBox);
+        body.appendChild(memberBox);
+        body.appendChild(errBox);
+
+        body._submitHandler = async function () {
+          setHidden(errBox, true);
+          const gid = idInput.value.trim();
+          if (!gid || /\s/.test(gid)) {
+            throw new Error("用户组 ID 不能为空且不能包含空格");
+          }
+          const allowed = allowChecks.filter(function (a) { return a.chk.checked; }).map(function (a) { return a.id; });
+          const defPid = defPipeSel.value;
+          if (defPid && !allowed.includes(defPid)) {
+            allowed.push(defPid);
+          }
+          const members = memberChecks.filter(function (m) { return m.chk.checked; }).map(function (m) { return m.id; });
+          await apiFetch("/api/v1/groups/upsert", {
+            method: "POST",
+            json: {
+              id: gid,
+              name: nameInput.value.trim() || gid,
+              tenant_id: tenantSel.value,
+              description: descInput.value.trim(),
+              default_pipeline_id: defPid,
+              allowed_pipelines: allowed,
+              sync_members: true,
+              member_key_ids: members
+            }
+          });
+          showToast("用户组 " + gid + " 已保存并生效", "success");
+          closeDrawer();
+          await renderTenants();
+        };
+      },
+      renderFooter: function (footer) {
+        const cancelBtn = el("button", "btn btn-secondary", "取消");
+        cancelBtn.type = "button";
+        cancelBtn.addEventListener("click", closeDrawer);
+        const saveBtn = el("button", "btn btn-primary", "保存用户组");
+        saveBtn.type = "button";
+        saveBtn.addEventListener("click", async function () {
+          const body = $("drawer-body");
+          saveBtn.disabled = true;
+          try {
+            if (body._submitHandler) await body._submitHandler();
+          } catch (err) {
+            const errBox = body.querySelector(".alert-danger");
+            if (errBox) {
+              errBox.textContent = err.message || String(err);
+              setHidden(errBox, false);
+            }
+          } finally {
+            saveBtn.disabled = false;
+          }
+        });
+        footer.appendChild(cancelBtn);
+        footer.appendChild(saveBtn);
+      }
+    });
+  }
+
+  function openEditKeyAccessDrawer(keyItem) {
+    const groups = (state.tenantsData && state.tenantsData.user_groups) || [];
+    const pipelines = (state.pipelinesData && state.pipelinesData.chains) || [];
+
+    openDrawer({
+      title: "配置用户分组与线路 · " + (keyItem.subject_id || keyItem.id),
+      subtitle: "Key ID: " + keyItem.id + " · 优先级: 个人默认 > 分组默认 > 租户默认 > 全局默认",
+      renderBody: function (body) {
+        const groupChecks = [];
+        const groupBox = el("div", "form-group");
+        groupBox.appendChild(el("label", "", "所属用户组"));
+        const eligibleGroups = groups.filter(function (g) {
+          return !g.tenant_id || g.tenant_id === keyItem.tenant_id;
+        });
+        if (eligibleGroups.length === 0) {
+          groupBox.appendChild(el("div", "text-sm muted", "暂无可用用户组"));
+        } else {
+          eligibleGroups.forEach(function (g) {
+            const lbl = el("label", "checkbox-row");
+            const chk = el("input");
+            chk.type = "checkbox";
+            chk.checked = (keyItem.group_ids || []).includes(g.id);
+            lbl.appendChild(chk);
+            lbl.appendChild(el("span", "", (g.name || g.id) + " (" + g.id + ")"));
+            groupBox.appendChild(lbl);
+            groupChecks.push({ id: g.id, chk: chk });
+          });
+        }
+        body.appendChild(groupBox);
+
+        const defSel = el("select");
+        const inh = el("option", "", "继承用户组 / 租户 / 全局默认");
+        inh.value = "";
+        defSel.appendChild(inh);
+        pipelines.forEach(function (c) {
+          const opt = el("option", "", c.pipeline_id);
+          opt.value = c.pipeline_id;
+          defSel.appendChild(opt);
+        });
+        defSel.value = keyItem.default_pipeline_id || "";
+        body.appendChild(buildFormField("个人专属默认 Pipeline", defSel));
+
+        const allowChecks = [];
+        const allowBox = el("div", "form-group");
+        allowBox.appendChild(el("label", "", "额外直接授权给该用户的 Pipeline"));
+        const curAllowed = keyItem.allowed_pipelines || [];
+        pipelines.forEach(function (c) {
+          const lbl = el("label", "checkbox-row");
+          const chk = el("input");
+          chk.type = "checkbox";
+          chk.checked = curAllowed.includes(c.pipeline_id);
+          lbl.appendChild(chk);
+          lbl.appendChild(el("span", "mono", c.pipeline_id));
+          allowBox.appendChild(lbl);
+          allowChecks.push({ id: c.pipeline_id, chk: chk });
+        });
+        body.appendChild(allowBox);
+
+        const errBox = el("div", "alert alert-danger hidden");
+        body.appendChild(errBox);
+
+        body._submitHandler = async function () {
+          setHidden(errBox, true);
+          const groupIds = groupChecks.filter(function (g) { return g.chk.checked; }).map(function (g) { return g.id; });
+          const allowed = allowChecks.filter(function (a) { return a.chk.checked; }).map(function (a) { return a.id; });
+          await apiFetch("/api/v1/keys/update", {
+            method: "POST",
+            json: {
+              key_id: keyItem.id,
+              update_groups: true,
+              group_ids: groupIds,
+              default_pipeline_id: defSel.value,
+              update_pipelines: true,
+              allowed_pipelines: allowed
+            }
+          });
+          showToast("用户 " + keyItem.id + " 分组与线路授权已更新", "success");
+          closeDrawer();
+          await renderTenants();
+        };
+      },
+      renderFooter: function (footer) {
+        const cancelBtn = el("button", "btn btn-secondary", "取消");
+        cancelBtn.type = "button";
+        cancelBtn.addEventListener("click", closeDrawer);
+        const saveBtn = el("button", "btn btn-primary", "保存生效");
+        saveBtn.type = "button";
+        saveBtn.addEventListener("click", async function () {
+          const body = $("drawer-body");
+          saveBtn.disabled = true;
+          try {
+            if (body._submitHandler) await body._submitHandler();
+          } catch (err) {
+            const errBox = body.querySelector(".alert-danger");
+            if (errBox) {
+              errBox.textContent = err.message || String(err);
+              setHidden(errBox, false);
+            }
+          } finally {
+            saveBtn.disabled = false;
+          }
+        });
+        footer.appendChild(cancelBtn);
+        footer.appendChild(saveBtn);
+      }
+    });
   }
 
   function renderTenantListTable(container) {
@@ -4058,7 +4592,7 @@
         subjectInput.placeholder = "例如 service-order-bot";
 
         const defPipeSel = el("select");
-        const inheritOpt = el("option", "", "继承租户默认 Pipeline");
+        const inheritOpt = el("option", "", "继承分组 / 租户 / 全局默认");
         inheritOpt.value = "";
         defPipeSel.appendChild(inheritOpt);
         pipelines.forEach(function (c) {
@@ -4066,6 +4600,23 @@
           opt.value = c.pipeline_id;
           defPipeSel.appendChild(opt);
         });
+
+        const availGroups = (state.tenantsData && state.tenantsData.user_groups) || [];
+        const keyGroupChecks = [];
+        const keyGroupBox = el("div", "form-group");
+        if (availGroups.length > 0) {
+          keyGroupBox.appendChild(el("label", "", "加入用户组（可选）"));
+          availGroups.forEach(function (g) {
+            const lbl = el("label", "checkbox-row");
+            const chk = el("input");
+            chk.type = "checkbox";
+            chk.checked = false;
+            lbl.appendChild(chk);
+            lbl.appendChild(el("span", "", (g.name || g.id) + " (" + g.id + ")"));
+            keyGroupBox.appendChild(lbl);
+            keyGroupChecks.push({ id: g.id, chk: chk });
+          });
+        }
 
         const modelsInput = el("input");
         modelsInput.type = "text";
@@ -4083,6 +4634,7 @@
         row2.appendChild(buildFormField("自定义 Key ID（可选）", keyIdInput));
         body.appendChild(row2);
 
+        if (availGroups.length > 0) body.appendChild(keyGroupBox);
         body.appendChild(buildFormField("专属默认 Pipeline（可选）", defPipeSel));
         body.appendChild(buildFormField("限定允许模型（可选）", modelsInput));
         body.appendChild(errBox);
@@ -4094,11 +4646,13 @@
           if (!tenantId || !subjectId) {
             throw new Error("所属租户与主体标识 (Subject ID) 不能为空");
           }
+          const selectedGroupIds = keyGroupChecks.filter(function (g) { return g.chk.checked; }).map(function (g) { return g.id; });
           const payload = {
             id: keyIdInput.value.trim(),
             tenant_id: tenantId,
             subject_id: subjectId,
             role: roleSel.value,
+            group_ids: selectedGroupIds,
             default_pipeline_id: defPipeSel.value
           };
           const mList = modelsInput.value.split(",").map(function (s) { return s.trim(); }).filter(Boolean);

@@ -56,6 +56,7 @@ type Identity struct {
 	SubjectID         string
 	APIKeyID          string
 	Role              Role
+	GroupIDs          []string
 	DefaultPipelineID string
 	AllowedPipelines  []string
 	AllowedModels     []string
@@ -64,6 +65,7 @@ type Identity struct {
 
 // Clone returns a deep copy of Identity so components cannot mutate Kernel state via slices.
 func (id Identity) Clone() Identity {
+	id.GroupIDs = append([]string(nil), id.GroupIDs...)
 	id.AllowedPipelines = append([]string(nil), id.AllowedPipelines...)
 	id.AllowedModels = append([]string(nil), id.AllowedModels...)
 	id.AllowedChannels = append([]string(nil), id.AllowedChannels...)

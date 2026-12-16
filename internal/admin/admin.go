@@ -255,8 +255,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.handleTenantUpsert(w, r, id)
 	case "/api/v1/keys/create":
 		h.handleKeyCreate(w, r, id)
+	case "/api/v1/keys/update":
+		h.handleKeyUpdate(w, r, id)
 	case "/api/v1/keys/revoke":
 		h.handleKeyRevoke(w, r, id)
+	case "/api/v1/groups/upsert":
+		h.handleGroupUpsert(w, r, id)
+	case "/api/v1/groups/delete":
+		h.handleGroupDelete(w, r, id)
 	case "/api/v1/credentials":
 		h.handleCredentialsList(w, r, id)
 	case "/api/v1/credentials/upsert":
@@ -765,13 +771,23 @@ func (h *Handler) handleTenants(w http.ResponseWriter, r *http.Request, id core.
 		}
 		tenants = append(tenants, t)
 	}
+	var groups []kernel.UserGroupConfig
+	for _, g := range cfg.UserGroups {
+		if id.Role != core.RolePlatformAdmin && g.TenantID != "" && g.TenantID != id.TenantID {
+			continue
+		}
+		groups = append(groups, g)
+	}
 	type maskedKey struct {
-		ID              string    `json:"id"`
-		TenantID        string    `json:"tenant_id"`
-		SubjectID       string    `json:"subject_id"`
-		Role            core.Role `json:"role"`
-		Revoked         bool      `json:"revoked"`
-		KeyDigestPrefix string    `json:"key_digest_prefix"`
+		ID                string    `json:"id"`
+		TenantID          string    `json:"tenant_id"`
+		SubjectID         string    `json:"subject_id"`
+		Role              core.Role `json:"role"`
+		Revoked           bool      `json:"revoked"`
+		KeyDigestPrefix   string    `json:"key_digest_prefix"`
+		GroupIDs          []string  `json:"group_ids,omitempty"`
+		DefaultPipelineID string    `json:"default_pipeline_id,omitempty"`
+		AllowedPipelines  []string  `json:"allowed_pipelines,omitempty"`
 	}
 	var keys []maskedKey
 	for _, k := range cfg.APIKeys {
@@ -783,12 +799,22 @@ func (h *Handler) handleTenants(w http.ResponseWriter, r *http.Request, id core.
 			prefix = prefix[:8] + "..."
 		}
 		keys = append(keys, maskedKey{
-			ID: k.ID, TenantID: k.TenantID, SubjectID: k.SubjectID, Role: k.Role, Revoked: k.Revoked, KeyDigestPrefix: prefix,
+			ID:                k.ID,
+			TenantID:          k.TenantID,
+			SubjectID:         k.SubjectID,
+			Role:              k.Role,
+			Revoked:           k.Revoked,
+			KeyDigestPrefix:   prefix,
+			GroupIDs:          k.GroupIDs,
+			DefaultPipelineID: k.DefaultPipelineID,
+			AllowedPipelines:  k.AllowedPipelines,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"tenants":  tenants,
-		"api_keys": keys,
+		"default_pipeline_id": cfg.DefaultPipelineID,
+		"tenants":             tenants,
+		"user_groups":         groups,
+		"api_keys":            keys,
 	})
 }
 
@@ -941,6 +967,7 @@ func (h *Handler) handleKeyCreate(w http.ResponseWriter, r *http.Request, id cor
 		TenantID          string    `json:"tenant_id"`
 		SubjectID         string    `json:"subject_id"`
 		Role              core.Role `json:"role"`
+		GroupIDs          []string  `json:"group_ids"`
 		DefaultPipelineID string    `json:"default_pipeline_id"`
 		AllowedPipelines  []string  `json:"allowed_pipelines"`
 		AllowedModels     []string  `json:"allowed_models"`
@@ -1019,6 +1046,7 @@ func (h *Handler) handleKeyCreate(w http.ResponseWriter, r *http.Request, id cor
 		Role:              req.Role,
 		KeySHA256:         kernel.HashAPIKey(rawKey),
 		Revoked:           false,
+		GroupIDs:          req.GroupIDs,
 		DefaultPipelineID: req.DefaultPipelineID,
 		AllowedPipelines:  req.AllowedPipelines,
 		AllowedModels:     req.AllowedModels,
@@ -1056,6 +1084,294 @@ func (h *Handler) handleKeyCreate(w http.ResponseWriter, r *http.Request, id cor
 		"api_key":          rawKey,
 		"snapshot_version": cfgCopy.Version,
 	})
+}
+
+func (h *Handler) handleKeyUpdate(w http.ResponseWriter, r *http.Request, id core.Identity) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+		return
+	}
+	var req struct {
+		KeyID             string   `json:"key_id"`
+		GroupIDs          []string `json:"group_ids"`
+		DefaultPipelineID *string  `json:"default_pipeline_id"`
+		AllowedPipelines  []string `json:"allowed_pipelines"`
+		UpdateGroups      bool     `json:"update_groups"`
+		UpdatePipelines   bool     `json:"update_pipelines"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&req); err != nil || strings.TrimSpace(req.KeyID) == "" {
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), "key_id is required")
+		return
+	}
+
+	h.mu.Lock()
+	cfgCopy := h.activeCfg
+	keysCopy := make([]kernel.APIKeyConfig, len(cfgCopy.APIKeys))
+	copy(keysCopy, cfgCopy.APIKeys)
+	idx := -1
+	for i := range keysCopy {
+		if keysCopy[i].ID == req.KeyID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		h.mu.Unlock()
+		writeJSONError(w, http.StatusNotFound, "NOT_FOUND", fmt.Sprintf("api key %q not found", req.KeyID))
+		return
+	}
+	if id.Role != core.RolePlatformAdmin && keysCopy[idx].TenantID != id.TenantID {
+		h.mu.Unlock()
+		writeJSONError(w, http.StatusForbidden, "FORBIDDEN", "cannot update api key from another tenant")
+		return
+	}
+	if keysCopy[idx].Revoked {
+		h.mu.Unlock()
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), "cannot modify a revoked api key")
+		return
+	}
+	if req.UpdateGroups || req.GroupIDs != nil {
+		keysCopy[idx].GroupIDs = append([]string(nil), req.GroupIDs...)
+	}
+	if req.DefaultPipelineID != nil {
+		keysCopy[idx].DefaultPipelineID = strings.TrimSpace(*req.DefaultPipelineID)
+	}
+	if req.UpdatePipelines || req.AllowedPipelines != nil {
+		keysCopy[idx].AllowedPipelines = append([]string(nil), req.AllowedPipelines...)
+	}
+	cfgCopy.APIKeys = keysCopy
+	cfgCopy.Version = nextConfigVersion(cfgCopy.Version, "key")
+	h.mu.Unlock()
+
+	if err := h.snapshots.Reload(r.Context(), cfgCopy, 2*time.Second); err != nil {
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), err.Error())
+		return
+	}
+
+	h.mu.Lock()
+	h.activeCfg = cfgCopy
+	h.history = append(h.history, ConfigVersion{
+		Version:     cfgCopy.Version,
+		PublishedAt: time.Now().UTC(),
+		PublishedBy: id.SubjectID,
+		Config:      cfgCopy,
+	})
+	h.mu.Unlock()
+
+	h.syncDesiredState(r.Context(), cfgCopy, id.SubjectID)
+	if h.audit != nil {
+		h.audit.Record(r.Context(), core.AuditEvent{
+			Timestamp: time.Now().UTC(), TenantID: id.TenantID, APIKeyID: id.APIKeyID,
+			EventType: "key_update", Outcome: "ok", Metadata: map[string]string{"key_id": req.KeyID},
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"updated":          true,
+		"key_id":           req.KeyID,
+		"snapshot_version": cfgCopy.Version,
+	})
+}
+
+func (h *Handler) handleGroupUpsert(w http.ResponseWriter, r *http.Request, id core.Identity) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+		return
+	}
+	var req struct {
+		ID                string   `json:"id"`
+		Name              string   `json:"name"`
+		TenantID          string   `json:"tenant_id"`
+		Description       string   `json:"description"`
+		DefaultPipelineID string   `json:"default_pipeline_id"`
+		AllowedPipelines  []string `json:"allowed_pipelines"`
+		AllowedModels     []string `json:"allowed_models"`
+		AllowedChannels   []string `json:"allowed_channels"`
+		MemberKeyIDs      []string `json:"member_key_ids"`
+		SyncMembers       bool     `json:"sync_members"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), "invalid user group JSON payload")
+		return
+	}
+	req.ID = strings.TrimSpace(req.ID)
+	req.Name = strings.TrimSpace(req.Name)
+	req.TenantID = strings.TrimSpace(req.TenantID)
+	req.DefaultPipelineID = strings.TrimSpace(req.DefaultPipelineID)
+	if req.ID == "" || strings.ContainsAny(req.ID, " \t\n\r") {
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), "valid group id without whitespace is required")
+		return
+	}
+	if id.Role != core.RolePlatformAdmin {
+		if req.TenantID == "" {
+			req.TenantID = id.TenantID
+		} else if req.TenantID != id.TenantID {
+			writeJSONError(w, http.StatusForbidden, "FORBIDDEN", "tenant_admin cannot create group for another tenant")
+			return
+		}
+	}
+
+	grp := kernel.UserGroupConfig{
+		ID:                req.ID,
+		Name:              req.Name,
+		TenantID:          req.TenantID,
+		Description:       req.Description,
+		DefaultPipelineID: req.DefaultPipelineID,
+		AllowedPipelines:  req.AllowedPipelines,
+		AllowedModels:     req.AllowedModels,
+		AllowedChannels:   req.AllowedChannels,
+	}
+
+	h.mu.Lock()
+	cfgCopy := h.activeCfg
+	groupsCopy := append([]kernel.UserGroupConfig(nil), cfgCopy.UserGroups...)
+	updated := false
+	for i := range groupsCopy {
+		if groupsCopy[i].ID == grp.ID {
+			groupsCopy[i] = grp
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		groupsCopy = append(groupsCopy, grp)
+	}
+	cfgCopy.UserGroups = groupsCopy
+
+	if req.SyncMembers || req.MemberKeyIDs != nil {
+		memberSet := make(map[string]bool, len(req.MemberKeyIDs))
+		for _, kid := range req.MemberKeyIDs {
+			memberSet[kid] = true
+		}
+		keysCopy := make([]kernel.APIKeyConfig, len(cfgCopy.APIKeys))
+		copy(keysCopy, cfgCopy.APIKeys)
+		for i := range keysCopy {
+			if id.Role != core.RolePlatformAdmin && keysCopy[i].TenantID != id.TenantID {
+				continue
+			}
+			keysCopy[i].GroupIDs = removeStringItem(keysCopy[i].GroupIDs, grp.ID)
+			if memberSet[keysCopy[i].ID] {
+				keysCopy[i].GroupIDs = append(keysCopy[i].GroupIDs, grp.ID)
+			}
+		}
+		cfgCopy.APIKeys = keysCopy
+	}
+	cfgCopy.Version = nextConfigVersion(cfgCopy.Version, "grp")
+	h.mu.Unlock()
+
+	if err := h.snapshots.Reload(r.Context(), cfgCopy, 2*time.Second); err != nil {
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), err.Error())
+		return
+	}
+
+	h.mu.Lock()
+	h.activeCfg = cfgCopy
+	h.history = append(h.history, ConfigVersion{
+		Version:     cfgCopy.Version,
+		PublishedAt: time.Now().UTC(),
+		PublishedBy: id.SubjectID,
+		Config:      cfgCopy,
+	})
+	h.mu.Unlock()
+
+	h.syncDesiredState(r.Context(), cfgCopy, id.SubjectID)
+	if h.audit != nil {
+		h.audit.Record(r.Context(), core.AuditEvent{
+			Timestamp: time.Now().UTC(), TenantID: id.TenantID, APIKeyID: id.APIKeyID,
+			EventType: "group_upsert", Outcome: "ok", Metadata: map[string]string{"group_id": grp.ID},
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"upserted":         true,
+		"updated":          updated,
+		"group":            grp,
+		"snapshot_version": cfgCopy.Version,
+	})
+}
+
+func (h *Handler) handleGroupDelete(w http.ResponseWriter, r *http.Request, id core.Identity) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+		return
+	}
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil || strings.TrimSpace(req.ID) == "" {
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), "id is required")
+		return
+	}
+	req.ID = strings.TrimSpace(req.ID)
+
+	h.mu.Lock()
+	cfgCopy := h.activeCfg
+	foundIdx := -1
+	for i, g := range cfgCopy.UserGroups {
+		if g.ID == req.ID {
+			foundIdx = i
+			break
+		}
+	}
+	if foundIdx < 0 {
+		h.mu.Unlock()
+		writeJSONError(w, http.StatusNotFound, "NOT_FOUND", fmt.Sprintf("group %q not found", req.ID))
+		return
+	}
+	if id.Role != core.RolePlatformAdmin && cfgCopy.UserGroups[foundIdx].TenantID != id.TenantID {
+		h.mu.Unlock()
+		writeJSONError(w, http.StatusForbidden, "FORBIDDEN", "cannot delete group outside your tenant")
+		return
+	}
+	groupsCopy := make([]kernel.UserGroupConfig, 0, len(cfgCopy.UserGroups)-1)
+	groupsCopy = append(groupsCopy, cfgCopy.UserGroups[:foundIdx]...)
+	groupsCopy = append(groupsCopy, cfgCopy.UserGroups[foundIdx+1:]...)
+	cfgCopy.UserGroups = groupsCopy
+
+	keysCopy := make([]kernel.APIKeyConfig, len(cfgCopy.APIKeys))
+	copy(keysCopy, cfgCopy.APIKeys)
+	for i := range keysCopy {
+		keysCopy[i].GroupIDs = removeStringItem(keysCopy[i].GroupIDs, req.ID)
+	}
+	cfgCopy.APIKeys = keysCopy
+	cfgCopy.Version = nextConfigVersion(cfgCopy.Version, "grp")
+	h.mu.Unlock()
+
+	if err := h.snapshots.Reload(r.Context(), cfgCopy, 2*time.Second); err != nil {
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), err.Error())
+		return
+	}
+
+	h.mu.Lock()
+	h.activeCfg = cfgCopy
+	h.history = append(h.history, ConfigVersion{
+		Version:     cfgCopy.Version,
+		PublishedAt: time.Now().UTC(),
+		PublishedBy: id.SubjectID,
+		Config:      cfgCopy,
+	})
+	h.mu.Unlock()
+
+	h.syncDesiredState(r.Context(), cfgCopy, id.SubjectID)
+	if h.audit != nil {
+		h.audit.Record(r.Context(), core.AuditEvent{
+			Timestamp: time.Now().UTC(), TenantID: id.TenantID, APIKeyID: id.APIKeyID,
+			EventType: "group_delete", Outcome: "ok", Metadata: map[string]string{"group_id": req.ID},
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deleted":          true,
+		"group_id":         req.ID,
+		"snapshot_version": cfgCopy.Version,
+	})
+}
+
+func removeStringItem(list []string, target string) []string {
+	var out []string
+	for _, s := range list {
+		if s != target {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func (h *Handler) handleUsageAttempts(w http.ResponseWriter, r *http.Request, id core.Identity, statusFilter string) {
