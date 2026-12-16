@@ -23,6 +23,7 @@ type GatewayConfig struct {
 	MaxAttempts         int                                `json:"max_attempts"`
 	MandatoryComponents []string                           `json:"mandatory_components"`
 	DefaultPipelineID   string                             `json:"default_pipeline_id,omitempty"`
+	ModelCatalog        []core.ModelCatalogEntry           `json:"model_catalog,omitempty"`
 	UserGroups          []UserGroupConfig                  `json:"user_groups,omitempty"`
 	Tenants             []TenantConfig                     `json:"tenants"`
 	APIKeys             []APIKeyConfig                     `json:"api_keys"`
@@ -208,6 +209,7 @@ type Snapshot struct {
 	MaxAttempts         int
 	MandatoryComponents []string
 	DefaultPipelineID   string
+	ModelCatalog        []core.ModelCatalogEntry
 	UserGroups          map[string]UserGroupConfig
 	Tenants             map[string]TenantConfig
 	KeysBySHA256        map[string]APIKeyConfig
@@ -351,15 +353,50 @@ func CompileSnapshot(cfg GatewayConfig, reg *Registry, deps ComponentDeps) (*Sna
 		snap.KeysBySHA256[k.KeySHA256] = k
 	}
 
+	pipelineIDSet := make(map[string]bool, len(cfg.Pipelines))
 	for _, pCfg := range cfg.Pipelines {
 		if pCfg.ID == "" {
 			return nil, fmt.Errorf("pipeline id cannot be empty")
 		}
-		if _, dup := snap.Pipelines[pCfg.ID]; dup {
+		if pipelineIDSet[pCfg.ID] {
 			return nil, fmt.Errorf("duplicate pipeline id %q", pCfg.ID)
 		}
+		pipelineIDSet[pCfg.ID] = true
+	}
 
-		compiled, instances, err := compilePipeline(pCfg, cfg.ComponentInstances, cfg.MandatoryComponents, reg, deps)
+	catalogCopy := make([]core.ModelCatalogEntry, 0, len(cfg.ModelCatalog))
+	for i, entry := range cfg.ModelCatalog {
+		entry.LogicalModel = strings.TrimSpace(entry.LogicalModel)
+		entry.Model = strings.TrimSpace(entry.Model)
+		entry.Channel = strings.TrimSpace(entry.Channel)
+		entry.Provider = strings.TrimSpace(entry.Provider)
+		entry.EndpointURL = strings.TrimSpace(entry.EndpointURL)
+		if entry.LogicalModel == "" || entry.Model == "" || entry.Channel == "" || entry.EndpointURL == "" {
+			return nil, fmt.Errorf("model_catalog[%d] requires logical_model, model, channel, and endpoint_url", i)
+		}
+		if entry.Provider == "" {
+			entry.Provider = "openai"
+		}
+		if entry.Weight <= 0 {
+			entry.Weight = 1
+		}
+		for _, pid := range entry.Pipelines {
+			if pid == "" || pid == "*" {
+				continue
+			}
+			if !pipelineIDSet[pid] {
+				return nil, fmt.Errorf("model_catalog[%d] references unknown pipeline %q", i, pid)
+			}
+		}
+		entry.Pipelines = append([]string(nil), entry.Pipelines...)
+		catalogCopy = append(catalogCopy, entry)
+	}
+	snap.ModelCatalog = catalogCopy
+
+	for _, pCfg := range cfg.Pipelines {
+		pDeps := deps
+		pDeps.ModelCatalog = filterCatalogForPipeline(catalogCopy, pCfg.ID)
+		compiled, instances, err := compilePipeline(pCfg, cfg.ComponentInstances, cfg.MandatoryComponents, reg, pDeps)
 		if err != nil {
 			// Stop any already-started or instantiated lifecycle components cleanly on failure.
 			return nil, fmt.Errorf("pipeline %q: %w", pCfg.ID, err)
@@ -786,6 +823,19 @@ func cloneStringMap(in map[string]string) map[string]string {
 	out := make(map[string]string, len(in))
 	for k, v := range in {
 		out[k] = v
+	}
+	return out
+}
+
+func filterCatalogForPipeline(catalog []core.ModelCatalogEntry, pipelineID string) []core.ModelCatalogEntry {
+	if len(catalog) == 0 {
+		return nil
+	}
+	var out []core.ModelCatalogEntry
+	for _, entry := range catalog {
+		if len(entry.Pipelines) == 0 || slicesContains(entry.Pipelines, "*") || slicesContains(entry.Pipelines, pipelineID) {
+			out = append(out, entry)
+		}
 	}
 	return out
 }

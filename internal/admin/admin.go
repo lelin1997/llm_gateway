@@ -498,16 +498,57 @@ func (h *Handler) handleModels(w http.ResponseWriter, r *http.Request, id core.I
 		return
 	}
 	type modelEntry struct {
-		PipelineID   string `json:"pipeline_id"`
-		RouterID     string `json:"router_id"`
-		Strategy     string `json:"strategy"`
-		LogicalModel string `json:"logical_model"`
-		TargetModel  string `json:"target_model"`
-		Channel      string `json:"channel"`
-		Provider     string `json:"provider"`
-		EndpointURL  string `json:"endpoint_url"`
+		ID              string   `json:"id,omitempty"`
+		Scope           string   `json:"scope"`
+		Pipelines       []string `json:"pipelines,omitempty"`
+		PipelineID      string   `json:"pipeline_id,omitempty"`
+		RouterID        string   `json:"router_id,omitempty"`
+		Strategy        string   `json:"strategy"`
+		LogicalModel    string   `json:"logical_model"`
+		TargetModel     string   `json:"target_model"`
+		Channel         string   `json:"channel"`
+		Provider        string   `json:"provider"`
+		EndpointURL     string   `json:"endpoint_url"`
+		CredentialRef   string   `json:"credential_ref,omitempty"`
+		AllowPrivate    bool     `json:"allow_private"`
+		Priority        int      `json:"priority"`
+		Weight          int      `json:"weight"`
+		CostPer1KTokens float64  `json:"cost_per_1k_tokens"`
 	}
 	var items []modelEntry
+	for _, cat := range snap.ModelCatalog {
+		if id.Role != core.RolePlatformAdmin && (!id.AllowsModel(cat.Model) || !id.AllowsChannel(cat.Channel)) {
+			continue
+		}
+		if id.Role != core.RolePlatformAdmin && len(cat.Pipelines) > 0 {
+			anyAllowed := false
+			for _, pid := range cat.Pipelines {
+				if pid == "*" || id.AllowsPipeline(pid) {
+					anyAllowed = true
+					break
+				}
+			}
+			if !anyAllowed {
+				continue
+			}
+		}
+		items = append(items, modelEntry{
+			ID:              cat.ID,
+			Scope:           "global",
+			Pipelines:       append([]string(nil), cat.Pipelines...),
+			Strategy:        "catalog",
+			LogicalModel:    cat.LogicalModel,
+			TargetModel:     cat.Model,
+			Channel:         cat.Channel,
+			Provider:        cat.Provider,
+			EndpointURL:     cat.EndpointURL,
+			CredentialRef:   cat.CredentialRef,
+			AllowPrivate:    cat.AllowPrivate,
+			Priority:        cat.Priority,
+			Weight:          cat.Weight,
+			CostPer1KTokens: cat.CostPer1KTokens,
+		})
+	}
 	for _, ch := range snap.DescribeChains() {
 		if id.Role != core.RolePlatformAdmin && !id.AllowsPipeline(ch.PipelineID) {
 			continue
@@ -518,12 +559,15 @@ func (h *Handler) handleModels(w http.ResponseWriter, r *http.Request, id core.I
 				c, _ := comp.Config["channel"].(string)
 				p, _ := comp.Config["provider"].(string)
 				ep, _ := comp.Config["endpoint_url"].(string)
+				cr, _ := comp.Config["credential_ref"].(string)
+				ap, _ := comp.Config["allow_private"].(bool)
 				if id.Role != core.RolePlatformAdmin && (!id.AllowsModel(m) || !id.AllowsChannel(c)) {
 					continue
 				}
 				items = append(items, modelEntry{
-					PipelineID: ch.PipelineID, RouterID: comp.ID, Strategy: "basic",
+					Scope: "pipeline", PipelineID: ch.PipelineID, RouterID: comp.ID, Strategy: "basic",
 					LogicalModel: m, TargetModel: m, Channel: c, Provider: p, EndpointURL: ep,
+					CredentialRef: cr, AllowPrivate: ap,
 				})
 			}
 			if comp.Type == "router_catalog" {
@@ -538,12 +582,18 @@ func (h *Handler) handleModels(w http.ResponseWriter, r *http.Request, id core.I
 						c, _ := cand["channel"].(string)
 						p, _ := cand["provider"].(string)
 						ep, _ := cand["endpoint_url"].(string)
+						cr, _ := cand["credential_ref"].(string)
+						ap, _ := cand["allow_private"].(bool)
+						pri, _ := cand["priority"].(float64)
+						wt, _ := cand["weight"].(float64)
+						cost, _ := cand["cost_per_1k_tokens"].(float64)
 						if id.Role != core.RolePlatformAdmin && (!id.AllowsModel(m) || !id.AllowsChannel(c)) {
 							continue
 						}
 						items = append(items, modelEntry{
-							PipelineID: ch.PipelineID, RouterID: comp.ID, Strategy: strat,
+							Scope: "pipeline", PipelineID: ch.PipelineID, RouterID: comp.ID, Strategy: strat,
 							LogicalModel: lm, TargetModel: m, Channel: c, Provider: p, EndpointURL: ep,
+							CredentialRef: cr, AllowPrivate: ap, Priority: int(pri), Weight: int(wt), CostPer1KTokens: cost,
 						})
 					}
 				}

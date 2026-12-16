@@ -336,3 +336,22 @@ const (
 	AttemptCanceled AttemptOutcome = "canceled"
 	AttemptNotSent  AttemptOutcome = "not_sent"
 )
+
+// ModelCatalogEntry defines a reusable global model->channel->endpoint route shared across Pipelines
+// (or optionally restricted to specific Pipeline IDs).
+type ModelCatalogEntry struct {
+	ID              string   `json:"id,omitempty"`
+	LogicalModel    string   `json:"logical_model"`
+	Model           string   `json:"model"`
+	Channel         string   `json:"channel"`
+	Provider        string   `json:"provider"`
+	EndpointURL     string   `json:"endpoint_url"`
+	CredentialRef   string   `json:"credential_ref"`
+	AuthHeader      string   `json:"auth_header,omitempty"`
+	AuthPrefix      string   `json:"auth_prefix,omitempty"`
+	AllowPrivate    bool     `json:"allow_private"`
+	Priority        int      `json:"priority"`
+	Weight          int      `json:"weight"`
+	CostPer1KTokens float64  `json:"cost_per_1k_tokens"`
+	Pipelines       []string `json:"pipelines,omitempty"`
+}

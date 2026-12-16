@@ -116,3 +116,101 @@ func TestRouterCatalogStrategiesAndFallback(t *testing.T) {
 		t.Fatalf("expected priority fallback to ch-cheap, got %d %s", sPri.status, sPri.body.String())
 	}
 }
+
+func TestGlobalModelCatalogSharedAndPipelineScoped(t *testing.T) {
+	sharedSrv, _ := provider.NewMockUpstreamServer(func(attempt int, r *http.Request, body []byte, w http.ResponseWriter) {
+		provider.WriteMockJSONResponse(w, "gpt-shared", "from-shared", core.Usage{TotalTokens: 5})
+	})
+	defer sharedSrv.Close()
+	vipSrv, _ := provider.NewMockUpstreamServer(func(attempt int, r *http.Request, body []byte, w http.ResponseWriter) {
+		provider.WriteMockJSONResponse(w, "gpt-vip-only", "from-vip-only", core.Usage{TotalTokens: 5})
+	})
+	defer vipSrv.Close()
+
+	reg := kernel.NewRegistry()
+	_ = components.RegisterAll(reg)
+	creds := core.NewInMemoryCredentialStore(map[string]string{"mk": "sk"})
+	tr := transport.NewSafeTransport(creds, transport.Config{})
+	provs := map[string]provider.Provider{"openai": provider.NewOpenAIProvider("openai", nil)}
+	metrics := core.NewInMemoryMetrics()
+	audit := core.NewInMemoryAudit()
+	deps := kernel.ComponentDeps{Metrics: metrics, Audit: audit, AuxClient: tr}
+
+	makePipe := func(id string) kernel.PipelineConfig {
+		return kernel.PipelineConfig{
+			ID: id,
+			Components: []kernel.ComponentInstanceConfig{
+				{ID: id + "-guard", Type: components.MandatoryGuardType},
+				{ID: id + "-router", Type: components.RouterCatalogType, Config: map[string]any{"strategy": "priority", "cooldown_seconds": 10}},
+				{ID: id + "-rl", Type: components.ModelRateLimitType},
+			},
+		}
+	}
+
+	cfg := kernel.GatewayConfig{
+		Version:             "cat-v1",
+		MandatoryComponents: []string{components.MandatoryGuardType},
+		DefaultPipelineID:   "p-default",
+		ModelCatalog: []core.ModelCatalogEntry{
+			{
+				LogicalModel: "gpt-shared", Model: "gpt-shared", Channel: "ch-shared", Provider: "openai",
+				EndpointURL: sharedSrv.URL, CredentialRef: "mk", AllowPrivate: true, Priority: 1, Weight: 10,
+			},
+			{
+				LogicalModel: "gpt-vip-only", Model: "gpt-vip-only", Channel: "ch-vip", Provider: "openai",
+				EndpointURL: vipSrv.URL, CredentialRef: "mk", AllowPrivate: true, Priority: 1, Weight: 10,
+				Pipelines: []string{"p-vip"},
+			},
+		},
+		Tenants: []kernel.TenantConfig{
+			{ID: "t1", DefaultPipelineID: "p-default", AllowedPipelines: []string{"p-default", "p-vip"}, AllowedModels: []string{"*"}, AllowedChannels: []string{"*"}},
+		},
+		APIKeys: []kernel.APIKeyConfig{
+			{ID: "k-def", TenantID: "t1", SubjectID: "u-def", Role: core.RoleCaller, KeySHA256: kernel.HashAPIKey("k-def")},
+			{ID: "k-vip", TenantID: "t1", SubjectID: "u-vip", Role: core.RoleCaller, KeySHA256: kernel.HashAPIKey("k-vip"), DefaultPipelineID: "p-vip"},
+		},
+		Pipelines: []kernel.PipelineConfig{
+			makePipe("p-default"),
+			makePipe("p-vip"),
+		},
+	}
+
+	mgr, err := kernel.NewSnapshotManager(cfg, reg, deps)
+	if err != nil {
+		t.Fatalf("NewSnapshotManager with global model_catalog failed: %v", err)
+	}
+	defer func() { _ = mgr.Shutdown(context.Background()) }()
+	eng := kernel.NewEngine(mgr, provs, tr, metrics, audit)
+
+	callModel := func(key, model string) (int, string) {
+		s := &testSink{}
+		eng.HandleChatCompletion(context.Background(), http.Header{"Authorization": []string{"Bearer " + key}},
+			strings.NewReader(`{"model":"`+model+`","messages":[{"role":"user","content":"hi"}]}`), s)
+		return s.status, s.body.String()
+	}
+
+	// Both p-default and p-vip share gpt-shared without duplicating inline routes!
+	if code, body := callModel("k-def", "gpt-shared"); code != 200 || !strings.Contains(body, "from-shared") {
+		t.Fatalf("p-default should route gpt-shared, got %d %s", code, body)
+	}
+	if code, body := callModel("k-vip", "gpt-shared"); code != 200 || !strings.Contains(body, "from-shared") {
+		t.Fatalf("p-vip should also route gpt-shared, got %d %s", code, body)
+	}
+	// gpt-vip-only is scoped only to p-vip!
+	if code, body := callModel("k-vip", "gpt-vip-only"); code != 200 || !strings.Contains(body, "from-vip-only") {
+		t.Fatalf("p-vip should route gpt-vip-only, got %d %s", code, body)
+	}
+	if code, _ := callModel("k-def", "gpt-vip-only"); code == 200 {
+		t.Fatalf("p-default MUST NOT route p-vip-only model, got 200")
+	}
+
+	// Unknown pipeline in model_catalog MUST fail CompileSnapshot!
+	badCfg := cfg
+	badCfg.ModelCatalog = []core.ModelCatalogEntry{{
+		LogicalModel: "bad", Model: "bad", Channel: "c1", Provider: "openai",
+		EndpointURL: sharedSrv.URL, Pipelines: []string{"no-such-pipeline"},
+	}}
+	if _, err := kernel.CompileSnapshot(badCfg, reg, deps); err == nil {
+		t.Fatalf("expected unknown pipeline reference in model_catalog to fail")
+	}
+}

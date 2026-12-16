@@ -5,6 +5,34 @@
   "max_attempts": 2,
   "mandatory_components": ["mandatory_guard"],
   "default_pipeline_id": "pipe-default",
+  "model_catalog": [
+    {
+      "id": "cat-gpt4o-mini-primary",
+      "logical_model": "gpt-4o-mini",
+      "model": "gpt-4o-mini",
+      "channel": "openai-primary",
+      "provider": "openai",
+      "endpoint_url": "MOCK_UPSTREAM",
+      "credential_ref": "mock-upstream-key",
+      "allow_private": true,
+      "priority": 1,
+      "weight": 10,
+      "cost_per_1k_tokens": 0.002
+    },
+    {
+      "id": "cat-wildcard-mock",
+      "logical_model": "*",
+      "model": "gpt-mock",
+      "channel": "openai-primary",
+      "provider": "openai",
+      "endpoint_url": "MOCK_UPSTREAM",
+      "credential_ref": "mock-upstream-key",
+      "allow_private": true,
+      "priority": 1,
+      "weight": 10,
+      "cost_per_1k_tokens": 0.002
+    }
+  ],
   "user_groups": [
     {
       "id": "group-dev",
@@ -75,35 +103,7 @@
           "type": "router_catalog",
           "config": {
             "strategy": "priority",
-            "cooldown_seconds": 10,
-            "routes": {
-              "gpt-4o-mini": [
-                {
-                  "model": "gpt-4o-mini",
-                  "channel": "openai-primary",
-                  "provider": "openai",
-                  "endpoint_url": "MOCK_UPSTREAM",
-                  "credential_ref": "mock-upstream-key",
-                  "allow_private": true,
-                  "priority": 1,
-                  "weight": 10,
-                  "cost_per_1k_tokens": 0.002
-                }
-              ],
-              "*": [
-                {
-                  "model": "gpt-mock",
-                  "channel": "openai-primary",
-                  "provider": "openai",
-                  "endpoint_url": "MOCK_UPSTREAM",
-                  "credential_ref": "mock-upstream-key",
-                  "allow_private": true,
-                  "priority": 1,
-                  "weight": 10,
-                  "cost_per_1k_tokens": 0.002
-                }
-              ]
-            }
+            "cooldown_seconds": 10
           }
         },
         {

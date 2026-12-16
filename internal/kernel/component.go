@@ -41,10 +41,11 @@ type Registrar interface {
 
 // ComponentDeps provides strictly bounded Core Services to Components (never CredentialStore or ResponseWriter).
 type ComponentDeps struct {
-	Metrics   core.MetricsSink
-	Audit     core.AuditSink
-	Quota     core.QuotaService
-	AuxClient core.AuxiliaryClient
+	Metrics      core.MetricsSink
+	Audit        core.AuditSink
+	Quota        core.QuotaService
+	AuxClient    core.AuxiliaryClient
+	ModelCatalog []core.ModelCatalogEntry
 }
 
 // Component is implemented by every governance module.

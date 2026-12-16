@@ -80,8 +80,8 @@ func RouterCatalogDescriptor() core.ComponentDescriptor {
 				{
 					Name:        "routes",
 					Type:        core.FieldObject,
-					Required:    true,
-					Description: "Map of logical_model -> []CatalogCandidate",
+					Required:    false,
+					Description: "Optional pipeline-local overrides (map of logical_model -> []CatalogCandidate); global model_catalog entries are loaded automatically",
 				},
 			},
 		},
@@ -89,7 +89,7 @@ func RouterCatalogDescriptor() core.ComponentDescriptor {
 	}
 }
 
-func NewRouterCatalog(id string, cfg map[string]any, _ kernel.ComponentDeps) (kernel.Component, error) {
+func NewRouterCatalog(id string, cfg map[string]any, deps kernel.ComponentDeps) (kernel.Component, error) {
 	strategy, _ := cfg["strategy"].(string)
 	cooldownSec, _ := cfg["cooldown_seconds"].(int)
 	if cooldownSec <= 0 {
@@ -104,34 +104,72 @@ func NewRouterCatalog(id string, cfg map[string]any, _ kernel.ComponentDeps) (ke
 		halfOpenProbes = 1
 	}
 
-	rawRoutes, _ := cfg["routes"].(map[string]any)
-	routesBytes, err := json.Marshal(rawRoutes)
-	if err != nil {
-		return nil, fmt.Errorf("marshal routes: %w", err)
+	routes := make(map[string][]CatalogCandidate)
+	for _, entry := range deps.ModelCatalog {
+		cand := CatalogCandidate{
+			Model:           entry.Model,
+			Channel:         entry.Channel,
+			Provider:        entry.Provider,
+			EndpointURL:     entry.EndpointURL,
+			CredentialRef:   entry.CredentialRef,
+			AuthHeader:      entry.AuthHeader,
+			AuthPrefix:      entry.AuthPrefix,
+			AllowPrivate:    entry.AllowPrivate,
+			Priority:        entry.Priority,
+			Weight:          entry.Weight,
+			CostPer1KTokens: entry.CostPer1KTokens,
+		}
+		if cand.Provider == "" {
+			cand.Provider = "openai"
+		}
+		if cand.Weight <= 0 {
+			cand.Weight = 1
+		}
+		routes[entry.LogicalModel] = append(routes[entry.LogicalModel], cand)
 	}
-	var routes map[string][]CatalogCandidate
-	if err := json.Unmarshal(routesBytes, &routes); err != nil {
-		return nil, fmt.Errorf("parse routes: %w", err)
+
+	if rawRoutes, ok := cfg["routes"].(map[string]any); ok && len(rawRoutes) > 0 {
+		routesBytes, err := json.Marshal(rawRoutes)
+		if err != nil {
+			return nil, fmt.Errorf("marshal routes: %w", err)
+		}
+		var localRoutes map[string][]CatalogCandidate
+		if err := json.Unmarshal(routesBytes, &localRoutes); err != nil {
+			return nil, fmt.Errorf("parse routes: %w", err)
+		}
+		for lm, list := range localRoutes {
+			if len(list) == 0 {
+				return nil, fmt.Errorf("route %q has no candidates", lm)
+			}
+			for _, cand := range list {
+				if cand.Provider == "" {
+					cand.Provider = "openai"
+				}
+				if cand.Weight <= 0 {
+					cand.Weight = 1
+				}
+				if cand.EndpointURL == "" || cand.Model == "" || cand.Channel == "" {
+					return nil, fmt.Errorf("route %q candidate requires model, channel, and endpoint_url", lm)
+				}
+				merged := routes[lm]
+				replaced := false
+				for i := range merged {
+					if merged[i].Model == cand.Model && merged[i].Channel == cand.Channel {
+						merged[i] = cand
+						replaced = true
+						break
+					}
+				}
+				if !replaced {
+					merged = append(merged, cand)
+				}
+				routes[lm] = merged
+			}
+		}
 	}
+
 	if len(routes) == 0 {
-		return nil, fmt.Errorf("router_catalog requires at least one logical model route")
-	}
-	for lm, list := range routes {
-		if len(list) == 0 {
-			return nil, fmt.Errorf("route %q has no candidates", lm)
-		}
-		for i := range list {
-			if list[i].Provider == "" {
-				list[i].Provider = "openai"
-			}
-			if list[i].Weight <= 0 {
-				list[i].Weight = 1
-			}
-			if list[i].EndpointURL == "" || list[i].Model == "" || list[i].Channel == "" {
-				return nil, fmt.Errorf("route %q candidate %d requires model, channel, and endpoint_url", lm, i)
-			}
-		}
-		routes[lm] = list
+		return nil, fmt.Errorf("router_catalog requires global model_catalog entries or local routes")
 	}
 
 	return &RouterCatalog{

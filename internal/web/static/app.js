@@ -1100,10 +1100,21 @@
       clearEl(tablePanel);
       const q = modelsSearchQuery.trim().toLowerCase();
       const filtered = state.models.filter(function (m) {
-        if (modelsPipelineFilter && m.pipeline_id !== modelsPipelineFilter) return false;
+        if (modelsPipelineFilter) {
+          if (m.scope === "global") {
+            const ps = m.pipelines || [];
+            if (ps.length > 0 && !ps.includes("*") && !ps.includes(modelsPipelineFilter)) {
+              return false;
+            }
+          } else if (m.pipeline_id !== modelsPipelineFilter) {
+            return false;
+          }
+        }
         if (!q) return true;
-        return [m.logical_model, m.target_model, m.channel, m.provider, m.endpoint_url, m.pipeline_id]
-          .some(function (v) { return String(v || "").toLowerCase().includes(q); });
+        return [
+          m.logical_model, m.target_model, m.channel, m.provider,
+          m.endpoint_url, m.pipeline_id, (m.pipelines || []).join(",")
+        ].some(function (v) { return String(v || "").toLowerCase().includes(q); });
       });
 
       const rows = filtered.map(function (m) {
@@ -1123,6 +1134,18 @@
           actionCell.appendChild(el("span", "muted text-sm", "只读"));
         }
 
+        let scopeCell;
+        if (m.scope === "global") {
+          const ps = (m.pipelines || []).filter(function (x) { return x && x !== "*"; });
+          if (ps.length === 0 || (m.pipelines || []).includes("*")) {
+            scopeCell = buildStatusTag("全部 Pipeline（全局共享）", "ok");
+          } else {
+            scopeCell = el("span", "mono text-sm", "指定 Pipeline: " + ps.join(", "));
+          }
+        } else {
+          scopeCell = el("span", "mono text-sm", "局部: " + (m.pipeline_id || "-") + " / " + (m.router_id || "-"));
+        }
+
         return [
           el("span", "mono", m.logical_model || "-"),
           el("span", "mono", m.target_model || "-"),
@@ -1130,13 +1153,13 @@
           m.provider || "-",
           buildStatusTag(m.strategy || "-", "neutral"),
           el("span", "mono", m.endpoint_url || "-"),
-          el("span", "mono", (m.pipeline_id || "-") + " / " + (m.router_id || "-")),
+          scopeCell,
           actionCell
         ];
       });
 
       tablePanel.appendChild(buildTable(
-        ["逻辑模型", "目标模型", "渠道", "Provider", "策略", "Endpoint URL", "Pipeline / 路由组件", "操作"],
+        ["逻辑模型", "目标模型", "渠道", "Provider", "策略", "Endpoint URL", "生效范围 (Pipeline)", "操作"],
         rows,
         { emptyText: "没有匹配条件的模型路由条目。" }
       ));
@@ -1157,53 +1180,89 @@
     }) || null;
   }
 
+  function findCatalogEntry(cfg, entry) {
+    if (!cfg || !entry) return null;
+    return (cfg.model_catalog || []).find(function (c) {
+      if (entry.id && c.id) return c.id === entry.id;
+      return c.logical_model === entry.logical_model && c.model === entry.target_model && c.channel === entry.channel;
+    }) || null;
+  }
+
   function openModelDrawer(existing) {
     const isEdit = Boolean(existing);
+    const isLocalLegacy = isEdit && existing.scope === "pipeline";
     const cfg = state.activeConfig;
     const pipelines = (cfg && cfg.pipelines) || [];
-    const existingCand = isEdit ? findRouterCandidate(cfg, existing) : null;
+    const existingCand = isEdit
+      ? (isLocalLegacy ? findRouterCandidate(cfg, existing) : findCatalogEntry(cfg, existing))
+      : null;
 
     openDrawer({
-      title: isEdit ? "编辑模型渠道" : "新增模型渠道",
-      subtitle: "写入 router_catalog 路由表并原子校验热更新",
+      title: isEdit ? "编辑模型渠道" : "新增模型渠道（全局模型目录）",
+      subtitle: isLocalLegacy
+        ? ("更新局部路由: " + existing.pipeline_id + " / " + existing.router_id)
+        : "维护全局模型渠道池；所有带 router_catalog 的 Pipeline 自动复用，也可限定仅部分 Pipeline 使用。",
       renderBody: function (body) {
         const pipeSel = el("select");
-        pipelines.forEach(function (p) {
-          const opt = el("option", "", p.id);
-          opt.value = p.id;
-          pipeSel.appendChild(opt);
-        });
-        if (isEdit && existing.pipeline_id) {
-          pipeSel.value = existing.pipeline_id;
+        const routerSel = el("select");
+        if (isLocalLegacy) {
+          pipelines.forEach(function (p) {
+            const opt = el("option", "", p.id);
+            opt.value = p.id;
+            pipeSel.appendChild(opt);
+          });
+          pipeSel.value = existing.pipeline_id || "";
           pipeSel.disabled = true;
-        } else if (state.selectedPipelineId) {
-          pipeSel.value = state.selectedPipelineId;
+
+          const rOpt = el("option", "", existing.router_id || "");
+          rOpt.value = existing.router_id || "";
+          routerSel.appendChild(rOpt);
+          routerSel.value = existing.router_id || "";
+          routerSel.disabled = true;
+
+          const legacyRow = el("div", "form-row-2");
+          legacyRow.appendChild(buildFormField("所在 Pipeline (局部覆盖)", pipeSel));
+          legacyRow.appendChild(buildFormField("路由组件", routerSel));
+          body.appendChild(legacyRow);
         }
 
-        const routerSel = el("select");
-        function refreshRouters() {
-          clearEl(routerSel);
-          const p = pipelines.find(function (item) { return item.id === pipeSel.value; });
-          const routers = ((p && p.components) || []).filter(function (c) {
-            return c.type === "router_catalog" || c.type === "router_basic";
+        let shareAllCheck = null;
+        const scopedPipeChecks = [];
+        if (!isLocalLegacy) {
+          const curScopes = (isEdit && existing.pipelines) ? existing.pipelines.filter(function (x) { return x && x !== "*"; }) : [];
+          const isAllPipes = !isEdit || curScopes.length === 0 || (existing.pipelines || []).includes("*");
+
+          const scopeSection = el("div", "form-group");
+          scopeSection.appendChild(el("label", "", "生效范围（允许哪些 Pipeline 调用）"));
+
+          const allLabel = el("label", "checkbox-row");
+          shareAllCheck = el("input");
+          shareAllCheck.type = "checkbox";
+          shareAllCheck.checked = isAllPipes;
+          allLabel.appendChild(shareAllCheck);
+          allLabel.appendChild(el("span", "", "全部 Pipeline 共享（所有 Pipeline 默认可用，无需逐条绑定）"));
+          scopeSection.appendChild(allLabel);
+
+          const pipePickWrap = el("div");
+          pipelines.forEach(function (p) {
+            const lbl = el("label", "checkbox-row");
+            const chk = el("input");
+            chk.type = "checkbox";
+            chk.checked = !isAllPipes && curScopes.includes(p.id);
+            lbl.appendChild(chk);
+            lbl.appendChild(el("span", "mono", p.id));
+            pipePickWrap.appendChild(lbl);
+            scopedPipeChecks.push({ id: p.id, chk: chk });
           });
-          routers.forEach(function (c) {
-            const opt = el("option", "", c.id + " (" + c.type + ")");
-            opt.value = c.id;
-            routerSel.appendChild(opt);
-          });
-          if (routers.length === 0) {
-            const emptyOpt = el("option", "", "当前 Pipeline 无路由组件");
-            emptyOpt.value = "";
-            routerSel.appendChild(emptyOpt);
+
+          function syncPipePickVisibility() {
+            setHidden(pipePickWrap, Boolean(shareAllCheck.checked));
           }
-          if (isEdit && existing.router_id) {
-            routerSel.value = existing.router_id;
-            routerSel.disabled = true;
-          }
+          shareAllCheck.addEventListener("change", syncPipePickVisibility);
+          syncPipePickVisibility();
+          scopeSection.appendChild(pipePickWrap);
+          body.appendChild(scopeSection);
         }
-        pipeSel.addEventListener("change", refreshRouters);
-        refreshRouters();
 
         const logicalInput = el("input");
         logicalInput.type = "text";
@@ -1228,41 +1287,36 @@
 
         const endpointInput = el("input");
         endpointInput.type = "text";
-        endpointInput.value = isEdit ? (existing.endpoint_url || "") : "MOCK_UPSTREAM";
-        endpointInput.placeholder = "MOCK_UPSTREAM 或 https://api.openai.com/v1/chat/completions";
+        endpointInput.value = isEdit ? (existing.endpoint_url || "") : resolveDefaultEndpointURL();
+        endpointInput.placeholder = "https://api.openai.com/v1/chat/completions";
 
         const credField = buildCredentialRefField({
           labelText: "上游凭证引用 (credential_ref)",
-          initialValue: (existingCand && existingCand.credential_ref) || "mock-upstream-key",
+          initialValue: (existingCand && existingCand.credential_ref) || (existing && existing.credential_ref) || "mock-upstream-key",
           hintText: "从加密凭证库选择或现场新建；仅受信任 Transport 层解密并注入请求头。"
         });
 
         const priorityInput = el("input");
         priorityInput.type = "number";
-        priorityInput.value = String((existingCand && existingCand.priority) || 1);
+        priorityInput.value = String((existingCand && existingCand.priority) || (existing && existing.priority) || 1);
 
         const weightInput = el("input");
         weightInput.type = "number";
-        weightInput.value = String((existingCand && existingCand.weight) || 10);
+        weightInput.value = String((existingCand && existingCand.weight) || (existing && existing.weight) || 10);
 
         const costInput = el("input");
         costInput.type = "number";
         costInput.step = "0.0001";
-        costInput.value = String((existingCand && existingCand.cost_per_1k_tokens) || 0.002);
+        costInput.value = String((existingCand && existingCand.cost_per_1k_tokens) || (existing && existing.cost_per_1k_tokens) || 0.002);
 
         const privLabel = el("label", "checkbox-row");
         const privCheck = el("input");
         privCheck.type = "checkbox";
-        privCheck.checked = existingCand ? Boolean(existingCand.allow_private) : true;
+        privCheck.checked = existingCand ? Boolean(existingCand.allow_private) : (existing ? Boolean(existing.allow_private) : true);
         privLabel.appendChild(privCheck);
         privLabel.appendChild(el("span", "", "允许访问私有网络 / Mock 地址 (allow_private)"));
 
         const errBox = el("div", "alert alert-danger hidden");
-
-        const row1 = el("div", "form-row-2");
-        row1.appendChild(buildFormField("目标 Pipeline", pipeSel));
-        row1.appendChild(buildFormField("路由组件", routerSel));
-        body.appendChild(row1);
 
         const row2 = el("div", "form-row-2");
         row2.appendChild(buildFormField("逻辑模型名称 (入参 model)", logicalInput));
@@ -1288,64 +1342,104 @@
 
         body._submitHandler = async function () {
           setHidden(errBox, true);
-          const pid = pipeSel.value;
-          const rid = routerSel.value;
           const logical = logicalInput.value.trim();
           const target = targetInput.value.trim();
           const channel = channelInput.value.trim();
           const endpoint = endpointInput.value.trim();
           const credRef = credField.getValue();
-          if (!pid || !rid || !logical || !target || !channel || !endpoint) {
-            errBox.textContent = "Pipeline、路由组件、逻辑模型、目标模型、渠道和 Endpoint 不能为空。";
+          if (!logical || !target || !channel || !endpoint) {
+            errBox.textContent = "逻辑模型、目标模型、渠道和 Endpoint 不能为空。";
             setHidden(errBox, false);
             return;
           }
 
-          const newCand = {
-            model: target,
-            channel: channel,
-            provider: providerSel.value,
-            endpoint_url: endpoint,
-            credential_ref: credRef || "mock-upstream-key",
-            allow_private: Boolean(privCheck.checked),
-            priority: Number(priorityInput.value) || 1,
-            weight: Number(weightInput.value) || 10,
-            cost_per_1k_tokens: Number(costInput.value) || 0.002
-          };
-
-          await mutateAndPublishConfig(function (draft) {
-            const p = (draft.pipelines || []).find(function (item) { return item.id === pid; });
-            if (!p) throw new Error("Pipeline 不存在: " + pid);
-            const comp = (p.components || []).find(function (c) { return c.id === rid; });
-            if (!comp) throw new Error("路由组件不存在: " + rid);
-
-            if (comp.type === "router_basic") {
-              comp.config = Object.assign({}, comp.config || {}, newCand);
-              return;
-            }
-            if (!comp.config) comp.config = {};
-            if (!comp.config.routes) comp.config.routes = {};
-
-            if (isEdit && existing.logical_model && comp.config.routes[existing.logical_model]) {
-              comp.config.routes[existing.logical_model] = comp.config.routes[existing.logical_model].filter(function (c) {
-                return !(c.model === existing.target_model && c.channel === existing.channel);
+          if (isLocalLegacy) {
+            const pid = pipeSel.value;
+            const rid = routerSel.value;
+            const newCand = {
+              model: target,
+              channel: channel,
+              provider: providerSel.value,
+              endpoint_url: endpoint,
+              credential_ref: credRef || "mock-upstream-key",
+              allow_private: Boolean(privCheck.checked),
+              priority: Number(priorityInput.value) || 1,
+              weight: Number(weightInput.value) || 10,
+              cost_per_1k_tokens: Number(costInput.value) || 0.002
+            };
+            await mutateAndPublishConfig(function (draft) {
+              const p = (draft.pipelines || []).find(function (item) { return item.id === pid; });
+              if (!p) throw new Error("Pipeline 不存在: " + pid);
+              const comp = (p.components || []).find(function (c) { return c.id === rid; });
+              if (!comp) throw new Error("路由组件不存在: " + rid);
+              if (comp.type === "router_basic") {
+                comp.config = Object.assign({}, comp.config || {}, newCand);
+                return;
+              }
+              if (!comp.config) comp.config = {};
+              if (!comp.config.routes) comp.config.routes = {};
+              if (existing.logical_model && comp.config.routes[existing.logical_model]) {
+                comp.config.routes[existing.logical_model] = comp.config.routes[existing.logical_model].filter(function (c) {
+                  return !(c.model === existing.target_model && c.channel === existing.channel);
+                });
+                if (comp.config.routes[existing.logical_model].length === 0) delete comp.config.routes[existing.logical_model];
+              }
+              const targetList = comp.config.routes[logical] || [];
+              const idx = targetList.findIndex(function (c) {
+                return c.model === newCand.model && c.channel === newCand.channel;
               });
-              if (comp.config.routes[existing.logical_model].length === 0) {
-                delete comp.config.routes[existing.logical_model];
+              if (idx >= 0) targetList[idx] = newCand;
+              else targetList.push(newCand);
+              comp.config.routes[logical] = targetList;
+            }, "模型渠道已更新并发布生效");
+          } else {
+            let scopedPipelines = [];
+            if (!shareAllCheck.checked) {
+              scopedPipelines = scopedPipeChecks.filter(function (sp) { return sp.chk.checked; }).map(function (sp) { return sp.id; });
+              if (scopedPipelines.length === 0) {
+                errBox.textContent = "取消「全部 Pipeline 共享」时，请至少勾选一条生效 Pipeline。";
+                setHidden(errBox, false);
+                return;
               }
             }
-
-            const targetList = comp.config.routes[logical] || [];
-            const idx = targetList.findIndex(function (c) {
-              return c.model === newCand.model && c.channel === newCand.channel;
-            });
-            if (idx >= 0) {
-              targetList[idx] = newCand;
-            } else {
-              targetList.push(newCand);
-            }
-            comp.config.routes[logical] = targetList;
-          }, isEdit ? "模型渠道已更新并发布生效" : "新模型渠道已添加并发布生效");
+            const catalogEntry = {
+              id: (existingCand && existingCand.id) || (existing && existing.id) || ("cat-" + String(Date.now()).slice(-6)),
+              logical_model: logical,
+              model: target,
+              channel: channel,
+              provider: providerSel.value,
+              endpoint_url: endpoint,
+              credential_ref: credRef || "mock-upstream-key",
+              allow_private: Boolean(privCheck.checked),
+              priority: Number(priorityInput.value) || 1,
+              weight: Number(weightInput.value) || 10,
+              cost_per_1k_tokens: Number(costInput.value) || 0.002,
+              pipelines: scopedPipelines
+            };
+            await mutateAndPublishConfig(function (draft) {
+              if (!Array.isArray(draft.model_catalog)) draft.model_catalog = [];
+              if (isEdit) {
+                const idx = draft.model_catalog.findIndex(function (c) {
+                  if (existing.id && c.id) return c.id === existing.id;
+                  return c.logical_model === existing.logical_model && c.model === existing.target_model && c.channel === existing.channel;
+                });
+                if (idx >= 0) {
+                  draft.model_catalog[idx] = catalogEntry;
+                } else {
+                  draft.model_catalog.push(catalogEntry);
+                }
+              } else {
+                const dupIdx = draft.model_catalog.findIndex(function (c) {
+                  return c.logical_model === catalogEntry.logical_model && c.model === catalogEntry.model && c.channel === catalogEntry.channel;
+                });
+                if (dupIdx >= 0) {
+                  draft.model_catalog[dupIdx] = catalogEntry;
+                } else {
+                  draft.model_catalog.push(catalogEntry);
+                }
+              }
+            }, isEdit ? "全局模型渠道已更新并发布生效" : "新模型渠道已加入全局目录并发布生效");
+          }
 
           closeDrawer();
           await renderModels();
@@ -1388,9 +1482,12 @@
       showToast("router_basic 为单路由基础组件，请在组件中心调整或替换为 router_catalog", "warn");
       return;
     }
+    const targetDesc = entry.scope === "global"
+      ? "全局模型目录"
+      : (entry.pipeline_id + " / " + entry.router_id);
     const ok = await showConfirm({
       title: "删除模型路由渠道",
-      message: "确定从 " + entry.pipeline_id + " / " + entry.router_id + " 中移除逻辑模型「" + entry.logical_model + "」到渠道「" + entry.channel + "」的路由吗？",
+      message: "确定从「" + targetDesc + "」中移除逻辑模型「" + entry.logical_model + "」到渠道「" + entry.channel + "」的路由吗？",
       confirmText: "确认删除",
       danger: true
     });
@@ -1398,6 +1495,13 @@
 
     try {
       await mutateAndPublishConfig(function (draft) {
+        if (entry.scope === "global") {
+          draft.model_catalog = (draft.model_catalog || []).filter(function (c) {
+            if (entry.id && c.id) return c.id !== entry.id;
+            return !(c.logical_model === entry.logical_model && c.model === entry.target_model && c.channel === entry.channel);
+          });
+          return;
+        }
         const p = (draft.pipelines || []).find(function (item) { return item.id === entry.pipeline_id; });
         if (!p) throw new Error("Pipeline 不存在");
         const comp = (p.components || []).find(function (c) { return c.id === entry.router_id; });
@@ -2635,6 +2739,12 @@
   }
 
   function resolveDefaultEndpointURL() {
+    const catalog = (state.activeConfig && state.activeConfig.model_catalog) || [];
+    for (let i = 0; i < catalog.length; i += 1) {
+      if (catalog[i] && typeof catalog[i].endpoint_url === "string" && /^https?:\/\//i.test(catalog[i].endpoint_url)) {
+        return catalog[i].endpoint_url;
+      }
+    }
     const pipes = (state.activeConfig && state.activeConfig.pipelines) || [];
     for (let i = 0; i < pipes.length; i += 1) {
       const comps = pipes[i].components || [];
@@ -3177,7 +3287,7 @@
         includeRouter.type = "checkbox";
         includeRouter.checked = true;
         includeRouterLabel.appendChild(includeRouter);
-        includeRouterLabel.appendChild(el("span", "", "同时挂载默认 router_catalog（包含 gpt-4o-mini 路由）"));
+        includeRouterLabel.appendChild(el("span", "", "同时挂载 router_catalog（自动复用全局模型与渠道目录）"));
 
         const setGlobalDefLabel = el("label", "checkbox-row");
         const setGlobalDefCheck = el("input");
@@ -3227,27 +3337,28 @@
               config: { policy_version: draft.policy_version || "v1", blocked_patterns: ["BLOCK_ME"] }
             }];
             if (includeRouter.checked) {
+              const hasGlobalCatalog = Array.isArray(draft.model_catalog) && draft.model_catalog.length > 0;
+              const routerCfg = { strategy: "priority", cooldown_seconds: 10 };
+              if (!hasGlobalCatalog) {
+                routerCfg.routes = {
+                  "gpt-4o-mini": [{
+                    model: "gpt-4o-mini",
+                    channel: "openai-primary",
+                    provider: "openai",
+                    endpoint_url: defaultEndpoint,
+                    credential_ref: "mock-upstream-key",
+                    allow_private: true,
+                    priority: 1,
+                    weight: 10,
+                    cost_per_1k_tokens: 0.002
+                  }]
+                };
+              }
               comps.push({
                 id: pid + "-router",
                 type: "router_catalog",
                 enabled: true,
-                config: {
-                  strategy: "priority",
-                  cooldown_seconds: 10,
-                  routes: {
-                    "gpt-4o-mini": [{
-                      model: "gpt-4o-mini",
-                      channel: "openai-primary",
-                      provider: "openai",
-                      endpoint_url: defaultEndpoint,
-                      credential_ref: "mock-upstream-key",
-                      allow_private: true,
-                      priority: 1,
-                      weight: 10,
-                      cost_per_1k_tokens: 0.002
-                    }]
-                  }
-                }
+                config: routerCfg
               });
             }
             draft.pipelines.push({ id: pid, components: comps });
@@ -3718,6 +3829,14 @@
               }
               t.allowed_pipelines = allowed;
             });
+
+            if (newId !== pipelineId && Array.isArray(draft.model_catalog)) {
+              draft.model_catalog.forEach(function (entry) {
+                if (Array.isArray(entry.pipelines) && entry.pipelines.length > 0) {
+                  entry.pipelines = replacePipelineIDInList(entry.pipelines, pipelineId, newId);
+                }
+              });
+            }
           }, "Pipeline「" + newId + "」已保存并热更新生效");
 
           state.selectedPipelineId = newId;
@@ -3995,6 +4114,16 @@
             k.allowed_pipelines = k.allowed_pipelines.filter(function (pid) { return pid !== pipelineId; });
           }
         });
+        if (Array.isArray(draft.model_catalog)) {
+          draft.model_catalog = draft.model_catalog.filter(function (entry) {
+            if (!Array.isArray(entry.pipelines) || entry.pipelines.length === 0) return true;
+            if (!entry.pipelines.includes(pipelineId)) return true;
+            const next = entry.pipelines.filter(function (pid) { return pid !== pipelineId; });
+            if (next.length === 0) return false;
+            entry.pipelines = next;
+            return true;
+          });
+        }
         if (draft.entrypoint_mappings) {
           Object.keys(draft.entrypoint_mappings).forEach(function (k) {
             if (draft.entrypoint_mappings[k] === pipelineId) delete draft.entrypoint_mappings[k];
