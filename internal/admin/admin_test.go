@@ -12,6 +12,7 @@ import (
 	"llm-gateway/internal/admin"
 	"llm-gateway/internal/components"
 	"llm-gateway/internal/core"
+	"llm-gateway/internal/crypto"
 	"llm-gateway/internal/kernel"
 	"llm-gateway/internal/metering"
 	"llm-gateway/internal/provider"
@@ -69,6 +70,12 @@ func TestAdminRBACPublishRollbackRevokeAndMetrics(t *testing.T) {
 	eng.SetLedger(ledger, true)
 
 	adm := admin.NewHandler(mgr, reg, deps, metrics, audit, ledger, cfg)
+	encCreds, err := crypto.NewEncryptedCredentialStore(make([]byte, 32))
+	if err != nil {
+		t.Fatalf("NewEncryptedCredentialStore: %v", err)
+	}
+	_ = encCreds.SetForTenant("t2", "t2-upstream-key", "sk-t2-initial-secret")
+	adm.SetCredentialStore(encCreds)
 	data := kernel.NewHTTPHandler(eng, nil)
 
 	doAdmin := func(method, path, token string, body any) *httptest.ResponseRecorder {
@@ -215,5 +222,32 @@ func TestAdminRBACPublishRollbackRevokeAndMetrics(t *testing.T) {
 	data.ServeHTTP(wData3, reqData3)
 	if wData3.Code != http.StatusOK {
 		t.Fatalf("newly created key MUST succeed on data plane immediately, got %d body=%s", wData3.Code, wData3.Body.String())
+	}
+
+	// 9. Credential CRUD & RBAC: cross-tenant rejected, plaintext never leaked in list/upsert response
+	if w := doAdmin("POST", "/api/v1/credentials/upsert", "tadmin-secret", map[string]string{
+		"ref":       "t2-upstream-key",
+		"tenant_id": "t1",
+		"secret":    "sk-hijack",
+	}); w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 cross-tenant credential overwrite, got %d body=%s", w.Code, w.Body.String())
+	}
+	wCredUp := doAdmin("POST", "/api/v1/credentials/upsert", "tadmin-secret", map[string]string{
+		"ref":       "sg-llm-key",
+		"tenant_id": "t1",
+		"secret":    "sk-secretguard-super-secret",
+	})
+	if wCredUp.Code != http.StatusOK || strings.Contains(wCredUp.Body.String(), "sk-secretguard-super-secret") {
+		t.Fatalf("unexpected credential upsert response: code=%d body=%s", wCredUp.Code, wCredUp.Body.String())
+	}
+	wCredList := doAdmin("GET", "/api/v1/credentials", "tadmin-secret", nil)
+	if wCredList.Code != http.StatusOK || !strings.Contains(wCredList.Body.String(), "sg-llm-key") || strings.Contains(wCredList.Body.String(), "t2-upstream-key") || strings.Contains(wCredList.Body.String(), "sk-secretguard-super-secret") {
+		t.Fatalf("unexpected tenant credential list: code=%d body=%s", wCredList.Code, wCredList.Body.String())
+	}
+	if w := doAdmin("POST", "/api/v1/credentials/delete", "tadmin-secret", map[string]string{"ref": "t2-upstream-key"}); w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 cross-tenant credential delete, got %d", w.Code)
+	}
+	if w := doAdmin("POST", "/api/v1/credentials/delete", "tadmin-secret", map[string]string{"ref": "sg-llm-key"}); w.Code != http.StatusOK {
+		t.Fatalf("expected 200 own-tenant credential delete, got %d body=%s", w.Code, w.Body.String())
 	}
 }

@@ -1168,6 +1168,29 @@ tbody tr.clickable-row {
   }
 }
 
+.field-row-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.field-row-inline select,
+.field-row-inline input {
+  flex: 1;
+  min-width: 0;
+}
+
+.inline-cred-box {
+  background-color: var(--surface-muted);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

@@ -12,12 +12,22 @@ import (
 	"llm-gateway/internal/kernel"
 )
 
-const SecretGuardType = "secret_guard"
+const (
+	SecretGuardType = "secret_guard"
 
-// SecretGuard integrates with an external SecretGuard inspection service at H02 and H11.
+	SecretGuardModeCustomHTTP       = "custom_http"
+	SecretGuardModeOpenAICompatible = "openai_compatible"
+
+	defaultSecretGuardSystemPrompt = `You are a strict DLP and safety classifier. Inspect the user content for leaked secrets, credentials, or policy violations. Reply ONLY with a JSON object: {"action":"allow"|"block","reason":"short reason"}.`
+)
+
+// SecretGuard integrates with an external SecretGuard inspection service or OpenAI-compatible safety LLM at H02 and H11.
 // It fails closed when unavailable and reuses H02 results in H11 ONLY if content & policy version did not change.
 type SecretGuard struct {
 	id            string
+	mode          string
+	model         string
+	systemPrompt  string
 	endpointURL   string
 	policyVersion string
 	timeout       time.Duration
@@ -30,16 +40,19 @@ type SecretGuard struct {
 func SecretGuardDescriptor() core.ComponentDescriptor {
 	return core.ComponentDescriptor{
 		Type:        SecretGuardType,
-		Version:     "1.0.0",
-		Description: "External SecretGuard DLP/safety adapter with fail-closed enforcement and revision-bound H02->H11 reuse",
+		Version:     "1.1.0",
+		Description: "External SecretGuard DLP or OpenAI-compatible safety LLM adapter with fail-closed enforcement and H02->H11 revision check",
 		Schema: core.ConfigSchema{
 			Fields: []core.FieldSchema{
-				{Name: "endpoint_url", Type: core.FieldString, Required: true, Description: "SecretGuard inspection HTTP endpoint"},
+				{Name: "mode", Type: core.FieldString, Default: SecretGuardModeCustomHTTP, Enum: []string{SecretGuardModeCustomHTTP, SecretGuardModeOpenAICompatible}, Description: "External inspection protocol: custom DLP HTTP API or OpenAI-compatible safety model"},
+				{Name: "endpoint_url", Type: core.FieldString, Required: true, Description: "External SecretGuard HTTP endpoint or OpenAI-compatible chat completions URL"},
+				{Name: "model", Type: core.FieldString, Default: "", Description: "External safety model name (e.g. llama-guard-3, qwen-guard, gpt-4o-mini), required for openai_compatible mode"},
+				{Name: "credential_ref", Type: core.FieldString, Default: "", Description: "Encrypted credential reference (injected as Bearer token by SafeTransport)"},
+				{Name: "system_prompt", Type: core.FieldString, Default: defaultSecretGuardSystemPrompt, Description: "Safety classification prompt used in openai_compatible mode"},
 				{Name: "policy_version", Type: core.FieldString, Default: "v1", Description: "SecretGuard policy version"},
 				{Name: "timeout_ms", Type: core.FieldInt, Default: 2000, Min: core.PtrFloat64(50), Max: core.PtrFloat64(30000), Description: "Inspection timeout in ms"},
-				{Name: "fail_closed", Type: core.FieldBool, Default: true, Description: "Reject request if SecretGuard is unavailable or times out"},
-				{Name: "allow_private", Type: core.FieldBool, Default: false, Description: "Allow authorized private endpoint"},
-				{Name: "credential_ref", Type: core.FieldString, Default: "", Description: "Optional credential reference for SecretGuard"},
+				{Name: "fail_closed", Type: core.FieldBool, Default: true, Description: "Reject request if SecretGuard is unavailable or returns invalid output"},
+				{Name: "allow_private", Type: core.FieldBool, Default: false, Description: "Allow authorized private/internal endpoint"},
 			},
 		},
 		MountedHooks: []core.HookID{core.H02OnRequestReady, core.H11OnUpstreamRequestReady},
@@ -47,6 +60,23 @@ func SecretGuardDescriptor() core.ComponentDescriptor {
 }
 
 func NewSecretGuard(id string, cfg map[string]any, deps kernel.ComponentDeps) (kernel.Component, error) {
+	mode, _ := cfg["mode"].(string)
+	if mode == "" {
+		mode = SecretGuardModeCustomHTTP
+	}
+	if mode != SecretGuardModeCustomHTTP && mode != SecretGuardModeOpenAICompatible {
+		return nil, fmt.Errorf("secret_guard %q: unsupported mode %q", id, mode)
+	}
+	model, _ := cfg["model"].(string)
+	model = strings.TrimSpace(model)
+	if mode == SecretGuardModeOpenAICompatible && model == "" {
+		return nil, fmt.Errorf("secret_guard %q: model is required when mode is %s", id, SecretGuardModeOpenAICompatible)
+	}
+	sysPrompt, _ := cfg["system_prompt"].(string)
+	if strings.TrimSpace(sysPrompt) == "" {
+		sysPrompt = defaultSecretGuardSystemPrompt
+	}
+
 	ep, _ := cfg["endpoint_url"].(string)
 	pv, _ := cfg["policy_version"].(string)
 	if pv == "" {
@@ -62,6 +92,9 @@ func NewSecretGuard(id string, cfg map[string]any, deps kernel.ComponentDeps) (k
 
 	return &SecretGuard{
 		id:            id,
+		mode:          mode,
+		model:         model,
+		systemPrompt:  sysPrompt,
 		endpointURL:   ep,
 		policyVersion: pv,
 		timeout:       time.Duration(tms) * time.Millisecond,
@@ -152,10 +185,22 @@ func (s *SecretGuard) inspect(ctx context.Context, reqID, content string) kernel
 		return kernel.Continue()
 	}
 
-	payload, _ := json.Marshal(map[string]any{
-		"policy_version": s.policyVersion,
-		"content":        content,
-	})
+	var payload []byte
+	if s.mode == SecretGuardModeOpenAICompatible {
+		payload, _ = json.Marshal(map[string]any{
+			"model":       s.model,
+			"temperature": 0,
+			"messages": []map[string]string{
+				{"role": "system", "content": s.systemPrompt},
+				{"role": "user", "content": fmt.Sprintf("[policy_version=%s]\n%s", s.policyVersion, content)},
+			},
+		})
+	} else {
+		payload, _ = json.Marshal(map[string]any{
+			"policy_version": s.policyVersion,
+			"content":        content,
+		})
+	}
 	hdrs := make(http.Header)
 	hdrs.Set("Content-Type", "application/json")
 
@@ -178,11 +223,29 @@ func (s *SecretGuard) inspect(ctx context.Context, reqID, content string) kernel
 		return kernel.Continue()
 	}
 
+	verdictBytes := body
+	if s.mode == SecretGuardModeOpenAICompatible {
+		var oaResp struct {
+			Choices []struct {
+				Message struct {
+					Content string `json:"content"`
+				} `json:"message"`
+			} `json:"choices"`
+		}
+		if jerr := json.Unmarshal(body, &oaResp); jerr != nil || len(oaResp.Choices) == 0 {
+			if s.failClosed {
+				return kernel.Reject(core.NewError(core.CodeServiceUnavailable, core.SourceComponent, "invalid OpenAI-compatible secret_guard response (fail closed)", false).WithRequestID(reqID))
+			}
+			return kernel.Continue()
+		}
+		verdictBytes = []byte(extractJSONObject(oaResp.Choices[0].Message.Content))
+	}
+
 	var resp struct {
 		Action string `json:"action"`
 		Reason string `json:"reason"`
 	}
-	if jerr := json.Unmarshal(body, &resp); jerr != nil || (resp.Action != "allow" && resp.Action != "block") {
+	if jerr := json.Unmarshal(verdictBytes, &resp); jerr != nil || (resp.Action != "allow" && resp.Action != "block") {
 		if s.failClosed {
 			return kernel.Reject(core.NewError(core.CodeServiceUnavailable, core.SourceComponent, "invalid secret_guard response (fail closed)", false).WithRequestID(reqID))
 		}
@@ -196,4 +259,14 @@ func (s *SecretGuard) inspect(ctx context.Context, reqID, content string) kernel
 		return kernel.Reject(core.NewError(core.CodePolicyViolation, core.SourceComponent, msg, false).WithRequestID(reqID))
 	}
 	return kernel.Continue()
+}
+
+func extractJSONObject(raw string) string {
+	s := strings.TrimSpace(raw)
+	if start := strings.IndexByte(s, '{'); start >= 0 {
+		if end := strings.LastIndexByte(s, '}'); end > start {
+			return s[start : end+1]
+		}
+	}
+	return s
 }

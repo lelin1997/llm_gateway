@@ -1,0 +1,232 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"llm-gateway/internal/admin"
+	"llm-gateway/internal/components"
+	"llm-gateway/internal/config"
+	"llm-gateway/internal/core"
+	"llm-gateway/internal/crypto"
+	"llm-gateway/internal/kernel"
+	"llm-gateway/internal/metering"
+	"llm-gateway/internal/provider"
+	"llm-gateway/internal/quota"
+	"llm-gateway/internal/transport"
+	"llm-gateway/internal/web"
+)
+
+func main() {
+	cfgPath := flag.String("config", "configs/m0-local.json", "Path to gateway JSON or YAML config")
+	listenAddr := flag.String("addr", "127.0.0.1:18080", "Listen address (use 127.0.0.1 for local runs)")
+	mode := flag.String("mode", "all", "Server mode: all | data | control")
+	ledgerPath := flag.String("ledger", "var/attempt-ledger.jsonl", "Path to durable attempt metering ledger (when -pg-dsn empty)")
+	pgDSN := flag.String("pg-dsn", os.Getenv("GATEWAY_PG_DSN"), "Optional PostgreSQL DSN for durable attempt ledger")
+	redisAddr := flag.String("redis-addr", os.Getenv("GATEWAY_REDIS_ADDR"), "Optional Redis address for distributed quota engine")
+	enableMock := flag.Bool("mock-upstream", true, "Run built-in local mock upstream server on 127.0.0.1")
+	flag.Parse()
+
+	var mockURL string
+	if *enableMock {
+		mockSrv, _ := provider.NewMockUpstreamServer(func(attempt int, r *http.Request, body []byte, w http.ResponseWriter) {
+			var req map[string]any
+			_ = json.Unmarshal(body, &req)
+			stream, _ := req["stream"].(bool)
+			model, _ := req["model"].(string)
+			if model == "" {
+				model = "gpt-mock"
+			}
+			if stream {
+				provider.WriteMockSSEResponse(w, model, []string{"Hello ", "from ", "LLM Gateway!"}, &core.Usage{
+					PromptTokens: 12, CompletionTokens: 6, TotalTokens: 18, CachedTokens: 4,
+				}, 0)
+				return
+			}
+			provider.WriteMockJSONResponse(w, model, "Hello from LLM Gateway M0!", core.Usage{
+				PromptTokens: 12, CompletionTokens: 6, TotalTokens: 18, CachedTokens: 4,
+			})
+		})
+		defer mockSrv.Close()
+		mockURL = mockSrv.URL + "/v1/chat/completions"
+		log.Printf("mock upstream listening on %s", mockURL)
+	}
+
+	reg := kernel.NewRegistry()
+	if err := components.RegisterAll(reg); err != nil {
+		log.Fatalf("register components: %v", err)
+	}
+
+	metrics := core.NewInMemoryMetrics()
+	audit := core.NewInMemoryAudit()
+	creds, err := crypto.NewEncryptedCredentialStoreFromEnv()
+	if err != nil {
+		log.Fatalf("init encrypted credential store: %v", err)
+	}
+	_ = creds.SetForTenant("tenant-demo", "mock-upstream-key", "sk-mock-upstream-secret-value")
+
+	tr := transport.NewSafeTransport(creds, transport.Config{
+		ConnectTimeout: 3 * time.Second,
+		TTFBTimeout:    15 * time.Second,
+		IdleTimeout:    30 * time.Second,
+	})
+
+	var ledger core.AttemptLedger
+	if *pgDSN != "" {
+		pgL, err := metering.NewPGLedger(context.Background(), *pgDSN)
+		if err != nil {
+			log.Fatalf("connect postgres ledger: %v", err)
+		}
+		defer pgL.Close()
+		if err := pgL.EnsureSchema(context.Background()); err != nil {
+			log.Fatalf("ensure pg schema: %v", err)
+		}
+		ledger = pgL
+		log.Printf("using PostgreSQL durable attempt ledger")
+	} else {
+		fl, err := metering.NewFileLedger(*ledgerPath)
+		if err != nil {
+			log.Fatalf("open durable ledger %s: %v", *ledgerPath, err)
+		}
+		ledger = fl
+	}
+	recovered, err := ledger.RecoverOnStartup(context.Background())
+	if err != nil {
+		log.Fatalf("recover ledger: %v", err)
+	}
+	if recovered > 0 {
+		log.Printf("recovered %d pre-crash pending attempts into pending_reconcile", recovered)
+	}
+
+	var quotaSvc core.QuotaService
+	if *redisAddr != "" {
+		rq, err := quota.NewRedisQuotaEngine(*redisAddr, "llmgw")
+		if err != nil {
+			log.Fatalf("connect redis quota engine: %v", err)
+		}
+		defer rq.Close()
+		quotaSvc = rq
+		log.Printf("using Redis distributed quota engine at %s", *redisAddr)
+	}
+
+	loadConfig := func() (kernel.GatewayConfig, error) {
+		raw, err := os.ReadFile(*cfgPath)
+		if err != nil {
+			return kernel.GatewayConfig{}, err
+		}
+		if mockURL != "" {
+			raw = []byte(strings.ReplaceAll(string(raw), "MOCK_UPSTREAM", mockURL))
+		}
+		return config.ParseGatewayConfig(raw)
+	}
+
+	cfg, err := loadConfig()
+	if err != nil {
+		log.Fatalf("load config %s: %v", *cfgPath, err)
+	}
+
+	deps := kernel.ComponentDeps{
+		Metrics:   metrics,
+		Audit:     audit,
+		Quota:     quotaSvc,
+		AuxClient: tr,
+	}
+	mgr, err := kernel.NewSnapshotManager(cfg, reg, deps)
+	if err != nil {
+		log.Fatalf("compile initial snapshot: %v", err)
+	}
+
+	providers := map[string]provider.Provider{
+		"mock-openai": provider.NewMockProvider("mock-openai", nil),
+		"openai":      provider.NewOpenAIProvider("openai", nil),
+		"anthropic":   provider.NewAnthropicProvider("anthropic", nil),
+	}
+	engine := kernel.NewEngine(mgr, providers, tr, metrics, audit)
+	engine.SetLedger(ledger, true)
+
+	reloadFn := func() error {
+		newCfg, err := loadConfig()
+		if err != nil {
+			return err
+		}
+		return mgr.Reload(context.Background(), newCfg, 5*time.Second)
+	}
+
+	dataHandler := kernel.NewHTTPHandler(engine, reloadFn)
+	controlHandler := admin.NewHandler(mgr, reg, deps, metrics, audit, ledger, cfg)
+	controlHandler.SetMode(*mode)
+	controlHandler.SetCredentialStore(creds)
+	webHandler := web.Handler()
+
+	mux := http.NewServeMux()
+	switch *mode {
+	case "data":
+		mux.Handle("/", dataHandler)
+	case "control":
+		mux.Handle("/api/v1/", controlHandler)
+		mux.Handle("/metrics", controlHandler)
+		mux.Handle("/ui/", webHandler)
+		mux.Handle("/healthz", dataHandler)
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/" {
+				http.Redirect(w, r, "/ui/", http.StatusFound)
+				return
+			}
+			http.NotFound(w, r)
+		})
+	default: // "all"
+		mux.Handle("/api/v1/", controlHandler)
+		mux.Handle("/metrics", controlHandler)
+		mux.Handle("/ui/", webHandler)
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/" {
+				http.Redirect(w, r, "/ui/", http.StatusFound)
+				return
+			}
+			dataHandler.ServeHTTP(w, r)
+		})
+	}
+
+	srv := &http.Server{
+		Addr:              *listenAddr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	sighup := make(chan os.Signal, 1)
+	signal.Notify(sighup, syscall.SIGHUP)
+	go func() {
+		for range sighup {
+			if err := reloadFn(); err != nil {
+				log.Printf("SIGHUP reload failed (kept old snapshot): %v", err)
+			} else {
+				log.Printf("SIGHUP reloaded snapshot version=%s", mgr.Current().Version)
+			}
+		}
+	}()
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+
+	go func() {
+		log.Printf("llm-gateway (%s) listening on http://%s (snapshot=%s)", *mode, *listenAddr, mgr.Current().Version)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("listen error: %v", err)
+		}
+	}()
+
+	<-stop
+	log.Printf("shutting down gracefully...")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(ctx)
+	_ = engine.Close(ctx)
+}

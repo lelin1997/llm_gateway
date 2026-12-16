@@ -17,6 +17,7 @@
     activeConfig: null,
     versionsData: null,
     tenantsData: null,
+    credentials: [],
     attempts: [],
     auditEvents: [],
     cluster: null
@@ -341,6 +342,175 @@
       group.appendChild(el("p", "field-hint", hintText));
     }
     return group;
+  }
+
+  function buildCredentialRefField(options) {
+    const opts = options || {};
+    const group = el("div", "form-group");
+    group.appendChild(el("label", "", opts.labelText || "凭证引用 (credential_ref)"));
+
+    const row = el("div", "field-row-inline");
+    const sel = el("select");
+    const toggleBtn = el("button", "btn btn-secondary btn-sm", "+ 新建外部凭证");
+    toggleBtn.type = "button";
+    row.appendChild(sel);
+    row.appendChild(toggleBtn);
+    group.appendChild(row);
+
+    const customWrap = el("div", "hidden");
+    const customInput = el("input");
+    customInput.type = "text";
+    customInput.placeholder = "输入自定义凭证引用名（仅标识，不填明文密钥）";
+    customWrap.appendChild(customInput);
+    group.appendChild(customWrap);
+
+    function syncOptions(targetValue) {
+      const creds = state.credentials || [];
+      clearEl(sel);
+
+      const emptyOpt = el("option", "", "不使用凭证 (留空)");
+      emptyOpt.value = "";
+      sel.appendChild(emptyOpt);
+
+      creds.forEach(function (c) {
+        const o = el("option", "", c.ref + " (" + c.tenant_id + ")");
+        o.value = c.ref;
+        sel.appendChild(o);
+      });
+
+      const customOpt = el("option", "", "手动输入其他引用名...");
+      customOpt.value = "__custom__";
+      sel.appendChild(customOpt);
+
+      const v = String(targetValue || "").trim();
+      if (!v) {
+        sel.value = "";
+        setHidden(customWrap, true);
+      } else if (creds.some(function (c) { return c.ref === v; })) {
+        sel.value = v;
+        setHidden(customWrap, true);
+      } else {
+        sel.value = "__custom__";
+        customInput.value = v;
+        setHidden(customWrap, false);
+      }
+    }
+
+    sel.addEventListener("change", function () {
+      setHidden(customWrap, sel.value !== "__custom__");
+    });
+
+    const inlineBox = el("div", "inline-cred-box hidden");
+    const tenants = (state.tenantsData && state.tenantsData.tenants) || [];
+    const inlineTenantSel = el("select");
+    if (tenants.length > 0) {
+      tenants.forEach(function (t) {
+        const o = el("option", "", "租户: " + t.id);
+        o.value = t.id;
+        inlineTenantSel.appendChild(o);
+      });
+    } else if (state.session && state.session.tenant_id) {
+      const o = el("option", "", "租户: " + state.session.tenant_id);
+      o.value = state.session.tenant_id;
+      inlineTenantSel.appendChild(o);
+    }
+    if (!isPlatformAdmin() && state.session && state.session.tenant_id) {
+      inlineTenantSel.value = state.session.tenant_id;
+      inlineTenantSel.disabled = true;
+    }
+
+    const inlineRefInput = el("input");
+    inlineRefInput.type = "text";
+    inlineRefInput.placeholder = "凭证引用名（如 secretguard-llm-key）";
+
+    const inlineSecretWrap = el("div", "input-with-action");
+    const inlineSecretInput = el("input");
+    inlineSecretInput.type = "password";
+    inlineSecretInput.placeholder = "输入外部 API Secret / Token（AES-256-GCM 加密保存）";
+    const inlineVisBtn = el("button", "btn-ghost-inline", "显示");
+    inlineVisBtn.type = "button";
+    inlineVisBtn.addEventListener("click", function () {
+      if (inlineSecretInput.type === "password") {
+        inlineSecretInput.type = "text";
+        inlineVisBtn.textContent = "隐藏";
+      } else {
+        inlineSecretInput.type = "password";
+        inlineVisBtn.textContent = "显示";
+      }
+    });
+    inlineSecretWrap.appendChild(inlineSecretInput);
+    inlineSecretWrap.appendChild(inlineVisBtn);
+
+    const inlineErr = el("div", "alert alert-danger hidden");
+    const inlineActions = el("div", "row-actions");
+    const saveInlineBtn = el("button", "btn btn-primary btn-sm", "加密保存并选中");
+    saveInlineBtn.type = "button";
+    const cancelInlineBtn = el("button", "btn btn-secondary btn-sm", "收起");
+    cancelInlineBtn.type = "button";
+    inlineActions.appendChild(saveInlineBtn);
+    inlineActions.appendChild(cancelInlineBtn);
+
+    inlineBox.appendChild(el("div", "text-sm muted", "新增受信任加密凭证（仅受信任 Transport 层解密注入 Authorization Bearer）"));
+    inlineBox.appendChild(inlineTenantSel);
+    inlineBox.appendChild(inlineRefInput);
+    inlineBox.appendChild(inlineSecretWrap);
+    inlineBox.appendChild(inlineErr);
+    inlineBox.appendChild(inlineActions);
+    group.appendChild(inlineBox);
+
+    toggleBtn.addEventListener("click", function () {
+      setHidden(inlineBox, !inlineBox.classList.contains("hidden"));
+      setHidden(inlineErr, true);
+    });
+    cancelInlineBtn.addEventListener("click", function () {
+      setHidden(inlineBox, true);
+    });
+
+    saveInlineBtn.addEventListener("click", async function () {
+      setHidden(inlineErr, true);
+      const refVal = inlineRefInput.value.trim();
+      const tenantVal = inlineTenantSel.value;
+      const secretVal = inlineSecretInput.value;
+      if (!refVal || !tenantVal || !secretVal.trim()) {
+        inlineErr.textContent = "请填写凭证引用名、所属租户和明文密钥。";
+        setHidden(inlineErr, false);
+        return;
+      }
+      saveInlineBtn.disabled = true;
+      try {
+        await apiFetch("/api/v1/credentials/upsert", {
+          method: "POST",
+          json: { ref: refVal, tenant_id: tenantVal, secret: secretVal }
+        });
+        const credsRes = await apiFetch("/api/v1/credentials");
+        state.credentials = credsRes.credentials || [];
+        syncOptions(refVal);
+        inlineRefInput.value = "";
+        inlineSecretInput.value = "";
+        setHidden(inlineBox, true);
+        showToast("凭证 " + refVal + " 已加密保存并选中", "success");
+      } catch (err) {
+        inlineErr.textContent = err.message || String(err);
+        setHidden(inlineErr, false);
+      } finally {
+        saveInlineBtn.disabled = false;
+      }
+    });
+
+    syncOptions(opts.initialValue);
+    if (opts.hintText) {
+      group.appendChild(el("p", "field-hint", opts.hintText));
+    }
+
+    return {
+      node: group,
+      getValue: function () {
+        if (sel.value === "__custom__") {
+          return customInput.value.trim();
+        }
+        return sel.value;
+      }
+    };
   }
 
   function setPrimaryCTA(label, onClick, disabled) {
@@ -669,16 +839,23 @@
   let modelsPipelineFilter = "";
 
   async function renderModels() {
-    const reqs = [apiFetch("/api/v1/models"), apiFetch("/api/v1/pipelines")];
+    const reqs = [
+      apiFetch("/api/v1/models"),
+      apiFetch("/api/v1/pipelines"),
+      apiFetch("/api/v1/credentials"),
+      apiFetch("/api/v1/tenants")
+    ];
     if (isPlatformAdmin()) {
       reqs.push(apiFetch("/api/v1/config/active"));
     }
     const results = await Promise.all(reqs);
     state.models = results[0].models || [];
     state.pipelinesData = results[1];
-    if (results[2]) {
-      state.activeConfig = results[2].config;
-      $("snapshot-indicator").textContent = "Snapshot: " + (results[2].version || "-");
+    state.credentials = results[2].credentials || [];
+    state.tenantsData = results[3];
+    if (results[4]) {
+      state.activeConfig = results[4].config;
+      $("snapshot-indicator").textContent = "Snapshot: " + (results[4].version || "-");
     }
 
     setPrimaryCTA("+ 新增模型渠道", function () {
@@ -864,10 +1041,11 @@
         endpointInput.value = isEdit ? (existing.endpoint_url || "") : "MOCK_UPSTREAM";
         endpointInput.placeholder = "MOCK_UPSTREAM 或 https://api.openai.com/v1/chat/completions";
 
-        const credInput = el("input");
-        credInput.type = "text";
-        credInput.value = (existingCand && existingCand.credential_ref) || "mock-upstream-key";
-        credInput.placeholder = "只引用凭证名称，如 mock-upstream-key";
+        const credField = buildCredentialRefField({
+          labelText: "上游凭证引用 (credential_ref)",
+          initialValue: (existingCand && existingCand.credential_ref) || "mock-upstream-key",
+          hintText: "从加密凭证库选择或现场新建；仅受信任 Transport 层解密并注入请求头。"
+        });
 
         const priorityInput = el("input");
         priorityInput.type = "number";
@@ -907,7 +1085,7 @@
         body.appendChild(row3);
 
         body.appendChild(buildFormField("上游 Endpoint URL", endpointInput));
-        body.appendChild(buildFormField("凭证引用 (credential_ref)", credInput, "仅填写受信任 Transport 中的凭证引用名，不明文存放密钥。"));
+        body.appendChild(credField.node);
 
         const row4 = el("div", "form-row-2");
         row4.appendChild(buildFormField("优先级 (priority)", priorityInput));
@@ -926,7 +1104,7 @@
           const target = targetInput.value.trim();
           const channel = channelInput.value.trim();
           const endpoint = endpointInput.value.trim();
-          const credRef = credInput.value.trim();
+          const credRef = credField.getValue();
           if (!pid || !rid || !logical || !target || !channel || !endpoint) {
             errBox.textContent = "Pipeline、路由组件、逻辑模型、目标模型、渠道和 Endpoint 不能为空。";
             setHidden(errBox, false);
@@ -1084,16 +1262,23 @@
   }
 
   async function renderComponents() {
-    const reqs = [apiFetch("/api/v1/components"), apiFetch("/api/v1/pipelines")];
+    const reqs = [
+      apiFetch("/api/v1/components"),
+      apiFetch("/api/v1/pipelines"),
+      apiFetch("/api/v1/credentials"),
+      apiFetch("/api/v1/tenants")
+    ];
     if (isPlatformAdmin()) {
       reqs.push(apiFetch("/api/v1/config/active"));
     }
     const results = await Promise.all(reqs);
     state.components = results[0].components || [];
     state.pipelinesData = results[1];
-    if (results[2]) {
-      state.activeConfig = results[2].config;
-      $("snapshot-indicator").textContent = "Snapshot: " + (results[2].version || "-");
+    state.credentials = results[2].credentials || [];
+    state.tenantsData = results[3];
+    if (results[4]) {
+      state.activeConfig = results[4].config;
+      $("snapshot-indicator").textContent = "Snapshot: " + (results[4].version || "-");
     }
 
     const activePipelines = (state.activeConfig && state.activeConfig.pipelines) ||
@@ -1345,8 +1530,10 @@
       card.appendChild(top);
 
       const foot = el("div", "plugin-foot");
-      const fieldCount = (d.schema && d.schema.fields && d.schema.fields.length) || 0;
-      foot.appendChild(el("span", "text-sm muted", "配置项: " + fieldCount + " 个字段"));
+      const schemaFields = (d.schema && d.schema.fields) || [];
+      const fieldCount = schemaFields.length;
+      const hasRequired = schemaFields.some(function (f) { return Boolean(f.required); });
+      foot.appendChild(el("span", "text-sm muted", "配置项: " + fieldCount + " 个字段" + (hasRequired ? " · 含外部/必填配置" : "")));
 
       const btns = el("div", "row-actions");
       const schemaBtn = el("button", "btn btn-secondary btn-sm", "查看 Schema");
@@ -1440,6 +1627,8 @@
         body.appendChild(enabledLabel);
 
         const fieldReaders = [];
+        const fieldNodes = {};
+        const fieldInputs = {};
         if (fields.length > 0) {
           body.appendChild(el("h4", "panel-title", "组件参数配置 (Schema 驱动)"));
         }
@@ -1453,6 +1642,22 @@
           if (f.max !== undefined && f.max !== null) hintParts.push("最大值: " + f.max);
           const hint = hintParts.join(" · ");
 
+          if (f.name === "credential_ref" && f.type === "string") {
+            const credField = buildCredentialRefField({
+              labelText: "外部凭证引用 (" + f.name + ")" + labelSuffix,
+              initialValue: initial !== undefined && initial !== null ? String(initial) : "",
+              hintText: hint || "从加密凭证库选择或现场新建；仅受信任 Transport 层解密。"
+            });
+            fieldNodes[f.name] = credField.node;
+            body.appendChild(credField.node);
+            fieldReaders.push(function (out) {
+              const val = credField.getValue();
+              if (f.required && !val) throw new Error("字段 " + f.name + " 为必填项");
+              if (val !== "" || f.required) out[f.name] = val;
+            });
+            return;
+          }
+
           if (f.type === "bool") {
             const boxWrap = el("label", "checkbox-row");
             const cb = el("input");
@@ -1460,6 +1665,8 @@
             cb.checked = Boolean(initial);
             boxWrap.appendChild(cb);
             boxWrap.appendChild(el("span", "", f.name + labelSuffix + (f.description ? " — " + f.description : "")));
+            fieldNodes[f.name] = boxWrap;
+            fieldInputs[f.name] = cb;
             body.appendChild(boxWrap);
             fieldReaders.push(function (out) { out[f.name] = Boolean(cb.checked); });
             return;
@@ -1473,7 +1680,10 @@
               sel.appendChild(opt);
             });
             if (initial !== undefined && initial !== null) sel.value = String(initial);
-            body.appendChild(buildFormField(f.name + labelSuffix, sel, hint));
+            const grp = buildFormField(f.name + labelSuffix, sel, hint);
+            fieldNodes[f.name] = grp;
+            fieldInputs[f.name] = sel;
+            body.appendChild(grp);
             fieldReaders.push(function (out) { out[f.name] = sel.value; });
             return;
           }
@@ -1485,7 +1695,10 @@
             if (f.min !== undefined && f.min !== null) num.min = String(f.min);
             if (f.max !== undefined && f.max !== null) num.max = String(f.max);
             if (initial !== undefined && initial !== null) num.value = String(initial);
-            body.appendChild(buildFormField(f.name + labelSuffix, num, hint));
+            const grp = buildFormField(f.name + labelSuffix, num, hint);
+            fieldNodes[f.name] = grp;
+            fieldInputs[f.name] = num;
+            body.appendChild(grp);
             fieldReaders.push(function (out) {
               const raw = num.value.trim();
               if (raw === "") {
@@ -1504,7 +1717,10 @@
             ta.rows = 3;
             ta.placeholder = "每行一个值（或英文逗号分隔）";
             if (Array.isArray(initial)) ta.value = initial.join("\n");
-            body.appendChild(buildFormField(f.name + labelSuffix + " (字符串列表)", ta, hint));
+            const grp = buildFormField(f.name + labelSuffix + " (字符串列表)", ta, hint);
+            fieldNodes[f.name] = grp;
+            fieldInputs[f.name] = ta;
+            body.appendChild(grp);
             fieldReaders.push(function (out) {
               const items = ta.value
                 .split(/[\n,]/)
@@ -1521,7 +1737,10 @@
             ta.rows = 5;
             ta.className = "mono";
             ta.value = initial !== undefined ? JSON.stringify(initial, null, 2) : "{}";
-            body.appendChild(buildFormField(f.name + labelSuffix + " (JSON 对象)", ta, hint));
+            const grp = buildFormField(f.name + labelSuffix + " (JSON 对象)", ta, hint);
+            fieldNodes[f.name] = grp;
+            fieldInputs[f.name] = ta;
+            body.appendChild(grp);
             fieldReaders.push(function (out) {
               const raw = ta.value.trim();
               if (!raw) {
@@ -1538,16 +1757,43 @@
             return;
           }
 
-          const inp = el("input");
-          inp.type = "text";
+          const useTextarea = f.name === "system_prompt";
+          const inp = el(useTextarea ? "textarea" : "input");
+          if (!useTextarea) {
+            inp.type = "text";
+          } else {
+            inp.rows = 3;
+          }
           if (initial !== undefined && initial !== null) inp.value = String(initial);
-          body.appendChild(buildFormField(f.name + labelSuffix, inp, hint));
+          const grp = buildFormField(f.name + labelSuffix, inp, hint);
+          fieldNodes[f.name] = grp;
+          fieldInputs[f.name] = inp;
+          body.appendChild(grp);
           fieldReaders.push(function (out) {
             const val = inp.value.trim();
             if (f.required && !val) throw new Error("字段 " + f.name + " 为必填项");
             if (val !== "" || f.required) out[f.name] = val;
           });
         });
+
+        // secret_guard 协议联动：openai_compatible 模式动态展示外部模型和提示词配置
+        if (desc.type === "secret_guard" && fieldInputs.mode) {
+          const syncSecretGuardMode = function () {
+            const isLLM = fieldInputs.mode.value === "openai_compatible";
+            if (fieldNodes.model) setHidden(fieldNodes.model, !isLLM);
+            if (fieldNodes.system_prompt) setHidden(fieldNodes.system_prompt, !isLLM);
+            if (fieldInputs.model) {
+              fieldInputs.model.placeholder = "例如 qwen-guard、llama-guard-3 或 gpt-4o-mini";
+            }
+            if (fieldInputs.endpoint_url) {
+              fieldInputs.endpoint_url.placeholder = isLLM
+                ? "https://api.openai.com/v1/chat/completions（或内部 vLLM / Ollama 地址）"
+                : "https://dlp.internal/v1/inspect";
+            }
+          };
+          fieldInputs.mode.addEventListener("change", syncSecretGuardMode);
+          syncSecretGuardMode();
+        }
 
         const errBox = el("div", "alert alert-danger hidden");
         body.appendChild(errBox);
@@ -2084,13 +2330,20 @@
   let keyStatusFilter = "all";
 
   async function renderTenants() {
-    const reqs = [apiFetch("/api/v1/tenants"), apiFetch("/api/v1/pipelines")];
+    const reqs = [
+      apiFetch("/api/v1/tenants"),
+      apiFetch("/api/v1/pipelines"),
+      apiFetch("/api/v1/credentials")
+    ];
     const results = await Promise.all(reqs);
     state.tenantsData = results[0];
     state.pipelinesData = results[1];
+    state.credentials = results[2].credentials || [];
 
     if (state.subTab.tenants === "tenants") {
       setPrimaryCTA("+ 新建租户", function () { openTenantDrawer(null); }, !isPlatformAdmin());
+    } else if (state.subTab.tenants === "credentials") {
+      setPrimaryCTA("+ 新增外部凭证", function () { openCredentialDrawer(null); }, false);
     } else {
       setPrimaryCTA("+ 创建 API Key", openCreateKeyDrawer, false);
     }
@@ -2102,7 +2355,8 @@
     const toolbar = el("div", "toolbar");
     toolbar.appendChild(buildSegmented([
       { id: "keys", label: "API Keys 管理" },
-      { id: "tenants", label: "租户与配额策略" }
+      { id: "tenants", label: "租户与配额策略" },
+      { id: "credentials", label: "外部服务凭证库" }
     ], state.subTab.tenants, function (next) {
       state.subTab.tenants = next;
       renderTenants();
@@ -2150,6 +2404,8 @@
       clearEl(bodyBox);
       if (state.subTab.tenants === "keys") {
         renderKeysTable(bodyBox);
+      } else if (state.subTab.tenants === "credentials") {
+        renderCredentialsTable(bodyBox);
       } else {
         renderTenantListTable(bodyBox);
       }
@@ -2528,7 +2784,160 @@
     });
   }
 
-  // ===== 6. 用量与成本 (筛选 + Attempt 详情抽屉) =====
+  function renderCredentialsTable(container) {
+    const creds = state.credentials || [];
+    const panel = el("div", "panel");
+    const header = el("div", "panel-header");
+    const hLeft = el("div");
+    hLeft.appendChild(el("h3", "panel-title", "外部服务加密凭证库 (AES-256-GCM)"));
+    hLeft.appendChild(el("p", "panel-desc", "供上游模型渠道与 SecretGuard 等组件引用（credential_ref）；密钥加密落盘且租户隔离，保存后永不回显明文。"));
+    header.appendChild(hLeft);
+    panel.appendChild(header);
+
+    const rows = creds.map(function (c) {
+      const act = el("div", "row-actions");
+      const rotBtn = el("button", "btn btn-secondary btn-sm", "轮换密钥");
+      rotBtn.type = "button";
+      rotBtn.addEventListener("click", function () { openCredentialDrawer(c); });
+
+      const delBtn = el("button", "btn btn-danger-outline btn-sm", "删除");
+      delBtn.type = "button";
+      delBtn.addEventListener("click", async function () {
+        const ok = await showConfirm({
+          title: "删除外部服务凭证",
+          message: "确定删除凭证引用「" + c.ref + "」吗？删除后依赖该 credential_ref 的上游渠道或 SecretGuard 组件将鉴权失败。",
+          confirmText: "确认删除",
+          danger: true
+        });
+        if (!ok) return;
+        try {
+          await apiFetch("/api/v1/credentials/delete", {
+            method: "POST",
+            json: { ref: c.ref }
+          });
+          showToast("凭证 " + c.ref + " 已删除", "success");
+          await renderTenants();
+        } catch (err) {
+          showToast("删除失败: " + (err.message || String(err)), "error");
+        }
+      });
+
+      act.appendChild(rotBtn);
+      act.appendChild(delBtn);
+      return [
+        el("span", "mono", c.ref),
+        el("span", "mono", c.tenant_id),
+        buildStatusTag("AES-256-GCM 已加密", "ok"),
+        el("span", "num text-sm", formatTime(c.updated_at)),
+        act
+      ];
+    });
+
+    panel.appendChild(buildTable(
+      ["凭证引用名 (ref)", "所属租户", "保护状态", "更新时间", "操作"],
+      rows,
+      { emptyText: "暂无加密凭证，请点击右上角「+ 新增外部凭证」添加。" }
+    ));
+    container.appendChild(panel);
+  }
+
+  function openCredentialDrawer(existing) {
+    const isRotate = Boolean(existing);
+    const tenants = (state.tenantsData && state.tenantsData.tenants) || [];
+
+    openDrawer({
+      title: isRotate ? ("轮换外部凭证 · " + existing.ref) : "新增外部服务凭证",
+      subtitle: "用于配置 OpenAI / Anthropic 上游模型或 SecretGuard 外部安全模型的 API Key，使用 AES-256-GCM 绑定租户加密保存。",
+      renderBody: function (body) {
+        const tenantSel = el("select");
+        tenants.forEach(function (t) {
+          const o = el("option", "", t.id);
+          o.value = t.id;
+          tenantSel.appendChild(o);
+        });
+        if (isRotate) {
+          tenantSel.value = existing.tenant_id;
+          tenantSel.disabled = true;
+        } else if (!isPlatformAdmin() && state.session && state.session.tenant_id) {
+          tenantSel.value = state.session.tenant_id;
+          tenantSel.disabled = true;
+        }
+
+        const refInput = el("input");
+        refInput.type = "text";
+        refInput.value = isRotate ? existing.ref : "";
+        refInput.placeholder = "例如 secretguard-api-key 或 openai-prod-key";
+        if (isRotate) refInput.readOnly = true;
+
+        const secretWrap = el("div", "input-with-action");
+        const secretInput = el("input");
+        secretInput.type = "password";
+        secretInput.placeholder = isRotate ? "输入新的明文密钥完成轮换" : "输入外部服务 API Key / Bearer Token";
+        const visBtn = el("button", "btn-ghost-inline", "显示");
+        visBtn.type = "button";
+        visBtn.addEventListener("click", function () {
+          if (secretInput.type === "password") {
+            secretInput.type = "text";
+            visBtn.textContent = "隐藏";
+          } else {
+            secretInput.type = "password";
+            visBtn.textContent = "显示";
+          }
+        });
+        secretWrap.appendChild(secretInput);
+        secretWrap.appendChild(visBtn);
+
+        const errBox = el("div", "alert alert-danger hidden");
+
+        body.appendChild(buildFormField("所属租户 (Tenant) *", tenantSel));
+        body.appendChild(buildFormField("凭证引用名 (credential_ref) *", refInput, "组件或模型渠道通过此名称引用密钥，不允许含空格。"));
+        body.appendChild(buildFormField("明文密钥 (Secret) *", secretWrap, "提交后立即加密，任何列表接口都不会再次返回明文。"));
+        body.appendChild(errBox);
+
+        body._submitHandler = async function () {
+          setHidden(errBox, true);
+          const refVal = refInput.value.trim();
+          const tenantVal = tenantSel.value;
+          const secretVal = secretInput.value;
+          if (!refVal || !tenantVal || !secretVal.trim()) {
+            throw new Error("请完整填写租户、凭证引用名和明文密钥");
+          }
+          await apiFetch("/api/v1/credentials/upsert", {
+            method: "POST",
+            json: { ref: refVal, tenant_id: tenantVal, secret: secretVal }
+          });
+          showToast(isRotate ? ("凭证 " + refVal + " 密钥已轮换") : ("凭证 " + refVal + " 已加密保存"), "success");
+          closeDrawer();
+          await renderTenants();
+        };
+      },
+      renderFooter: function (footer) {
+        const cancelBtn = el("button", "btn btn-secondary", "取消");
+        cancelBtn.type = "button";
+        cancelBtn.addEventListener("click", closeDrawer);
+
+        const saveBtn = el("button", "btn btn-primary", "加密保存");
+        saveBtn.type = "button";
+        saveBtn.addEventListener("click", async function () {
+          const body = $("drawer-body");
+          saveBtn.disabled = true;
+          try {
+            if (body._submitHandler) await body._submitHandler();
+          } catch (err) {
+            const errBox = body.querySelector(".alert-danger");
+            if (errBox) {
+              errBox.textContent = err.message || String(err);
+              setHidden(errBox, false);
+            }
+          } finally {
+            saveBtn.disabled = false;
+          }
+        });
+        footer.appendChild(cancelBtn);
+        footer.appendChild(saveBtn);
+      }
+    });
+  }
   let usageStatusFilter = "";
   let usageSearchQuery = "";
 

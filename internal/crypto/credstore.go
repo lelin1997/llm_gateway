@@ -10,7 +10,9 @@ import (
 	"io"
 	"log"
 	"os"
+	"sort"
 	"sync"
+	"time"
 
 	"llm-gateway/internal/core"
 )
@@ -18,6 +20,14 @@ import (
 type encryptedEntry struct {
 	TenantID   string
 	Ciphertext []byte
+	UpdatedAt  time.Time
+}
+
+// CredentialMetadata describes a stored credential without revealing plaintext or ciphertext.
+type CredentialMetadata struct {
+	Ref       string    `json:"ref"`
+	TenantID  string    `json:"tenant_id"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // EncryptedCredentialStore stores upstream API credentials encrypted with AES-256-GCM
@@ -85,7 +95,58 @@ func (s *EncryptedCredentialStore) SetForTenant(tenantID, ref, plaintext string)
 	s.entries[ref] = encryptedEntry{
 		TenantID:   tenantID,
 		Ciphertext: ct,
+		UpdatedAt:  time.Now().UTC(),
 	}
+	return nil
+}
+
+// ListMetadata returns metadata (without secrets) sorted by ref; empty tenantID lists all tenants.
+func (s *EncryptedCredentialStore) ListMetadata(tenantID string) []CredentialMetadata {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]CredentialMetadata, 0, len(s.entries))
+	for ref, ent := range s.entries {
+		if tenantID != "" && ent.TenantID != tenantID {
+			continue
+		}
+		out = append(out, CredentialMetadata{
+			Ref:       ref,
+			TenantID:  ent.TenantID,
+			UpdatedAt: ent.UpdatedAt,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Ref < out[j].Ref
+	})
+	return out
+}
+
+// OwnerTenant returns the owning tenant_id for a credential ref, if present.
+func (s *EncryptedCredentialStore) OwnerTenant(ref string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ent, ok := s.entries[ref]
+	if !ok {
+		return "", false
+	}
+	return ent.TenantID, true
+}
+
+// DeleteForTenant removes a credential ref if it exists and the caller is authorized.
+func (s *EncryptedCredentialStore) DeleteForTenant(tenantID, ref string, isPlatformAdmin bool) error {
+	if ref == "" {
+		return fmt.Errorf("ref is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ent, ok := s.entries[ref]
+	if !ok {
+		return core.NewError(core.CodeAuthFailed, core.SourceKernel, "credential reference not found", false)
+	}
+	if !isPlatformAdmin && ent.TenantID != tenantID {
+		return core.NewError(core.CodePolicyViolation, core.SourceKernel, "cross-tenant credential deletion denied", false)
+	}
+	delete(s.entries, ref)
 	return nil
 }
 

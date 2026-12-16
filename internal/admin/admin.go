@@ -14,6 +14,7 @@ import (
 
 	"llm-gateway/internal/config"
 	"llm-gateway/internal/core"
+	"llm-gateway/internal/crypto"
 	"llm-gateway/internal/kernel"
 )
 
@@ -42,6 +43,7 @@ type Handler struct {
 	metrics   *core.InMemoryMetrics
 	audit     *core.InMemoryAudit
 	ledger    core.AttemptLedger
+	creds     *crypto.EncryptedCredentialStore
 
 	mode      string
 	startedAt time.Time
@@ -96,6 +98,11 @@ func (h *Handler) SetMode(mode string) {
 	if mode != "" {
 		h.mode = mode
 	}
+}
+
+// SetCredentialStore binds the encrypted credential store for control-plane credential management.
+func (h *Handler) SetCredentialStore(c *crypto.EncryptedCredentialStore) {
+	h.creds = c
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -203,6 +210,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.handleKeyCreate(w, r, id)
 	case "/api/v1/keys/revoke":
 		h.handleKeyRevoke(w, r, id)
+	case "/api/v1/credentials":
+		h.handleCredentialsList(w, r, id)
+	case "/api/v1/credentials/upsert":
+		h.handleCredentialUpsert(w, r, id)
+	case "/api/v1/credentials/delete":
+		h.handleCredentialDelete(w, r, id)
 	case "/api/v1/usage/attempts":
 		h.handleUsageAttempts(w, r, id, "")
 	case "/api/v1/usage/pending":
@@ -1016,6 +1029,130 @@ func (h *Handler) handleCluster(w http.ResponseWriter, r *http.Request, id core.
 		"pipeline_count":   len(snap.Pipelines),
 		"version_count":    verCount,
 		"role":             id.Role,
+	})
+}
+
+func (h *Handler) handleCredentialsList(w http.ResponseWriter, r *http.Request, id core.Identity) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+		return
+	}
+	if h.creds == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"credentials": []any{}})
+		return
+	}
+	tenantFilter := id.TenantID
+	if id.Role == core.RolePlatformAdmin {
+		tenantFilter = ""
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"credentials": h.creds.ListMetadata(tenantFilter),
+	})
+}
+
+func (h *Handler) handleCredentialUpsert(w http.ResponseWriter, r *http.Request, id core.Identity) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+		return
+	}
+	if h.creds == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, string(core.CodeServiceUnavailable), "credential store not configured")
+		return
+	}
+	var req struct {
+		Ref      string `json:"ref"`
+		TenantID string `json:"tenant_id"`
+		Secret   string `json:"secret"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), "invalid credential JSON payload")
+		return
+	}
+	req.Ref = strings.TrimSpace(req.Ref)
+	req.TenantID = strings.TrimSpace(req.TenantID)
+	if req.TenantID == "" && id.Role != core.RolePlatformAdmin {
+		req.TenantID = id.TenantID
+	}
+	if req.Ref == "" || strings.ContainsAny(req.Ref, " \t\n\r") {
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), "valid credential ref without whitespace is required")
+		return
+	}
+	if req.TenantID == "" || strings.TrimSpace(req.Secret) == "" {
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), "tenant_id and secret are required")
+		return
+	}
+	if id.Role != core.RolePlatformAdmin && req.TenantID != id.TenantID {
+		writeJSONError(w, http.StatusForbidden, "FORBIDDEN", "cannot manage credentials for another tenant")
+		return
+	}
+	if owner, exists := h.creds.OwnerTenant(req.Ref); exists && id.Role != core.RolePlatformAdmin && owner != id.TenantID {
+		writeJSONError(w, http.StatusForbidden, "FORBIDDEN", "cannot overwrite credential owned by another tenant")
+		return
+	}
+
+	h.mu.Lock()
+	tenantExists := false
+	for _, t := range h.activeCfg.Tenants {
+		if t.ID == req.TenantID {
+			tenantExists = true
+			break
+		}
+	}
+	h.mu.Unlock()
+	if !tenantExists {
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), fmt.Sprintf("tenant %q not found", req.TenantID))
+		return
+	}
+
+	if err := h.creds.SetForTenant(req.TenantID, req.Ref, req.Secret); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, string(core.CodeInternalError), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"saved":     true,
+		"ref":       req.Ref,
+		"tenant_id": req.TenantID,
+	})
+}
+
+func (h *Handler) handleCredentialDelete(w http.ResponseWriter, r *http.Request, id core.Identity) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+		return
+	}
+	if h.creds == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, string(core.CodeServiceUnavailable), "credential store not configured")
+		return
+	}
+	var req struct {
+		Ref string `json:"ref"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), "invalid JSON payload")
+		return
+	}
+	req.Ref = strings.TrimSpace(req.Ref)
+	if req.Ref == "" {
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), "ref is required")
+		return
+	}
+	if err := h.creds.DeleteForTenant(id.TenantID, req.Ref, id.Role == core.RolePlatformAdmin); err != nil {
+		if gwe, ok := err.(*core.GatewayError); ok {
+			status := http.StatusBadRequest
+			if gwe.Code == core.CodePolicyViolation {
+				status = http.StatusForbidden
+			} else if gwe.Code == core.CodeAuthFailed {
+				status = http.StatusNotFound
+			}
+			writeJSONError(w, status, string(gwe.Code), gwe.Message)
+			return
+		}
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deleted": true,
+		"ref":     req.Ref,
 	})
 }
 

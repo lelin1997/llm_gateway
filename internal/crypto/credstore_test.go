@@ -45,4 +45,30 @@ func TestEncryptedCredentialStoreRoundTripAndTenantIsolation(t *testing.T) {
 	} else if gwe, ok := err.(*core.GatewayError); !ok || gwe.Code != core.CodePolicyViolation {
 		t.Fatalf("expected CodePolicyViolation, got %v", err)
 	}
+
+	_ = store.SetForTenant("tenant-b", "cred-b", "secret-b")
+	listA := store.ListMetadata("tenant-a")
+	if len(listA) != 1 || listA[0].Ref != "cred-a" || listA[0].TenantID != "tenant-a" {
+		t.Fatalf("unexpected ListMetadata(tenant-a): %+v", listA)
+	}
+	listAll := store.ListMetadata("")
+	if len(listAll) != 2 || listAll[0].Ref != "cred-a" || listAll[1].Ref != "cred-b" {
+		t.Fatalf("unexpected sorted ListMetadata(\"\"): %+v", listAll)
+	}
+	if owner, ok := store.OwnerTenant("cred-a"); !ok || owner != "tenant-a" {
+		t.Fatalf("unexpected OwnerTenant: %q %v", owner, ok)
+	}
+
+	if err := store.DeleteForTenant("tenant-b", "cred-a", false); err == nil {
+		t.Fatalf("expected cross-tenant delete denied")
+	}
+	if err := store.DeleteForTenant("tenant-a", "cred-a", false); err != nil {
+		t.Fatalf("owner delete failed: %v", err)
+	}
+	if _, ok := store.OwnerTenant("cred-a"); ok {
+		t.Fatalf("expected cred-a deleted")
+	}
+	if err := store.DeleteForTenant("tenant-a", "cred-b", true); err != nil {
+		t.Fatalf("platform admin delete failed: %v", err)
+	}
 }

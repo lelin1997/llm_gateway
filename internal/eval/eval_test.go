@@ -250,6 +250,84 @@ func TestSecretGuardReuseH11ReCheckAndFailClosed(t *testing.T) {
 			t.Fatalf("mode %s expected 503 fail-closed and 0 upstream calls, got status=%d", mode, sFail.status)
 		}
 	}
+
+	// 5. External OpenAI-compatible safety LLM mode (qwen-guard) with encrypted credential_ref Bearer injection
+	var llmAuth string
+	var llmModel string
+	var llmMalformed atomic.Bool
+	llmSrv, _ := provider.NewMockUpstreamServer(func(_ int, r *http.Request, body []byte, w http.ResponseWriter) {
+		llmAuth = r.Header.Get("Authorization")
+		var req map[string]any
+		_ = json.Unmarshal(body, &req)
+		llmModel, _ = req["model"].(string)
+		if llmMalformed.Load() {
+			provider.WriteMockJSONResponse(w, llmModel, "not valid json verdict", core.Usage{PromptTokens: 5, CompletionTokens: 3, TotalTokens: 8})
+			return
+		}
+		rawBody := string(body)
+		if strings.Contains(rawBody, "BLOCK_VIA_LLM") {
+			provider.WriteMockJSONResponse(w, llmModel, "```json\n{\"action\":\"block\",\"reason\":\"leaked sk-1234567890abcdef123456\"}\n```", core.Usage{PromptTokens: 8, CompletionTokens: 10, TotalTokens: 18})
+			return
+		}
+		provider.WriteMockJSONResponse(w, llmModel, `{"action":"allow","reason":"clean"}`, core.Usage{PromptTokens: 8, CompletionTokens: 5, TotalTokens: 13})
+	})
+	defer llmSrv.Close()
+
+	llmCreds := core.NewInMemoryCredentialStore(map[string]string{"mk": "sk", "sg-llm-key": "sk-guard-secret-999"})
+	llmTr := transport.NewSafeTransport(llmCreds, transport.Config{})
+	llmDeps := kernel.ComponentDeps{Metrics: metrics, Audit: audit, AuxClient: llmTr}
+	llmCfg := kernel.GatewayConfig{
+		Version:             "sg-oa-v1",
+		MandatoryComponents: []string{components.MandatoryGuardType},
+		Tenants:             []kernel.TenantConfig{{ID: "t1", DefaultPipelineID: "p1", AllowedPipelines: []string{"p1"}, AllowedModels: []string{"gpt-4o-mini"}, AllowedChannels: []string{"ch1"}}},
+		APIKeys:             []kernel.APIKeyConfig{{ID: "k1", TenantID: "t1", SubjectID: "u1", Role: core.RoleCaller, KeySHA256: kernel.HashAPIKey("sg-key")}},
+		Pipelines: []kernel.PipelineConfig{{
+			ID: "p1",
+			Components: []kernel.ComponentInstanceConfig{
+				{ID: "guard-1", Type: components.MandatoryGuardType},
+				{ID: "sg-oa", Type: components.SecretGuardType, Config: map[string]any{
+					"mode":           components.SecretGuardModeOpenAICompatible,
+					"endpoint_url":   llmSrv.URL + "/v1/chat/completions",
+					"model":          "qwen-guard",
+					"credential_ref": "sg-llm-key",
+					"timeout_ms":     500,
+					"fail_closed":    true,
+					"allow_private":  true,
+				}},
+				{ID: "router-1", Type: components.RouterBasicType, Config: map[string]any{
+					"model": "gpt-4o-mini", "channel": "ch1", "provider": "openai", "endpoint_url": upSrv.URL, "credential_ref": "mk", "allow_private": true,
+				}},
+				{ID: "rl-1", Type: components.ModelRateLimitType},
+			},
+		}},
+	}
+	llmMgr, err := kernel.NewSnapshotManager(llmCfg, reg, llmDeps)
+	if err != nil {
+		t.Fatalf("NewSnapshotManager (openai_compatible): %v", err)
+	}
+	llmEng := kernel.NewEngine(llmMgr, map[string]provider.Provider{"openai": provider.NewOpenAIProvider("openai", nil)}, llmTr, metrics, audit)
+
+	sOAAllow := &eSink{}
+	llmEng.HandleChatCompletion(context.Background(), http.Header{"Authorization": []string{"Bearer sg-key"}},
+		strings.NewReader(`{"model":"gpt-4o-mini","messages":[{"role":"user","content":"normal prompt"}]}`), sOAAllow)
+	if sOAAllow.status != http.StatusOK || llmModel != "qwen-guard" || llmAuth != "Bearer sk-guard-secret-999" {
+		t.Fatalf("expected 200 with model=qwen-guard and Bearer credential injection, got status=%d model=%q auth=%q body=%s", sOAAllow.status, llmModel, llmAuth, sOAAllow.body.String())
+	}
+
+	sOABlock := &eSink{}
+	llmEng.HandleChatCompletion(context.Background(), http.Header{"Authorization": []string{"Bearer sg-key"}},
+		strings.NewReader(`{"model":"gpt-4o-mini","messages":[{"role":"user","content":"BLOCK_VIA_LLM"}]}`), sOABlock)
+	if sOABlock.status != http.StatusForbidden || strings.Contains(sOABlock.body.String(), "1234567890abcdef") {
+		t.Fatalf("expected 403 and redacted reason, got status=%d body=%s", sOABlock.status, sOABlock.body.String())
+	}
+
+	llmMalformed.Store(true)
+	sOAMal := &eSink{}
+	llmEng.HandleChatCompletion(context.Background(), http.Header{"Authorization": []string{"Bearer sg-key"}},
+		strings.NewReader(`{"model":"gpt-4o-mini","messages":[{"role":"user","content":"check invalid json"}]}`), sOAMal)
+	if sOAMal.status != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 fail-closed on non-JSON LLM output, got status=%d", sOAMal.status)
+	}
 }
 
 type h11SecretInjectorComp struct{ id string }
