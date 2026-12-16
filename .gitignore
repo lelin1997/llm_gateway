@@ -1,0 +1,16 @@
+# Binaries and build artifacts
+bin/
+gateway
+*.test
+*.out
+
+# OS and editor
+.DS_Store
+.idea/
+.vscode/
+
+# Local runtime & secrets
+.env
+.env.*
+var/
+*.local.secret
