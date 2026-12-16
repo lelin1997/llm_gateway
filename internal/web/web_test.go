@@ -48,6 +48,14 @@ func TestWebSecurityHeadersAndStaticAudit(t *testing.T) {
 			t.Fatalf("forbidden insecure pattern %q found in app.js", pat)
 		}
 	}
+
+	cssBytes, err := os.ReadFile("static/styles.css")
+	if err != nil {
+		t.Fatalf("read styles.css: %v", err)
+	}
+	if strings.Contains(string(cssBytes), "transition: all") {
+		t.Fatalf("forbidden CSS pattern \"transition: all\" found in styles.css")
+	}
 }
 
 func TestWebSessionCookieLoginCSRFAndLogout(t *testing.T) {

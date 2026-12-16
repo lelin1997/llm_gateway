@@ -3,70 +3,122 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>LLM Gateway v1.1 · 治理控制台</title>
+  <title>LLM Gateway 控制台</title>
   <link rel="stylesheet" href="/ui/styles.css">
 </head>
 <body>
-  <div id="login-view" class="login-shell">
+  <!-- 登录视图 -->
+  <div id="login-view" class="login-wrapper">
     <div class="login-card">
-      <div class="brand-row">
-        <span class="brand-badge">v1.1</span>
-        <h1>LLM Gateway 治理控制台</h1>
+      <div class="login-brand">
+        <div class="brand-mark" aria-hidden="true">GW</div>
+        <div>
+          <h1 class="login-title">LLM Gateway</h1>
+          <p class="login-subtitle">多模型治理与安全路由控制台</p>
+        </div>
       </div>
-      <p class="muted">请使用平台管理员（<code>platform_admin</code>）或租户管理员（<code>tenant_admin</code>）API Key 登录。会话通过 <code>HttpOnly</code> Cookie 与 CSRF Token 保护。</p>
-      <form id="login-form" class="login-form">
-        <label for="api-key-input">管理员 API Key</label>
-        <input id="api-key-input" type="password" autocomplete="off" placeholder="例如：gw-admin-key" required>
-        <button type="submit" class="btn btn-primary">安全登录</button>
+
+      <form id="login-form" class="login-form" novalidate>
+        <div class="form-group">
+          <label for="login-key">管理员 API Key</label>
+          <div class="input-with-action">
+            <input
+              id="login-key"
+              type="password"
+              placeholder="例如 gw-admin-key"
+              autocomplete="current-password"
+              required
+            >
+            <button id="toggle-key-vis" type="button" class="btn-ghost-inline" aria-label="显示或隐藏密钥">显示</button>
+          </div>
+          <p class="field-hint">支持平台管理员（gw-admin-key）或租户管理员（gw-tenant-admin-key），通过 HttpOnly 会话 Cookie 鉴权。</p>
+        </div>
+
+        <button id="login-btn" type="submit" class="btn btn-primary btn-block">登录控制台</button>
+        <div id="login-error" class="alert alert-danger hidden" role="alert"></div>
       </form>
-      <div id="login-error" class="alert alert-error hidden"></div>
     </div>
   </div>
 
+  <!-- 主应用视图 -->
   <div id="app-shell" class="app-shell hidden">
-    <aside class="sidebar">
+    <div id="sidebar-backdrop" class="sidebar-backdrop hidden"></div>
+
+    <aside id="sidebar" class="sidebar" aria-label="控制台导航">
       <div class="sidebar-header">
-        <div class="logo-title">LLM Gateway</div>
-        <div id="sidebar-version" class="version-pill">v1.1</div>
+        <div class="brand-row">
+          <div class="brand-mark brand-mark-sm" aria-hidden="true">GW</div>
+          <div class="brand-meta">
+            <div class="brand-name">LLM Gateway</div>
+            <div class="brand-version">Control Plane</div>
+          </div>
+        </div>
+        <button id="sidebar-close-btn" type="button" class="btn-icon mobile-only" aria-label="关闭菜单">✕</button>
       </div>
-      <nav id="nav-tabs" class="nav-list">
-        <button type="button" class="nav-item active" data-page="overview">1. 总览</button>
-        <button type="button" class="nav-item" data-page="models">2. 模型与渠道</button>
-        <button type="button" class="nav-item" data-page="components">3. 组件</button>
-        <button type="button" class="nav-item" data-page="pipelines">4. Pipeline</button>
-        <button type="button" class="nav-item" data-page="tenants">5. 用户与租户</button>
-        <button type="button" class="nav-item" data-page="usage">6. 用量与成本</button>
-        <button type="button" class="nav-item" data-page="traces">7. 请求追踪</button>
-        <button type="button" class="nav-item" data-page="cluster">8. 集群与审计</button>
-      </nav>
+
+      <nav id="nav-tabs" class="nav-groups"></nav>
+
       <div class="sidebar-footer">
-        <div id="session-info" class="session-meta"></div>
-        <button id="logout-btn" type="button" class="btn btn-secondary btn-sm">退出登录</button>
+        <div class="session-card">
+          <div class="session-row">
+            <span id="session-subject" class="session-subject">-</span>
+            <span id="session-role" class="role-pill">-</span>
+          </div>
+          <div id="session-tenant" class="session-tenant">-</div>
+        </div>
+        <button id="logout-btn" type="button" class="btn btn-secondary btn-block">退出登录</button>
       </div>
     </aside>
 
     <main class="main-area">
       <header class="topbar">
-        <h2 id="page-title">总览</h2>
+        <div class="topbar-left">
+          <button id="mobile-menu-btn" type="button" class="btn btn-secondary btn-sm mobile-only" aria-label="打开导航菜单">菜单</button>
+          <div class="topbar-titles">
+            <h2 id="page-title" class="page-title">概览</h2>
+            <p id="page-subtitle" class="page-subtitle"></p>
+          </div>
+        </div>
         <div class="topbar-actions">
-          <button id="refresh-btn" type="button" class="btn btn-secondary btn-sm">刷新数据</button>
+          <span id="snapshot-indicator" class="snapshot-meta">Snapshot: -</span>
+          <button id="refresh-btn" type="button" class="btn btn-secondary btn-sm">刷新</button>
+          <div id="topbar-primary-slot" class="topbar-primary-slot"></div>
         </div>
       </header>
-      <div id="banner" class="alert hidden"></div>
-      <section id="page-content" class="page-content"></section>
+
+      <section id="page-content" class="content-area"></section>
     </main>
   </div>
 
+  <!-- 右侧抽屉（表单编辑 / 组件接入 / Playground / 详情） -->
+  <div id="drawer-overlay" class="drawer-overlay hidden">
+    <aside id="drawer-panel" class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+      <div class="drawer-header">
+        <div>
+          <h3 id="drawer-title" class="drawer-title"></h3>
+          <p id="drawer-subtitle" class="drawer-subtitle hidden"></p>
+        </div>
+        <button id="drawer-close-btn" type="button" class="btn btn-secondary btn-sm">关闭</button>
+      </div>
+      <div id="drawer-body" class="drawer-body"></div>
+      <div id="drawer-footer" class="drawer-footer hidden"></div>
+    </aside>
+  </div>
+
+  <!-- 二次确认对话框（替代浏览器原生 confirm/alert/prompt） -->
   <div id="modal-overlay" class="modal-overlay hidden">
-    <div class="modal-card">
-      <h3 id="modal-title">确认操作</h3>
-      <p id="modal-body" class="muted"></p>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <h3 id="modal-title" class="modal-title">确认操作</h3>
+      <p id="modal-body" class="modal-body"></p>
       <div class="modal-actions">
-        <button id="modal-cancel" type="button" class="btn btn-secondary btn-sm">取消</button>
-        <button id="modal-confirm" type="button" class="btn btn-danger btn-sm">确认</button>
+        <button id="modal-cancel" type="button" class="btn btn-secondary">取消</button>
+        <button id="modal-confirm" type="button" class="btn btn-danger">确认</button>
       </div>
     </div>
   </div>
+
+  <!-- 浮动提示 -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
   <script src="/ui/app.js"></script>
 </body>

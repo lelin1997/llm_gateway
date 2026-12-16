@@ -197,6 +197,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.handleConfigVersions(w, r, id)
 	case "/api/v1/tenants":
 		h.handleTenants(w, r, id)
+	case "/api/v1/tenants/upsert":
+		h.handleTenantUpsert(w, r, id)
+	case "/api/v1/keys/create":
+		h.handleKeyCreate(w, r, id)
 	case "/api/v1/keys/revoke":
 		h.handleKeyRevoke(w, r, id)
 	case "/api/v1/usage/attempts":
@@ -721,7 +725,7 @@ func (h *Handler) handleKeyRevoke(w http.ResponseWriter, r *http.Request, id cor
 	}
 	keysCopy[foundIdx].Revoked = true
 	cfgCopy.APIKeys = keysCopy
-	cfgCopy.Version = fmt.Sprintf("%s-rev-%d", cfgCopy.Version, time.Now().Unix())
+	cfgCopy.Version = nextConfigVersion(cfgCopy.Version, "rev")
 	h.mu.Unlock()
 
 	if err := h.snapshots.Reload(r.Context(), cfgCopy, 2*time.Second); err != nil {
@@ -748,6 +752,197 @@ func (h *Handler) handleKeyRevoke(w http.ResponseWriter, r *http.Request, id cor
 	writeJSON(w, http.StatusOK, map[string]any{
 		"revoked":          true,
 		"key_id":           req.KeyID,
+		"snapshot_version": cfgCopy.Version,
+	})
+}
+
+func (h *Handler) handleTenantUpsert(w http.ResponseWriter, r *http.Request, id core.Identity) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+		return
+	}
+	if id.Role != core.RolePlatformAdmin {
+		writeJSONError(w, http.StatusForbidden, "FORBIDDEN", "platform_admin role required")
+		return
+	}
+	var req kernel.TenantConfig
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), "invalid tenant JSON payload")
+		return
+	}
+	req.ID = strings.TrimSpace(req.ID)
+	req.DefaultPipelineID = strings.TrimSpace(req.DefaultPipelineID)
+	if req.ID == "" || strings.ContainsAny(req.ID, " \t\n\r") {
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), "valid tenant id without whitespace is required")
+		return
+	}
+	if req.DefaultPipelineID == "" {
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), "default_pipeline_id is required")
+		return
+	}
+
+	h.mu.Lock()
+	cfgCopy := h.activeCfg
+	tenantsCopy := append([]kernel.TenantConfig(nil), cfgCopy.Tenants...)
+	updated := false
+	for i := range tenantsCopy {
+		if tenantsCopy[i].ID == req.ID {
+			tenantsCopy[i] = req
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		tenantsCopy = append(tenantsCopy, req)
+	}
+	cfgCopy.Tenants = tenantsCopy
+	cfgCopy.Version = nextConfigVersion(cfgCopy.Version, "ten")
+	h.mu.Unlock()
+
+	if err := h.snapshots.Reload(r.Context(), cfgCopy, 2*time.Second); err != nil {
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), err.Error())
+		return
+	}
+
+	h.mu.Lock()
+	h.activeCfg = cfgCopy
+	h.history = append(h.history, ConfigVersion{
+		Version:     cfgCopy.Version,
+		PublishedAt: time.Now().UTC(),
+		PublishedBy: id.SubjectID,
+		Config:      cfgCopy,
+	})
+	h.mu.Unlock()
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"upserted":         true,
+		"updated":          updated,
+		"tenant":           req,
+		"snapshot_version": cfgCopy.Version,
+	})
+}
+
+func (h *Handler) handleKeyCreate(w http.ResponseWriter, r *http.Request, id core.Identity) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+		return
+	}
+	var req struct {
+		ID                string    `json:"id"`
+		TenantID          string    `json:"tenant_id"`
+		SubjectID         string    `json:"subject_id"`
+		Role              core.Role `json:"role"`
+		DefaultPipelineID string    `json:"default_pipeline_id"`
+		AllowedPipelines  []string  `json:"allowed_pipelines"`
+		AllowedModels     []string  `json:"allowed_models"`
+		AllowedChannels   []string  `json:"allowed_channels"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), "invalid api key JSON payload")
+		return
+	}
+	req.ID = strings.TrimSpace(req.ID)
+	req.TenantID = strings.TrimSpace(req.TenantID)
+	req.SubjectID = strings.TrimSpace(req.SubjectID)
+	req.DefaultPipelineID = strings.TrimSpace(req.DefaultPipelineID)
+	if req.Role == "" {
+		req.Role = core.RoleCaller
+	}
+	if req.TenantID == "" && id.Role != core.RolePlatformAdmin {
+		req.TenantID = id.TenantID
+	}
+	if req.TenantID == "" || req.SubjectID == "" {
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), "tenant_id and subject_id are required")
+		return
+	}
+	switch req.Role {
+	case core.RoleCaller, core.RoleTenantAdmin, core.RolePlatformAdmin:
+	default:
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), "role must be caller, tenant_admin, or platform_admin")
+		return
+	}
+	if id.Role != core.RolePlatformAdmin {
+		if req.TenantID != id.TenantID {
+			writeJSONError(w, http.StatusForbidden, "FORBIDDEN", "cannot create API key for another tenant")
+			return
+		}
+		if req.Role == core.RolePlatformAdmin {
+			writeJSONError(w, http.StatusForbidden, "FORBIDDEN", "tenant_admin cannot create platform_admin API key")
+			return
+		}
+	}
+
+	rawSuffix, err := randomHexToken(20)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, string(core.CodeInternalError), "failed to generate key material")
+		return
+	}
+	rawKey := "gw-sk-" + rawSuffix
+	if req.ID == "" {
+		req.ID = "key-" + rawSuffix[:8]
+	}
+
+	h.mu.Lock()
+	cfgCopy := h.activeCfg
+	tenantExists := false
+	for _, t := range cfgCopy.Tenants {
+		if t.ID == req.TenantID {
+			tenantExists = true
+			break
+		}
+	}
+	if !tenantExists {
+		h.mu.Unlock()
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), fmt.Sprintf("tenant %q not found", req.TenantID))
+		return
+	}
+	for _, k := range cfgCopy.APIKeys {
+		if k.ID == req.ID {
+			h.mu.Unlock()
+			writeJSONError(w, http.StatusConflict, "KEY_EXISTS", fmt.Sprintf("api key id %q already exists", req.ID))
+			return
+		}
+	}
+	newKey := kernel.APIKeyConfig{
+		ID:                req.ID,
+		TenantID:          req.TenantID,
+		SubjectID:         req.SubjectID,
+		Role:              req.Role,
+		KeySHA256:         kernel.HashAPIKey(rawKey),
+		Revoked:           false,
+		DefaultPipelineID: req.DefaultPipelineID,
+		AllowedPipelines:  req.AllowedPipelines,
+		AllowedModels:     req.AllowedModels,
+		AllowedChannels:   req.AllowedChannels,
+	}
+	keysCopy := append([]kernel.APIKeyConfig(nil), cfgCopy.APIKeys...)
+	keysCopy = append(keysCopy, newKey)
+	cfgCopy.APIKeys = keysCopy
+	cfgCopy.Version = nextConfigVersion(cfgCopy.Version, "key")
+	h.mu.Unlock()
+
+	if err := h.snapshots.Reload(r.Context(), cfgCopy, 2*time.Second); err != nil {
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), err.Error())
+		return
+	}
+
+	h.mu.Lock()
+	h.activeCfg = cfgCopy
+	h.history = append(h.history, ConfigVersion{
+		Version:     cfgCopy.Version,
+		PublishedAt: time.Now().UTC(),
+		PublishedBy: id.SubjectID,
+		Config:      cfgCopy,
+	})
+	h.mu.Unlock()
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"created":          true,
+		"key_id":           newKey.ID,
+		"tenant_id":        newKey.TenantID,
+		"subject_id":       newKey.SubjectID,
+		"role":             newKey.Role,
+		"api_key":          rawKey,
 		"snapshot_version": cfgCopy.Version,
 	})
 }
@@ -846,6 +1041,19 @@ func randomHexToken(numBytes int) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(b), nil
+}
+
+func nextConfigVersion(current, tag string) string {
+	base := strings.Split(current, "+")[0]
+	for _, marker := range []string{"-rev-", "-ten-", "-key-"} {
+		if idx := strings.Index(base, marker); idx > 0 {
+			base = base[:idx]
+		}
+	}
+	if base == "" {
+		base = "cfg"
+	}
+	return fmt.Sprintf("%s-%s-%d", base, tag, time.Now().UnixMilli())
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

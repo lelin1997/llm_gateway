@@ -1,40 +1,87 @@
-(() => {
-  'use strict';
+"use strict";
 
-  const PAGE_TITLES = {
-    overview: '1. 总览',
-    models: '2. 模型与渠道',
-    components: '3. 组件目录与 Schema',
-    pipelines: '4. Pipeline 与 Hook 链',
-    tenants: '5. 用户与租户',
-    usage: '6. 用量与成本账本',
-    traces: '7. 请求追踪与审计',
-    cluster: '8. 集群状态与版本',
+(function () {
+  const state = {
+    session: null,
+    activeTab: "overview",
+    subTab: {
+      components: "instances",
+      pipelines: "visual",
+      tenants: "keys"
+    },
+    selectedPipelineId: "",
+    overview: null,
+    models: [],
+    components: [],
+    pipelinesData: null,
+    activeConfig: null,
+    versionsData: null,
+    tenantsData: null,
+    attempts: [],
+    auditEvents: [],
+    cluster: null
   };
 
-  let sessionState = {
-    authenticated: false,
-    csrfToken: '',
-    role: '',
-    tenantId: '',
-    subjectId: '',
-  };
-  let currentPage = 'overview';
-  let pendingModalAction = null;
+  const NAV_GROUPS = [
+    {
+      label: "工作台",
+      items: [{ id: "overview", label: "概览", subtitle: "网关运行态势、快捷入口与在线调试" }]
+    },
+    {
+      label: "流量与治理",
+      items: [
+        { id: "models", label: "模型与渠道", subtitle: "管理逻辑模型映射、上游渠道、Endpoint 与权重" },
+        { id: "components", label: "组件中心", subtitle: "管理已挂载组件实例与插件市场 Schema 接入" },
+        { id: "pipelines", label: "Pipeline 编排", subtitle: "6 阶段生命周期、Hook 顺序编排、源码发布与版本回滚" }
+      ]
+    },
+    {
+      label: "权限与安全",
+      items: [{ id: "tenants", label: "租户与密钥", subtitle: "签发与吊销 API Key，配置租户默认路由与白名单" }]
+    },
+    {
+      label: "观测与运维",
+      items: [
+        { id: "usage", label: "用量与成本", subtitle: "查看请求 Attempt 账本、对账状态与 Token 消耗明细" },
+        { id: "traces", label: "请求追踪", subtitle: "按 Request ID 关联排查鉴权、风控、路由与上游耗时" },
+        { id: "cluster", label: "集群与审计", subtitle: "节点运行时状态、Prometheus 指标与安全审计日志" }
+      ]
+    }
+  ];
 
-  const loginView = document.getElementById('login-view');
-  const appShell = document.getElementById('app-shell');
-  const loginForm = document.getElementById('login-form');
-  const apiKeyInput = document.getElementById('api-key-input');
-  const loginError = document.getElementById('login-error');
-  const pageTitle = document.getElementById('page-title');
-  const pageContent = document.getElementById('page-content');
-  const banner = document.getElementById('banner');
-  const sessionInfo = document.getElementById('session-info');
-  const sidebarVersion = document.getElementById('sidebar-version');
-  const modalOverlay = document.getElementById('modal-overlay');
-  const modalTitle = document.getElementById('modal-title');
-  const modalBody = document.getElementById('modal-body');
+  const HOOK_NAMES = {
+    H01: "H01 请求头接收",
+    H02: "H02 请求体就绪",
+    H03: "H03 上游尝试前",
+    H11: "H11 上游请求就绪",
+    H04: "H04 上游响应头",
+    H05: "H05 上游流式分片",
+    H06: "H06 上游尝试结束",
+    H07: "H07 下游响应头",
+    H08: "H08 下游流式分片",
+    H09: "H09 下游流式结束",
+    H10: "H10 请求完成收尾"
+  };
+
+  const LIFECYCLE_STAGES = [
+    { title: "入口与鉴权", subtitle: "请求接入、Schema 校验与主体核验", hooks: ["H01", "H02"] },
+    { title: "预算与尝试准备", subtitle: "预估费用、限流与单次尝试前控制", hooks: ["H03"] },
+    { title: "上游调度与请求", subtitle: "多渠道路由选择与上游建连", hooks: ["H11", "H04"] },
+    { title: "上游流与单次结算", subtitle: "流式分片读取与 Attempt 结算", hooks: ["H05", "H06"] },
+    { title: "下游响应与出站", subtitle: "缓冲、脱敏与逐级 SSE EOF 控制", hooks: ["H07", "H08", "H09"] },
+    { title: "收尾与异步审计", subtitle: "全链路落盘与异步指标统计", hooks: ["H10"] }
+  ];
+
+  const ROLE_LABELS = {
+    platform_admin: "平台管理员",
+    tenant_admin: "租户管理员",
+    caller: "调用方"
+  };
+
+  // ===== DOM 工具（严格禁止危险 HTML 注入，仅使用受控 DOM API）=====
+  function $(id) {
+    return document.getElementById(id);
+  }
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -43,492 +90,2868 @@
     return node;
   }
 
-  function showBanner(msg, isError) {
-    banner.textContent = msg;
-    banner.className = isError ? 'alert alert-error' : 'alert alert-ok';
+  function clearEl(node) {
+    if (node) node.replaceChildren();
   }
 
-  function clearBanner() {
-    banner.textContent = '';
-    banner.className = 'alert hidden';
+  function setHidden(node, hidden) {
+    if (!node) return;
+    node.classList.toggle("hidden", Boolean(hidden));
   }
 
-  function openConfirmModal(title, message, onConfirm) {
-    modalTitle.textContent = title;
-    modalBody.textContent = message;
-    pendingModalAction = onConfirm;
-    modalOverlay.classList.remove('hidden');
+  function isPlatformAdmin() {
+    return Boolean(state.session && state.session.role === "platform_admin");
   }
 
-  function closeConfirmModal() {
-    pendingModalAction = null;
-    modalOverlay.classList.add('hidden');
+  function deepClone(obj) {
+    return JSON.parse(JSON.stringify(obj));
   }
 
-  document.getElementById('modal-cancel').addEventListener('click', closeConfirmModal);
-  document.getElementById('modal-confirm').addEventListener('click', async () => {
-    const fn = pendingModalAction;
-    closeConfirmModal();
-    if (fn) await fn();
-  });
+  function formatTime(iso) {
+    if (!iso) return "-";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso);
+    return d.toLocaleString("zh-CN", { hour12: false });
+  }
 
-  async function apiFetch(path, options = {}) {
-    const headers = Object.assign({}, options.headers || {});
-    if (sessionState.csrfToken && options.method && options.method !== 'GET') {
-      headers['X-CSRF-Token'] = sessionState.csrfToken;
+  function bumpConfigVersion(currentVer) {
+    const raw = String(currentVer || "cfg");
+    const base = raw.split("+")[0].replace(/-(rev|ten|key)-\d+$/, "");
+    return base + "+ui-" + String(Date.now());
+  }
+
+  function showToast(message, type) {
+    const container = $("toast-container");
+    if (!container) return;
+    const item = el("div", "toast toast-" + (type || "info"), message);
+    container.appendChild(item);
+    window.setTimeout(function () {
+      if (item.parentNode === container) {
+        container.removeChild(item);
+      }
+    }, 3600);
+  }
+
+  // ===== 确认弹窗（替代浏览器原生弹窗）=====
+  function showConfirm(opts) {
+    return new Promise(function (resolve) {
+      const overlay = $("modal-overlay");
+      const titleEl = $("modal-title");
+      const bodyEl = $("modal-body");
+      const cancelBtn = $("modal-cancel");
+      const confirmBtn = $("modal-confirm");
+
+      titleEl.textContent = opts.title || "确认操作";
+      bodyEl.textContent = opts.message || "";
+      confirmBtn.textContent = opts.confirmText || "确认";
+      confirmBtn.className = "btn " + (opts.danger ? "btn-danger" : "btn-primary");
+      setHidden(overlay, false);
+
+      function cleanup(result) {
+        setHidden(overlay, true);
+        cancelBtn.removeEventListener("click", onCancel);
+        confirmBtn.removeEventListener("click", onConfirm);
+        overlay.removeEventListener("click", onBackdrop);
+        resolve(result);
+      }
+      function onCancel() {
+        cleanup(false);
+      }
+      function onConfirm() {
+        cleanup(true);
+      }
+      function onBackdrop(ev) {
+        if (ev.target === overlay) cleanup(false);
+      }
+
+      cancelBtn.addEventListener("click", onCancel);
+      confirmBtn.addEventListener("click", onConfirm);
+      overlay.addEventListener("click", onBackdrop);
+    });
+  }
+
+  // ===== 右侧滑出抽屉 =====
+  function openDrawer(opts) {
+    const overlay = $("drawer-overlay");
+    const titleEl = $("drawer-title");
+    const subEl = $("drawer-subtitle");
+    const bodyEl = $("drawer-body");
+    const footerEl = $("drawer-footer");
+
+    titleEl.textContent = opts.title || "";
+    if (opts.subtitle) {
+      subEl.textContent = opts.subtitle;
+      setHidden(subEl, false);
+    } else {
+      subEl.textContent = "";
+      setHidden(subEl, true);
     }
-    const resp = await fetch(path, Object.assign({ credentials: 'same-origin' }, options, { headers }));
-    const text = await resp.text();
-    let data = {};
-    try {
-      data = text ? JSON.parse(text) : {};
-    } catch (_) {
+
+    clearEl(bodyEl);
+    if (typeof opts.renderBody === "function") {
+      opts.renderBody(bodyEl);
+    }
+
+    clearEl(footerEl);
+    if (typeof opts.renderFooter === "function") {
+      opts.renderFooter(footerEl);
+      setHidden(footerEl, false);
+    } else {
+      setHidden(footerEl, true);
+    }
+
+    setHidden(overlay, false);
+  }
+
+  function closeDrawer() {
+    setHidden($("drawer-overlay"), true);
+    clearEl($("drawer-body"));
+    clearEl($("drawer-footer"));
+  }
+
+  // ===== API 请求封装 =====
+  async function apiFetch(path, options) {
+    const opts = Object.assign({ credentials: "same-origin" }, options || {});
+    const headers = Object.assign({}, opts.headers || {});
+    const method = (opts.method || "GET").toUpperCase();
+    if (method !== "GET" && method !== "HEAD" && state.session && state.session.csrf_token) {
+      headers["X-CSRF-Token"] = state.session.csrf_token;
+    }
+    if (opts.json !== undefined) {
+      headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(opts.json);
+      delete opts.json;
+    }
+    opts.headers = headers;
+
+    const res = await fetch(path, opts);
+    const contentType = res.headers.get("Content-Type") || "";
+    const text = await res.text();
+    let data = null;
+    if (text && (contentType.includes("application/json") || text.trim().startsWith("{") || text.trim().startsWith("["))) {
+      try {
+        data = JSON.parse(text);
+      } catch (_err) {
+        data = { raw: text };
+      }
+    } else if (text) {
       data = { raw: text };
     }
-    if (!resp.ok) {
-      const msg = (data && data.error && data.error.message) ? data.error.message : ('HTTP ' + resp.status);
-      throw new Error(msg);
+
+    if (!res.ok) {
+      if (res.status === 401 && path !== "/api/v1/auth/login" && path !== "/api/v1/auth/me") {
+        enterLoginView("登录会话已失效，请重新登录。");
+      }
+      const errMsg = (data && data.error && data.error.message) || (data && data.raw) || ("HTTP " + res.status);
+      const err = new Error(errMsg);
+      err.status = res.status;
+      err.payload = data;
+      throw err;
     }
     return data;
   }
 
-  function buildTable(headers, rows) {
-    const wrap = el('div', 'table-wrap');
-    const table = el('table');
-    const thead = el('thead');
-    const trH = el('tr');
-    headers.forEach((h) => trH.appendChild(el('th', '', h)));
-    thead.appendChild(trH);
+  // 配置变更通用闭环：拉取 active -> 克隆修改 -> validate -> publish
+  async function mutateAndPublishConfig(mutatorFn, successMsg) {
+    const activeRes = await apiFetch("/api/v1/config/active");
+    const draft = deepClone(activeRes.config);
+    mutatorFn(draft);
+    draft.version = bumpConfigVersion(draft.version);
+
+    await apiFetch("/api/v1/config/validate", {
+      method: "POST",
+      json: draft
+    });
+    const pub = await apiFetch("/api/v1/config/publish", {
+      method: "POST",
+      json: draft
+    });
+    state.activeConfig = draft;
+    if (successMsg) showToast(successMsg, "success");
+    return pub;
+  }
+
+  // ===== 通用控件构建 =====
+  function buildStatusTag(text, kind) {
+    return el("span", "status-tag status-" + (kind || "neutral"), text);
+  }
+
+  function buildTable(headers, rows, options) {
+    const opts = options || {};
+    const wrap = el("div", "table-wrap");
+    if (!rows || rows.length === 0) {
+      wrap.appendChild(el("div", "empty-state", opts.emptyText || "暂无数据"));
+      return wrap;
+    }
+    const table = el("table");
+    const thead = el("thead");
+    const headRow = el("tr");
+    headers.forEach(function (h) {
+      headRow.appendChild(el("th", "", h));
+    });
+    thead.appendChild(headRow);
     table.appendChild(thead);
 
-    const tbody = el('tbody');
-    if (rows.length === 0) {
-      const trE = el('tr');
-      const td = el('td', 'muted', '暂无数据');
-      td.setAttribute('colspan', String(headers.length));
-      trE.appendChild(td);
-      tbody.appendChild(trE);
-    } else {
-      rows.forEach((cells) => {
-        const tr = el('tr');
-        cells.forEach((cell) => {
-          const td = el('td');
-          if (cell instanceof Node) {
-            td.appendChild(cell);
-          } else {
-            td.textContent = cell === undefined || cell === null ? '-' : String(cell);
-          }
-          tr.appendChild(td);
+    const tbody = el("tbody");
+    rows.forEach(function (rowSpec) {
+      const cells = Array.isArray(rowSpec) ? rowSpec : rowSpec.cells;
+      const tr = el("tr");
+      if (!Array.isArray(rowSpec) && typeof rowSpec.onClick === "function") {
+        tr.classList.add("clickable-row");
+        tr.addEventListener("click", function (ev) {
+          if (ev.target && ev.target.closest("button")) return;
+          rowSpec.onClick();
         });
-        tbody.appendChild(tr);
+      }
+      cells.forEach(function (cell) {
+        const td = el("td");
+        if (cell instanceof Node) {
+          td.appendChild(cell);
+        } else {
+          td.textContent = cell === undefined || cell === null ? "-" : String(cell);
+        }
+        tr.appendChild(td);
       });
-    }
+      tbody.appendChild(tr);
+    });
     table.appendChild(tbody);
     wrap.appendChild(table);
     return wrap;
   }
 
-  function makeBadge(text, variant) {
-    return el('span', 'badge ' + (variant || ''), text);
+  function buildSegmented(items, activeId, onChange) {
+    const bar = el("div", "segmented");
+    items.forEach(function (it) {
+      const btn = el("button", "segmented-btn" + (it.id === activeId ? " active" : ""), it.label);
+      btn.type = "button";
+      btn.addEventListener("click", function () {
+        if (it.id !== activeId) onChange(it.id);
+      });
+      bar.appendChild(btn);
+    });
+    return bar;
   }
 
-  async function renderOverview() {
-    const data = await apiFetch('/api/v1/overview');
-    sidebarVersion.textContent = data.snapshot_version || 'v1.1';
-    const grid = el('div', 'card-grid');
-    const cards = [
-      ['当前配置快照版本', data.snapshot_version],
-      ['安全策略版本', data.policy_version],
-      ['已编译 Pipeline 数', data.pipeline_count],
-      ['累计上游尝试数', data.total_attempts],
-      ['待对账记录数', data.pending_reconcile],
-      ['当前租户作用域', data.tenant_scope + ' (' + data.role + ')'],
-    ];
-    cards.forEach(([label, val]) => {
-      const card = el('div', 'card');
-      card.appendChild(el('div', 'card-title', label));
-      card.appendChild(el('div', 'card-value', val));
-      grid.appendChild(card);
-    });
-    pageContent.replaceChildren(grid);
+  function buildFormField(labelText, inputNode, hintText) {
+    const group = el("div", "form-group");
+    const lbl = el("label", "", labelText);
+    group.appendChild(lbl);
+    group.appendChild(inputNode);
+    if (hintText) {
+      group.appendChild(el("p", "field-hint", hintText));
+    }
+    return group;
   }
+
+  function setPrimaryCTA(label, onClick, disabled) {
+    const slot = $("topbar-primary-slot");
+    clearEl(slot);
+    if (!label) return;
+    const btn = el("button", "btn btn-primary btn-sm", label);
+    btn.type = "button";
+    btn.disabled = Boolean(disabled);
+    if (!disabled && typeof onClick === "function") {
+      btn.addEventListener("click", onClick);
+    }
+    slot.appendChild(btn);
+  }
+
+  // ===== 导航与登录状态切换 =====
+  function closeMobileSidebar() {
+    $("sidebar").classList.remove("open");
+    setHidden($("sidebar-backdrop"), true);
+  }
+
+  function openMobileSidebar() {
+    $("sidebar").classList.add("open");
+    setHidden($("sidebar-backdrop"), false);
+  }
+
+  function renderSidebar() {
+    const nav = $("nav-tabs");
+    clearEl(nav);
+
+    NAV_GROUPS.forEach(function (grp) {
+      const groupBox = el("div", "nav-group");
+      groupBox.appendChild(el("div", "nav-group-label", grp.label));
+      const list = el("div", "nav-group-list");
+
+      grp.items.forEach(function (item) {
+        const btn = el("button", "nav-item" + (state.activeTab === item.id ? " active" : ""), item.label);
+        btn.type = "button";
+        btn.dataset.tab = item.id;
+        btn.addEventListener("click", function () {
+          closeMobileSidebar();
+          selectTab(item.id);
+        });
+        list.appendChild(btn);
+      });
+
+      groupBox.appendChild(list);
+      nav.appendChild(groupBox);
+    });
+  }
+
+  function findNavItem(tabId) {
+    for (let i = 0; i < NAV_GROUPS.length; i += 1) {
+      const found = NAV_GROUPS[i].items.find(function (it) {
+        return it.id === tabId;
+      });
+      if (found) return found;
+    }
+    return NAV_GROUPS[0].items[0];
+  }
+
+  function enterLoginView(errorMsg) {
+    state.session = null;
+    closeDrawer();
+    setHidden($("app-shell"), true);
+    setHidden($("login-view"), false);
+    const errBox = $("login-error");
+    if (errorMsg) {
+      errBox.textContent = errorMsg;
+      setHidden(errBox, false);
+    } else {
+      errBox.textContent = "";
+      setHidden(errBox, true);
+    }
+  }
+
+  function enterAppView(sessionInfo) {
+    state.session = sessionInfo;
+    setHidden($("login-view"), true);
+    setHidden($("app-shell"), false);
+    $("session-subject").textContent = sessionInfo.subject_id || "admin";
+    $("session-role").textContent = ROLE_LABELS[sessionInfo.role] || sessionInfo.role || "-";
+    $("session-tenant").textContent = "租户范围: " + (sessionInfo.tenant_id || "全局");
+    renderSidebar();
+    selectTab(state.activeTab || "overview");
+  }
+
+  async function selectTab(tabId) {
+    state.activeTab = tabId;
+    const meta = findNavItem(tabId);
+    $("page-title").textContent = meta.label;
+    $("page-subtitle").textContent = meta.subtitle || "";
+    setPrimaryCTA(null);
+    renderSidebar();
+    await loadCurrentTab();
+  }
+
+  async function loadCurrentTab() {
+    const content = $("page-content");
+    clearEl(content);
+    content.appendChild(el("div", "panel muted", "正在加载数据..."));
+
+    try {
+      switch (state.activeTab) {
+        case "overview":
+          await renderOverview();
+          break;
+        case "models":
+          await renderModels();
+          break;
+        case "components":
+          await renderComponents();
+          break;
+        case "pipelines":
+          await renderPipelines();
+          break;
+        case "tenants":
+          await renderTenants();
+          break;
+        case "usage":
+          await renderUsage();
+          break;
+        case "traces":
+          await renderTraces();
+          break;
+        case "cluster":
+          await renderCluster();
+          break;
+        default:
+          await renderOverview();
+      }
+    } catch (err) {
+      clearEl(content);
+      const box = el("div", "alert alert-danger", "加载失败: " + (err && err.message ? err.message : String(err)));
+      content.appendChild(box);
+    }
+  }
+
+  // ===== 1. 概览 + 在线调试 Playground 抽屉 =====
+  async function renderOverview() {
+    const [ov, auditRes] = await Promise.all([
+      apiFetch("/api/v1/overview"),
+      apiFetch("/api/v1/audit")
+    ]);
+    state.overview = ov;
+    state.auditEvents = auditRes.events || [];
+    $("snapshot-indicator").textContent = "Snapshot: " + (ov.snapshot_version || "-");
+
+    setPrimaryCTA("调试对话 (Playground)", openPlaygroundDrawer);
+
+    const content = $("page-content");
+    clearEl(content);
+
+    const kpiGrid = el("div", "kpi-grid");
+    const kpis = [
+      { label: "当前生效版本", value: ov.snapshot_version || "-", caption: "Policy: " + (ov.policy_version || "-") },
+      { label: "已激活 Pipeline", value: String(ov.pipeline_count || 0), caption: "编译于 " + formatTime(ov.compiled_at) },
+      { label: "累计上游 Attempt", value: String(ov.total_attempts || 0), caption: "作用域: " + (ov.tenant_scope || "全局") },
+      { label: "待对账记录", value: String(ov.pending_reconcile || 0), caption: (ov.pending_reconcile || 0) > 0 ? "建议在用量与成本页排查" : "账本状态健康" }
+    ];
+    kpis.forEach(function (k) {
+      const card = el("div", "kpi-card");
+      card.appendChild(el("div", "kpi-label", k.label));
+      card.appendChild(el("div", "kpi-value", k.value));
+      card.appendChild(el("div", "kpi-caption", k.caption));
+      kpiGrid.appendChild(card);
+    });
+    content.appendChild(kpiGrid);
+
+    const quickPanel = el("div", "panel");
+    const qHeader = el("div", "panel-header");
+    const qLeft = el("div");
+    qLeft.appendChild(el("h3", "panel-title", "常用运维工作流"));
+    qLeft.appendChild(el("p", "panel-desc", "快速跳转到高频配置页面或直接发起真实网关推理请求。"));
+    qHeader.appendChild(qLeft);
+    quickPanel.appendChild(qHeader);
+
+    const quickActions = el("div", "toolbar-group");
+    [
+      { label: "模型与渠道配置", fn: function () { selectTab("models"); } },
+      { label: "接入治理组件", fn: function () { state.subTab.components = "market"; selectTab("components"); } },
+      { label: "编排 Pipeline 链路", fn: function () { selectTab("pipelines"); } },
+      { label: "签发调用方 API Key", fn: function () { selectTab("tenants"); } },
+      { label: "打开 Playground 联调", primary: true, fn: openPlaygroundDrawer }
+    ].forEach(function (act) {
+      const btn = el("button", "btn " + (act.primary ? "btn-primary" : "btn-secondary"), act.label);
+      btn.type = "button";
+      btn.addEventListener("click", act.fn);
+      quickActions.appendChild(btn);
+    });
+    quickPanel.appendChild(quickActions);
+    content.appendChild(quickPanel);
+
+    const recentPanel = el("div", "panel");
+    const rHeader = el("div", "panel-header");
+    const rLeft = el("div");
+    rLeft.appendChild(el("h3", "panel-title", "最近审计动态"));
+    rLeft.appendChild(el("p", "panel-desc", "展示最近 5 条网关请求与安全控制事件，可前往请求追踪查看完整调用链。"));
+    rHeader.appendChild(rLeft);
+    const viewAllBtn = el("button", "btn btn-secondary btn-sm", "查看全部追踪");
+    viewAllBtn.type = "button";
+    viewAllBtn.addEventListener("click", function () { selectTab("traces"); });
+    rHeader.appendChild(viewAllBtn);
+    recentPanel.appendChild(rHeader);
+
+    const recent = state.auditEvents.slice(-5).reverse();
+    const rows = recent.map(function (ev) {
+      const ok = !ev.error_code && ev.outcome !== "error" && ev.outcome !== "blocked";
+      return [
+        el("span", "num text-sm", formatTime(ev.timestamp)),
+        el("span", "mono", ev.request_id || "-"),
+        ev.event_type || "-",
+        buildStatusTag(ev.error_code || ev.outcome || "ok", ok ? "ok" : "danger"),
+        (ev.model || "-") + " / " + (ev.channel || "-")
+      ];
+    });
+    recentPanel.appendChild(buildTable(["时间", "Request ID", "事件类型", "状态", "模型 / 渠道"], rows, {
+      emptyText: "暂无请求审计记录，可通过右上角「调试对话 (Playground)」发送一条测试请求。"
+    }));
+    content.appendChild(recentPanel);
+  }
+
+  function openPlaygroundDrawer() {
+    openDrawer({
+      title: "在线调试 Playground",
+      subtitle: "直接调用网关数据面 POST /v1/chat/completions 进行真实端到端联调",
+      renderBody: function (body) {
+        const keyInput = el("input");
+        keyInput.type = "text";
+        keyInput.value = "gw-demo-key";
+        keyInput.placeholder = "调用方 API Key（如 gw-demo-key 或新签发的 gw-sk-...）";
+
+        const modelInput = el("input");
+        modelInput.type = "text";
+        modelInput.value = "gpt-4o-mini";
+        modelInput.placeholder = "如 gpt-4o-mini 或 gpt-mock";
+
+        const sysInput = el("input");
+        sysInput.type = "text";
+        sysInput.placeholder = "可选 System Prompt";
+
+        const promptArea = el("textarea");
+        promptArea.rows = 4;
+        promptArea.value = "你好，请简要确认 LLM Gateway 路由工作正常。";
+
+        body.appendChild(buildFormField("调用方 API Key (Bearer Token)", keyInput, "数据面鉴权凭证，默认演示调用 Key 为 gw-demo-key（不持久化存储）。"));
+        body.appendChild(buildFormField("目标模型 (Model)", modelInput));
+        body.appendChild(buildFormField("System Prompt（可选）", sysInput));
+        body.appendChild(buildFormField("用户消息 (User Message)", promptArea));
+
+        const resultBox = el("div", "hidden");
+        const runBtn = el("button", "btn btn-primary", "发送测试请求");
+        runBtn.type = "button";
+
+        runBtn.addEventListener("click", async function () {
+          const callerKey = keyInput.value.trim();
+          const model = modelInput.value.trim();
+          const userText = promptArea.value.trim();
+          if (!callerKey || !model || !userText) {
+            showToast("请填写调用方 API Key、模型和消息内容", "warn");
+            return;
+          }
+          const messages = [];
+          if (sysInput.value.trim()) {
+            messages.push({ role: "system", content: sysInput.value.trim() });
+          }
+          messages.push({ role: "user", content: userText });
+
+          runBtn.disabled = true;
+          runBtn.textContent = "请求发送中...";
+          clearEl(resultBox);
+          setHidden(resultBox, false);
+
+          const started = performance.now();
+          try {
+            const res = await fetch("/v1/chat/completions", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "Authorization": "Bearer " + callerKey
+              },
+              body: JSON.stringify({ model: model, messages: messages, stream: false })
+            });
+            const latency = Math.round(performance.now() - started);
+            const rawText = await res.text();
+            let parsed = null;
+            try {
+              parsed = JSON.parse(rawText);
+            } catch (_e) {
+              parsed = null;
+            }
+            const statusBanner = el(
+              "div",
+              "alert " + (res.ok ? "alert-success" : "alert-danger"),
+              "HTTP " + res.status + " · 耗时 " + latency + " ms"
+            );
+            resultBox.appendChild(statusBanner);
+
+            if (parsed && parsed.choices && parsed.choices[0] && parsed.choices[0].message) {
+              const replyPanel = el("div", "panel");
+              replyPanel.appendChild(el("div", "kpi-label", "Assistant 回复"));
+              replyPanel.appendChild(el("p", "", parsed.choices[0].message.content || "(空响应)"));
+              resultBox.appendChild(replyPanel);
+            }
+            const pre = el("pre", "pre-box", parsed ? JSON.stringify(parsed, null, 2) : rawText);
+            resultBox.appendChild(pre);
+            if (res.ok && state.activeTab === "overview") {
+              renderOverview();
+            }
+          } catch (err) {
+            resultBox.appendChild(el("div", "alert alert-danger", "请求失败: " + (err.message || String(err))));
+          } finally {
+            runBtn.disabled = false;
+            runBtn.textContent = "发送测试请求";
+          }
+        });
+
+        body.appendChild(runBtn);
+        body.appendChild(resultBox);
+      }
+    });
+  }
+
+  // ===== 2. 模型与渠道 (完整 CRUD) =====
+  let modelsSearchQuery = "";
+  let modelsPipelineFilter = "";
 
   async function renderModels() {
-    const data = await apiFetch('/api/v1/models');
-    const card = el('div', 'card');
-    card.appendChild(el('h3', 'section-title', '逻辑模型与渠道路由映射'));
-    const rows = (data.models || []).map((m) => [
-      m.pipeline_id,
-      m.logical_model,
-      m.target_model,
-      m.channel,
-      makeBadge(m.provider, 'badge-info'),
-      m.strategy,
-      m.endpoint_url,
-    ]);
-    card.appendChild(buildTable(['Pipeline', '逻辑模型', '目标模型', '渠道', 'Provider', '路由策略', 'Endpoint'], rows));
-    pageContent.replaceChildren(card);
+    const reqs = [apiFetch("/api/v1/models"), apiFetch("/api/v1/pipelines")];
+    if (isPlatformAdmin()) {
+      reqs.push(apiFetch("/api/v1/config/active"));
+    }
+    const results = await Promise.all(reqs);
+    state.models = results[0].models || [];
+    state.pipelinesData = results[1];
+    if (results[2]) {
+      state.activeConfig = results[2].config;
+      $("snapshot-indicator").textContent = "Snapshot: " + (results[2].version || "-");
+    }
+
+    setPrimaryCTA("+ 新增模型渠道", function () {
+      openModelDrawer(null);
+    }, !isPlatformAdmin());
+
+    const content = $("page-content");
+    clearEl(content);
+
+    if (!isPlatformAdmin()) {
+      content.appendChild(el("div", "alert alert-info", "当前为租户管理员视角，仅展示授权范围内的模型与渠道；平台管理员可执行增删改操作。"));
+    }
+
+    const toolbarPanel = el("div", "panel");
+    const toolbar = el("div", "toolbar");
+    const leftGrp = el("div", "toolbar-group");
+
+    const searchInput = el("input", "search-input");
+    searchInput.type = "text";
+    searchInput.placeholder = "搜索逻辑模型、目标模型、渠道或 Provider";
+    searchInput.value = modelsSearchQuery;
+    searchInput.addEventListener("input", function () {
+      modelsSearchQuery = searchInput.value;
+      updateModelsTable();
+    });
+
+    const pipeSel = el("select", "select-inline");
+    const allOpt = el("option", "", "全部 Pipeline");
+    allOpt.value = "";
+    pipeSel.appendChild(allOpt);
+    (state.pipelinesData.chains || []).forEach(function (ch) {
+      const opt = el("option", "", ch.pipeline_id);
+      opt.value = ch.pipeline_id;
+      pipeSel.appendChild(opt);
+    });
+    pipeSel.value = modelsPipelineFilter;
+    pipeSel.addEventListener("change", function () {
+      modelsPipelineFilter = pipeSel.value;
+      updateModelsTable();
+    });
+
+    leftGrp.appendChild(searchInput);
+    leftGrp.appendChild(pipeSel);
+    toolbar.appendChild(leftGrp);
+    toolbarPanel.appendChild(toolbar);
+    content.appendChild(toolbarPanel);
+
+    const tablePanel = el("div", "panel");
+    content.appendChild(tablePanel);
+
+    function updateModelsTable() {
+      clearEl(tablePanel);
+      const q = modelsSearchQuery.trim().toLowerCase();
+      const filtered = state.models.filter(function (m) {
+        if (modelsPipelineFilter && m.pipeline_id !== modelsPipelineFilter) return false;
+        if (!q) return true;
+        return [m.logical_model, m.target_model, m.channel, m.provider, m.endpoint_url, m.pipeline_id]
+          .some(function (v) { return String(v || "").toLowerCase().includes(q); });
+      });
+
+      const rows = filtered.map(function (m) {
+        const actionCell = el("div", "row-actions");
+        if (isPlatformAdmin()) {
+          const editBtn = el("button", "btn btn-secondary btn-sm", "编辑");
+          editBtn.type = "button";
+          editBtn.addEventListener("click", function () { openModelDrawer(m); });
+
+          const delBtn = el("button", "btn btn-danger-outline btn-sm", "删除");
+          delBtn.type = "button";
+          delBtn.addEventListener("click", function () { confirmDeleteModelRoute(m); });
+
+          actionCell.appendChild(editBtn);
+          actionCell.appendChild(delBtn);
+        } else {
+          actionCell.appendChild(el("span", "muted text-sm", "只读"));
+        }
+
+        return [
+          el("span", "mono", m.logical_model || "-"),
+          el("span", "mono", m.target_model || "-"),
+          el("span", "mono", m.channel || "-"),
+          m.provider || "-",
+          buildStatusTag(m.strategy || "-", "neutral"),
+          el("span", "mono", m.endpoint_url || "-"),
+          el("span", "mono", (m.pipeline_id || "-") + " / " + (m.router_id || "-")),
+          actionCell
+        ];
+      });
+
+      tablePanel.appendChild(buildTable(
+        ["逻辑模型", "目标模型", "渠道", "Provider", "策略", "Endpoint URL", "Pipeline / 路由组件", "操作"],
+        rows,
+        { emptyText: "没有匹配条件的模型路由条目。" }
+      ));
+    }
+
+    updateModelsTable();
+  }
+
+  function findRouterCandidate(cfg, entry) {
+    if (!cfg || !cfg.pipelines || !entry) return null;
+    const pipe = cfg.pipelines.find(function (p) { return p.id === entry.pipeline_id; });
+    if (!pipe) return null;
+    const comp = (pipe.components || []).find(function (c) { return c.id === entry.router_id; });
+    if (!comp || comp.type !== "router_catalog") return null;
+    const list = (comp.config && comp.config.routes && comp.config.routes[entry.logical_model]) || [];
+    return list.find(function (cand) {
+      return cand.model === entry.target_model && cand.channel === entry.channel;
+    }) || null;
+  }
+
+  function openModelDrawer(existing) {
+    const isEdit = Boolean(existing);
+    const cfg = state.activeConfig;
+    const pipelines = (cfg && cfg.pipelines) || [];
+    const existingCand = isEdit ? findRouterCandidate(cfg, existing) : null;
+
+    openDrawer({
+      title: isEdit ? "编辑模型渠道" : "新增模型渠道",
+      subtitle: "写入 router_catalog 路由表并原子校验热更新",
+      renderBody: function (body) {
+        const pipeSel = el("select");
+        pipelines.forEach(function (p) {
+          const opt = el("option", "", p.id);
+          opt.value = p.id;
+          pipeSel.appendChild(opt);
+        });
+        if (isEdit && existing.pipeline_id) {
+          pipeSel.value = existing.pipeline_id;
+          pipeSel.disabled = true;
+        } else if (state.selectedPipelineId) {
+          pipeSel.value = state.selectedPipelineId;
+        }
+
+        const routerSel = el("select");
+        function refreshRouters() {
+          clearEl(routerSel);
+          const p = pipelines.find(function (item) { return item.id === pipeSel.value; });
+          const routers = ((p && p.components) || []).filter(function (c) {
+            return c.type === "router_catalog" || c.type === "router_basic";
+          });
+          routers.forEach(function (c) {
+            const opt = el("option", "", c.id + " (" + c.type + ")");
+            opt.value = c.id;
+            routerSel.appendChild(opt);
+          });
+          if (routers.length === 0) {
+            const emptyOpt = el("option", "", "当前 Pipeline 无路由组件");
+            emptyOpt.value = "";
+            routerSel.appendChild(emptyOpt);
+          }
+          if (isEdit && existing.router_id) {
+            routerSel.value = existing.router_id;
+            routerSel.disabled = true;
+          }
+        }
+        pipeSel.addEventListener("change", refreshRouters);
+        refreshRouters();
+
+        const logicalInput = el("input");
+        logicalInput.type = "text";
+        logicalInput.value = isEdit ? (existing.logical_model || "") : "gpt-4o-mini";
+        logicalInput.placeholder = "例如 gpt-4o-mini 或通配符 *";
+
+        const targetInput = el("input");
+        targetInput.type = "text";
+        targetInput.value = isEdit ? (existing.target_model || "") : "gpt-4o-mini";
+
+        const channelInput = el("input");
+        channelInput.type = "text";
+        channelInput.value = isEdit ? (existing.channel || "") : "openai-primary";
+
+        const providerSel = el("select");
+        ["openai", "anthropic", "mock-openai"].forEach(function (pv) {
+          const opt = el("option", "", pv);
+          opt.value = pv;
+          providerSel.appendChild(opt);
+        });
+        providerSel.value = isEdit && existing.provider ? existing.provider : "openai";
+
+        const endpointInput = el("input");
+        endpointInput.type = "text";
+        endpointInput.value = isEdit ? (existing.endpoint_url || "") : "MOCK_UPSTREAM";
+        endpointInput.placeholder = "MOCK_UPSTREAM 或 https://api.openai.com/v1/chat/completions";
+
+        const credInput = el("input");
+        credInput.type = "text";
+        credInput.value = (existingCand && existingCand.credential_ref) || "mock-upstream-key";
+        credInput.placeholder = "只引用凭证名称，如 mock-upstream-key";
+
+        const priorityInput = el("input");
+        priorityInput.type = "number";
+        priorityInput.value = String((existingCand && existingCand.priority) || 1);
+
+        const weightInput = el("input");
+        weightInput.type = "number";
+        weightInput.value = String((existingCand && existingCand.weight) || 10);
+
+        const costInput = el("input");
+        costInput.type = "number";
+        costInput.step = "0.0001";
+        costInput.value = String((existingCand && existingCand.cost_per_1k_tokens) || 0.002);
+
+        const privLabel = el("label", "checkbox-row");
+        const privCheck = el("input");
+        privCheck.type = "checkbox";
+        privCheck.checked = existingCand ? Boolean(existingCand.allow_private) : true;
+        privLabel.appendChild(privCheck);
+        privLabel.appendChild(el("span", "", "允许访问私有网络 / Mock 地址 (allow_private)"));
+
+        const errBox = el("div", "alert alert-danger hidden");
+
+        const row1 = el("div", "form-row-2");
+        row1.appendChild(buildFormField("目标 Pipeline", pipeSel));
+        row1.appendChild(buildFormField("路由组件", routerSel));
+        body.appendChild(row1);
+
+        const row2 = el("div", "form-row-2");
+        row2.appendChild(buildFormField("逻辑模型名称 (入参 model)", logicalInput));
+        row2.appendChild(buildFormField("上游目标模型 (target model)", targetInput));
+        body.appendChild(row2);
+
+        const row3 = el("div", "form-row-2");
+        row3.appendChild(buildFormField("渠道标识 (channel)", channelInput));
+        row3.appendChild(buildFormField("Provider 协议", providerSel));
+        body.appendChild(row3);
+
+        body.appendChild(buildFormField("上游 Endpoint URL", endpointInput));
+        body.appendChild(buildFormField("凭证引用 (credential_ref)", credInput, "仅填写受信任 Transport 中的凭证引用名，不明文存放密钥。"));
+
+        const row4 = el("div", "form-row-2");
+        row4.appendChild(buildFormField("优先级 (priority)", priorityInput));
+        row4.appendChild(buildFormField("权重 (weight)", weightInput));
+        body.appendChild(row4);
+
+        body.appendChild(buildFormField("每千 Token 参考成本 (USD)", costInput));
+        body.appendChild(privLabel);
+        body.appendChild(errBox);
+
+        body._submitHandler = async function () {
+          setHidden(errBox, true);
+          const pid = pipeSel.value;
+          const rid = routerSel.value;
+          const logical = logicalInput.value.trim();
+          const target = targetInput.value.trim();
+          const channel = channelInput.value.trim();
+          const endpoint = endpointInput.value.trim();
+          const credRef = credInput.value.trim();
+          if (!pid || !rid || !logical || !target || !channel || !endpoint) {
+            errBox.textContent = "Pipeline、路由组件、逻辑模型、目标模型、渠道和 Endpoint 不能为空。";
+            setHidden(errBox, false);
+            return;
+          }
+
+          const newCand = {
+            model: target,
+            channel: channel,
+            provider: providerSel.value,
+            endpoint_url: endpoint,
+            credential_ref: credRef || "mock-upstream-key",
+            allow_private: Boolean(privCheck.checked),
+            priority: Number(priorityInput.value) || 1,
+            weight: Number(weightInput.value) || 10,
+            cost_per_1k_tokens: Number(costInput.value) || 0.002
+          };
+
+          await mutateAndPublishConfig(function (draft) {
+            const p = (draft.pipelines || []).find(function (item) { return item.id === pid; });
+            if (!p) throw new Error("Pipeline 不存在: " + pid);
+            const comp = (p.components || []).find(function (c) { return c.id === rid; });
+            if (!comp) throw new Error("路由组件不存在: " + rid);
+
+            if (comp.type === "router_basic") {
+              comp.config = Object.assign({}, comp.config || {}, newCand);
+              return;
+            }
+            if (!comp.config) comp.config = {};
+            if (!comp.config.routes) comp.config.routes = {};
+
+            if (isEdit && existing.logical_model && comp.config.routes[existing.logical_model]) {
+              comp.config.routes[existing.logical_model] = comp.config.routes[existing.logical_model].filter(function (c) {
+                return !(c.model === existing.target_model && c.channel === existing.channel);
+              });
+              if (comp.config.routes[existing.logical_model].length === 0) {
+                delete comp.config.routes[existing.logical_model];
+              }
+            }
+
+            const targetList = comp.config.routes[logical] || [];
+            const idx = targetList.findIndex(function (c) {
+              return c.model === newCand.model && c.channel === newCand.channel;
+            });
+            if (idx >= 0) {
+              targetList[idx] = newCand;
+            } else {
+              targetList.push(newCand);
+            }
+            comp.config.routes[logical] = targetList;
+          }, isEdit ? "模型渠道已更新并发布生效" : "新模型渠道已添加并发布生效");
+
+          closeDrawer();
+          await renderModels();
+        };
+      },
+      renderFooter: function (footer) {
+        const cancelBtn = el("button", "btn btn-secondary", "取消");
+        cancelBtn.type = "button";
+        cancelBtn.addEventListener("click", closeDrawer);
+
+        const saveBtn = el("button", "btn btn-primary", "校验并发布生效");
+        saveBtn.type = "button";
+        saveBtn.addEventListener("click", async function () {
+          const body = $("drawer-body");
+          saveBtn.disabled = true;
+          saveBtn.textContent = "发布中...";
+          try {
+            if (body._submitHandler) await body._submitHandler();
+          } catch (err) {
+            const errBox = body.querySelector(".alert-danger");
+            if (errBox) {
+              errBox.textContent = "发布失败: " + (err.message || String(err));
+              setHidden(errBox, false);
+            } else {
+              showToast("发布失败: " + (err.message || String(err)), "error");
+            }
+          } finally {
+            saveBtn.disabled = false;
+            saveBtn.textContent = "校验并发布生效";
+          }
+        });
+        footer.appendChild(cancelBtn);
+        footer.appendChild(saveBtn);
+      }
+    });
+  }
+
+  async function confirmDeleteModelRoute(entry) {
+    if (entry.strategy === "basic") {
+      showToast("router_basic 为单路由基础组件，请在组件中心调整或替换为 router_catalog", "warn");
+      return;
+    }
+    const ok = await showConfirm({
+      title: "删除模型路由渠道",
+      message: "确定从 " + entry.pipeline_id + " / " + entry.router_id + " 中移除逻辑模型「" + entry.logical_model + "」到渠道「" + entry.channel + "」的路由吗？",
+      confirmText: "确认删除",
+      danger: true
+    });
+    if (!ok) return;
+
+    try {
+      await mutateAndPublishConfig(function (draft) {
+        const p = (draft.pipelines || []).find(function (item) { return item.id === entry.pipeline_id; });
+        if (!p) throw new Error("Pipeline 不存在");
+        const comp = (p.components || []).find(function (c) { return c.id === entry.router_id; });
+        if (!comp || !comp.config || !comp.config.routes) throw new Error("路由表不存在");
+        const list = comp.config.routes[entry.logical_model] || [];
+        const next = list.filter(function (c) {
+          return !(c.model === entry.target_model && c.channel === entry.channel);
+        });
+        if (next.length === 0) {
+          delete comp.config.routes[entry.logical_model];
+        } else {
+          comp.config.routes[entry.logical_model] = next;
+        }
+      }, "已移除该模型渠道并热更新快照");
+      await renderModels();
+    } catch (err) {
+      showToast("删除失败: " + (err.message || String(err)), "error");
+    }
+  }
+
+  // ===== 3. 组件中心 (已挂载实例表 + 宽插件市场卡片 + Schema 动态表单抽屉) =====
+  let componentSearchQuery = "";
+  let componentCategoryFilter = "全部";
+
+  function categorizeComponent(desc) {
+    const t = String((desc && desc.type) || "");
+    if (t.includes("guard") || t.includes("moderation") || t.includes("pii") || t.includes("injection")) {
+      return "安全治理";
+    }
+    if (t.includes("router") || t.includes("rate_limit") || t.includes("circuit") || t.includes("timeout")) {
+      return "路由与弹性";
+    }
+    if (t.includes("quota") || t.includes("cost") || t.includes("token")) {
+      return "计费与配额";
+    }
+    if (t.includes("cache") || t.includes("alias") || t.includes("format")) {
+      return "缓存与转换";
+    }
+    return "其他扩展";
+  }
+
+  function summarizeConfig(cfgObj) {
+    if (!cfgObj || Object.keys(cfgObj).length === 0) return "默认配置";
+    const keys = Object.keys(cfgObj);
+    const preview = keys.slice(0, 3).map(function (k) {
+      const val = cfgObj[k];
+      if (Array.isArray(val)) return k + ": [" + val.length + "]";
+      if (val && typeof val === "object") return k + ": {...}";
+      return k + ": " + String(val);
+    }).join(" · ");
+    return keys.length > 3 ? preview + " (+" + (keys.length - 3) + ")" : preview;
   }
 
   async function renderComponents() {
-    const data = await apiFetch('/api/v1/components');
-    const list = el('div', 'card-grid');
-    (data.components || []).forEach((comp) => {
-      const card = el('div', 'card');
-      card.appendChild(el('h3', 'section-title', comp.type + ' @ ' + comp.version));
-      card.appendChild(el('p', 'muted', comp.description || ''));
-      const hooksDiv = el('div');
-      (comp.mounted_hooks || []).forEach((h) => hooksDiv.appendChild(makeBadge(h, 'badge-info')));
-      card.appendChild(hooksDiv);
-
-      const fields = (comp.schema && comp.schema.fields) ? comp.schema.fields : [];
-      if (fields.length > 0) {
-        const fRows = fields.map((f) => [
-          f.name,
-          f.type,
-          f.required ? '必填' : '可选',
-          f.default !== undefined ? JSON.stringify(f.default) : '-',
-        ]);
-        card.appendChild(buildTable(['字段', '类型', '约束', '默认值'], fRows));
-      }
-      list.appendChild(card);
-    });
-    pageContent.replaceChildren(list);
-  }
-
-  async function renderPipelines() {
-    const [pipesData, versionsData] = await Promise.all([
-      apiFetch('/api/v1/pipelines'),
-      sessionState.role === 'platform_admin' ? apiFetch('/api/v1/config/versions') : Promise.resolve({ versions: [] }),
-    ]);
-
-    const chainCard = el('div', 'card');
-    chainCard.appendChild(el('h3', 'section-title', '真实生效 Hook 链（快照版本：' + pipesData.version + '）'));
-
-    (pipesData.chains || []).forEach((ch) => {
-      const sub = el('div');
-      sub.appendChild(el('h4', '', 'Pipeline: ' + ch.pipeline_id));
-      const hooksOrder = ch.hook_order || {};
-      Object.keys(hooksOrder).sort().forEach((hk) => {
-        const row = el('div', 'hook-row');
-        row.appendChild(el('span', 'hook-id', hk));
-        const members = hooksOrder[hk] || [];
-        if (members.length === 0) {
-          row.appendChild(el('span', 'muted', '（无挂载实例）'));
-        } else {
-          members.forEach((id) => row.appendChild(makeBadge(id, 'badge-info')));
-        }
-        sub.appendChild(row);
-      });
-      chainCard.appendChild(sub);
-    });
-
-    const nodes = [chainCard];
-
-    if (sessionState.role === 'platform_admin') {
-      const editorCard = el('div', 'card');
-      editorCard.appendChild(el('h3', 'section-title', '通用 JSON / YAML 配置校验与热发布'));
-      const toolbar = el('div', 'toolbar');
-      const loadBtn = el('button', 'btn btn-secondary btn-sm', '加载当前生效配置');
-      const valBtn = el('button', 'btn btn-secondary btn-sm', '校验配置 (Validate)');
-      const pubBtn = el('button', 'btn btn-primary btn-sm', '热发布 (Publish)');
-      toolbar.appendChild(loadBtn);
-      toolbar.appendChild(valBtn);
-      toolbar.appendChild(pubBtn);
-      editorCard.appendChild(toolbar);
-
-      const textarea = el('textarea', 'code-editor');
-      textarea.setAttribute('id', 'config-editor-textarea');
-      editorCard.appendChild(textarea);
-
-      const loadActive = async () => {
-        const active = await apiFetch('/api/v1/config/active');
-        textarea.value = JSON.stringify(active.config, null, 2);
-      };
-      await loadActive();
-
-      loadBtn.addEventListener('click', async () => {
-        try {
-          await loadActive();
-          showBanner('已加载当前生效配置', false);
-        } catch (err) {
-          showBanner('加载配置失败：' + err.message, true);
-        }
-      });
-
-      valBtn.addEventListener('click', async () => {
-        try {
-          const res = await apiFetch('/api/v1/config/validate', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: textarea.value,
-          });
-          showBanner('校验通过：版本 ' + res.version + '（共 ' + (res.chains || []).length + ' 条 Pipeline）', false);
-        } catch (err) {
-          showBanner('配置校验失败：' + err.message, true);
-        }
-      });
-
-      pubBtn.addEventListener('click', async () => {
-        try {
-          const res = await apiFetch('/api/v1/config/publish', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: textarea.value,
-          });
-          showBanner('热发布成功：当前生效版本 ' + res.version, false);
-          await renderCurrentPage();
-        } catch (err) {
-          showBanner('热发布失败：' + err.message, true);
-        }
-      });
-
-      const verCard = el('div', 'card');
-      verCard.appendChild(el('h3', 'section-title', '配置版本历史与一键回滚'));
-      const verRows = (versionsData.versions || []).map((v) => {
-        const btn = el('button', 'btn btn-secondary btn-sm', '回滚至此版本');
-        btn.addEventListener('click', () => {
-          openConfirmModal('确认回滚配置', '确定将网关配置回滚到版本 ' + v.version + ' 吗？', async () => {
-            try {
-              const r = await apiFetch('/api/v1/config/rollback', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ version: v.version }),
-              });
-              showBanner('已回滚至版本 ' + r.version, false);
-              await renderCurrentPage();
-            } catch (err) {
-              showBanner('回滚失败：' + err.message, true);
-            }
-          });
-        });
-        return [
-          v.version,
-          v.published_by,
-          v.published_at,
-          v.version === versionsData.active_version ? makeBadge('当前生效', 'badge-ok') : btn,
-        ];
-      });
-      verCard.appendChild(buildTable(['版本号', '发布者', '发布时间', '操作'], verRows));
-      nodes.push(editorCard, verCard);
+    const reqs = [apiFetch("/api/v1/components"), apiFetch("/api/v1/pipelines")];
+    if (isPlatformAdmin()) {
+      reqs.push(apiFetch("/api/v1/config/active"));
+    }
+    const results = await Promise.all(reqs);
+    state.components = results[0].components || [];
+    state.pipelinesData = results[1];
+    if (results[2]) {
+      state.activeConfig = results[2].config;
+      $("snapshot-indicator").textContent = "Snapshot: " + (results[2].version || "-");
     }
 
-    pageContent.replaceChildren.apply(pageContent, nodes);
+    const activePipelines = (state.activeConfig && state.activeConfig.pipelines) ||
+      (state.pipelinesData && state.pipelinesData.chains) || [];
+    if (!state.selectedPipelineId || !activePipelines.some(function (p) {
+      return (p.id || p.pipeline_id) === state.selectedPipelineId;
+    })) {
+      state.selectedPipelineId = activePipelines[0] ? (activePipelines[0].id || activePipelines[0].pipeline_id) : "";
+    }
+
+    setPrimaryCTA("+ 接入新组件", function () {
+      state.subTab.components = "market";
+      renderComponents();
+    }, !isPlatformAdmin());
+
+    const content = $("page-content");
+    clearEl(content);
+
+    if (!isPlatformAdmin()) {
+      content.appendChild(el("div", "alert alert-info", "当前为租户管理员只读视图；平台管理员可挂载新组件、修改 Schema 配置、启停或卸载非强制组件。"));
+    }
+
+    // 顶部控制栏：分段视图切换 + Pipeline 选择 + 搜索
+    const topPanel = el("div", "panel");
+    const toolbar = el("div", "toolbar");
+
+    toolbar.appendChild(buildSegmented([
+      { id: "instances", label: "已挂载实例" },
+      { id: "market", label: "组件插件市场" }
+    ], state.subTab.components, function (next) {
+      state.subTab.components = next;
+      renderComponents();
+    }));
+
+    const rightGrp = el("div", "toolbar-group");
+    const pipeSel = el("select", "select-inline");
+    activePipelines.forEach(function (p) {
+      const pid = p.id || p.pipeline_id;
+      const opt = el("option", "", "Pipeline: " + pid);
+      opt.value = pid;
+      pipeSel.appendChild(opt);
+    });
+    pipeSel.value = state.selectedPipelineId;
+    pipeSel.addEventListener("change", function () {
+      state.selectedPipelineId = pipeSel.value;
+      renderComponentsBody();
+    });
+
+    const searchInput = el("input", "search-input");
+    searchInput.type = "text";
+    searchInput.placeholder = state.subTab.components === "instances" ? "搜索实例 ID 或组件类型" : "搜索插件名称、类型或能力说明";
+    searchInput.value = componentSearchQuery;
+    searchInput.addEventListener("input", function () {
+      componentSearchQuery = searchInput.value;
+      renderComponentsBody();
+    });
+
+    rightGrp.appendChild(pipeSel);
+    rightGrp.appendChild(searchInput);
+
+    if (state.subTab.components === "market") {
+      const catSel = el("select", "select-inline");
+      ["全部", "安全治理", "路由与弹性", "计费与配额", "缓存与转换", "其他扩展"].forEach(function (cat) {
+        const opt = el("option", "", cat === "全部" ? "全部分类" : cat);
+        opt.value = cat;
+        catSel.appendChild(opt);
+      });
+      catSel.value = componentCategoryFilter;
+      catSel.addEventListener("change", function () {
+        componentCategoryFilter = catSel.value;
+        renderComponentsBody();
+      });
+      rightGrp.appendChild(catSel);
+    }
+
+    toolbar.appendChild(rightGrp);
+    topPanel.appendChild(toolbar);
+    content.appendChild(topPanel);
+
+    const bodyBox = el("div");
+    content.appendChild(bodyBox);
+
+    function renderComponentsBody() {
+      clearEl(bodyBox);
+      if (state.subTab.components === "instances") {
+        renderMountedInstancesView(bodyBox);
+      } else {
+        renderPluginMarketView(bodyBox);
+      }
+    }
+
+    renderComponentsBody();
   }
 
-  async function renderTenants() {
-    const data = await apiFetch('/api/v1/tenants');
-    const tCard = el('div', 'card');
-    tCard.appendChild(el('h3', 'section-title', '租户列表'));
-    const tRows = (data.tenants || []).map((t) => [
-      t.id,
-      t.default_pipeline_id,
-      (t.allowed_pipelines || []).join(', '),
-      (t.allowed_models || []).join(', '),
-      (t.allowed_channels || []).join(', '),
-    ]);
-    tCard.appendChild(buildTable(['租户 ID', '默认 Pipeline', '授权 Pipeline', '授权模型', '授权渠道'], tRows));
+  function getDescriptorMap() {
+    const map = {};
+    (state.components || []).forEach(function (d) {
+      map[d.type] = d;
+    });
+    return map;
+  }
 
-    const kCard = el('div', 'card');
-    kCard.appendChild(el('h3', 'section-title', 'API Keys（脱敏摘要）'));
-    const kRows = (data.api_keys || []).map((k) => {
-      const btn = el('button', 'btn btn-danger btn-sm', '撤销 Key');
-      btn.addEventListener('click', () => {
-        openConfirmModal('确认撤销 API Key', '撤销 Key "' + k.id + '" 后将立即拒绝其后续请求，是否继续？', async () => {
-          try {
-            await apiFetch('/api/v1/keys/revoke', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ key_id: k.id }),
+  function renderMountedInstancesView(container) {
+    const descMap = getDescriptorMap();
+    const mandatoryList = (state.activeConfig && state.activeConfig.mandatory_components) || ["mandatory_guard"];
+
+    let instances = [];
+    if (state.activeConfig && state.activeConfig.pipelines) {
+      const pipe = state.activeConfig.pipelines.find(function (p) { return p.id === state.selectedPipelineId; });
+      instances = (pipe && pipe.components) || [];
+    } else {
+      const chain = (state.pipelinesData && state.pipelinesData.chains || []).find(function (c) {
+        return c.pipeline_id === state.selectedPipelineId;
+      });
+      instances = (chain && chain.components) || [];
+    }
+
+    const q = componentSearchQuery.trim().toLowerCase();
+    const filtered = instances.filter(function (inst) {
+      if (!q) return true;
+      return String(inst.id || "").toLowerCase().includes(q) || String(inst.type || "").toLowerCase().includes(q);
+    });
+
+    const panel = el("div", "panel");
+    const header = el("div", "panel-header");
+    const hLeft = el("div");
+    hLeft.appendChild(el("h3", "panel-title", "Pipeline「" + (state.selectedPipelineId || "-") + "」已挂载组件 (" + filtered.length + ")"));
+    hLeft.appendChild(el("p", "panel-desc", "支持实时编辑 Schema 参数、启用/禁用或卸载非强制组件；强制安全组件受内核门禁保护。"));
+    header.appendChild(hLeft);
+    panel.appendChild(header);
+
+    const rows = filtered.map(function (inst) {
+      const desc = descMap[inst.type];
+      const isMandatory = mandatoryList.includes(inst.type);
+      const isEnabled = inst.enabled !== false;
+
+      const statusCell = el("div", "row-actions");
+      statusCell.appendChild(buildStatusTag(isEnabled ? "已启用" : "已禁用", isEnabled ? "ok" : "neutral"));
+      if (isMandatory) {
+        statusCell.appendChild(buildStatusTag("平台强制", "mandatory"));
+      }
+
+      const hookCell = el("div", "hook-list");
+      const hooks = (desc && desc.mounted_hooks) || inst.mounted_hooks || [];
+      if (hooks.length === 0) {
+        hookCell.textContent = "-";
+      } else {
+        hooks.forEach(function (hk) {
+          hookCell.appendChild(el("span", "hook-chip", hk));
+        });
+      }
+
+      const actionCell = el("div", "row-actions");
+      if (isPlatformAdmin()) {
+        const editBtn = el("button", "btn btn-secondary btn-sm", "编辑配置");
+        editBtn.type = "button";
+        editBtn.addEventListener("click", function () {
+          if (!desc) {
+            showToast("未找到组件元数据 Descriptor: " + inst.type, "error");
+            return;
+          }
+          openComponentDrawer("edit", state.selectedPipelineId, desc, inst);
+        });
+
+        const toggleBtn = el("button", "btn btn-secondary btn-sm", isEnabled ? "禁用" : "启用");
+        toggleBtn.type = "button";
+        toggleBtn.disabled = isMandatory;
+        if (isMandatory) {
+          toggleBtn.title = "平台强制组件不可禁用";
+        } else {
+          toggleBtn.addEventListener("click", function () {
+            toggleComponentInstance(state.selectedPipelineId, inst);
+          });
+        }
+
+        const delBtn = el("button", "btn btn-danger-outline btn-sm", "删除");
+        delBtn.type = "button";
+        delBtn.disabled = isMandatory;
+        if (isMandatory) {
+          delBtn.title = "平台强制组件不可删除";
+        } else {
+          delBtn.addEventListener("click", function () {
+            confirmDeleteComponent(state.selectedPipelineId, inst);
+          });
+        }
+
+        actionCell.appendChild(editBtn);
+        actionCell.appendChild(toggleBtn);
+        actionCell.appendChild(delBtn);
+      } else {
+        actionCell.appendChild(el("span", "muted text-sm", "只读"));
+      }
+
+      return [
+        el("span", "mono", inst.id),
+        el("span", "mono", inst.type),
+        statusCell,
+        hookCell,
+        el("span", "text-sm muted", summarizeConfig(inst.config)),
+        actionCell
+      ];
+    });
+
+    panel.appendChild(buildTable(["实例 ID", "组件类型", "状态与约束", "挂载 Hook", "关键配置", "操作"], rows, {
+      emptyText: "当前 Pipeline 暂无匹配的组件实例，可切换到「组件插件市场」接入新组件。"
+    }));
+    container.appendChild(panel);
+  }
+
+  function renderPluginMarketView(container) {
+    const q = componentSearchQuery.trim().toLowerCase();
+    const mandatoryList = (state.activeConfig && state.activeConfig.mandatory_components) || ["mandatory_guard"];
+    const filtered = (state.components || []).filter(function (d) {
+      const cat = categorizeComponent(d);
+      if (componentCategoryFilter !== "全部" && cat !== componentCategoryFilter) return false;
+      if (!q) return true;
+      return String(d.type || "").toLowerCase().includes(q) ||
+        String(d.description || "").toLowerCase().includes(q) ||
+        cat.toLowerCase().includes(q);
+    });
+
+    if (filtered.length === 0) {
+      container.appendChild(el("div", "panel empty-state", "没有匹配当前筛选条件的编译期组件。"));
+      return;
+    }
+
+    const grid = el("div", "plugin-grid");
+    filtered.forEach(function (d) {
+      const card = el("div", "plugin-card");
+      const top = el("div");
+
+      const head = el("div", "plugin-head");
+      const titleBox = el("div");
+      titleBox.appendChild(el("h4", "plugin-name", d.type));
+      titleBox.appendChild(el("div", "plugin-type", "v" + (d.version || "1") + " · " + categorizeComponent(d)));
+      head.appendChild(titleBox);
+      if (mandatoryList.includes(d.type)) {
+        head.appendChild(buildStatusTag("强制组件", "mandatory"));
+      }
+      top.appendChild(head);
+
+      top.appendChild(el("p", "plugin-desc", d.description || "无描述"));
+
+      const hooksBox = el("div", "hook-list");
+      (d.mounted_hooks || []).forEach(function (hk) {
+        hooksBox.appendChild(el("span", "hook-chip", HOOK_NAMES[hk] || hk));
+      });
+      top.appendChild(hooksBox);
+      card.appendChild(top);
+
+      const foot = el("div", "plugin-foot");
+      const fieldCount = (d.schema && d.schema.fields && d.schema.fields.length) || 0;
+      foot.appendChild(el("span", "text-sm muted", "配置项: " + fieldCount + " 个字段"));
+
+      const btns = el("div", "row-actions");
+      const schemaBtn = el("button", "btn btn-secondary btn-sm", "查看 Schema");
+      schemaBtn.type = "button";
+      schemaBtn.addEventListener("click", function () { openSchemaDrawer(d); });
+      btns.appendChild(schemaBtn);
+
+      if (isPlatformAdmin()) {
+        const addBtn = el("button", "btn btn-primary btn-sm", "接入到 Pipeline");
+        addBtn.type = "button";
+        addBtn.addEventListener("click", function () {
+          openComponentDrawer("add", state.selectedPipelineId, d, null);
+        });
+        btns.appendChild(addBtn);
+      }
+
+      foot.appendChild(btns);
+      card.appendChild(foot);
+      grid.appendChild(card);
+    });
+    container.appendChild(grid);
+  }
+
+  function openSchemaDrawer(desc) {
+    openDrawer({
+      title: "组件 Schema 规范 · " + desc.type,
+      subtitle: desc.description || "",
+      renderBody: function (body) {
+        const fields = (desc.schema && desc.schema.fields) || [];
+        const rows = fields.map(function (f) {
+          const defText = f.default !== undefined ? JSON.stringify(f.default) : "-";
+          const limitParts = [];
+          if (f.min !== undefined && f.min !== null) limitParts.push("min=" + f.min);
+          if (f.max !== undefined && f.max !== null) limitParts.push("max=" + f.max);
+          if (f.enum && f.enum.length) limitParts.push("enum=[" + f.enum.join(", ") + "]");
+          return [
+            el("span", "mono", f.name),
+            el("span", "mono", f.type),
+            f.required ? buildStatusTag("必填", "warn") : el("span", "muted text-sm", "可选"),
+            el("span", "mono", defText),
+            el("span", "text-sm", (f.description || "-") + (limitParts.length ? " (" + limitParts.join(", ") + ")" : ""))
+          ];
+        });
+        body.appendChild(buildTable(["字段名", "类型", "约束", "默认值", "说明"], rows, {
+          emptyText: "该组件无需配置参数。"
+        }));
+      }
+    });
+  }
+
+  function openComponentDrawer(mode, defaultPipelineId, desc, existingInst) {
+    const isEdit = mode === "edit" && existingInst;
+    const pipelines = (state.activeConfig && state.activeConfig.pipelines) || [];
+    const fields = (desc.schema && desc.schema.fields) || [];
+    const currentCfg = (existingInst && existingInst.config) || {};
+
+    openDrawer({
+      title: isEdit ? ("编辑组件实例 · " + existingInst.id) : ("接入组件 · " + desc.type),
+      subtitle: desc.description || "按组件 Schema 填写参数，提交后将自动校验并热更新生效。",
+      renderBody: function (body) {
+        const pipeSel = el("select");
+        pipelines.forEach(function (p) {
+          const opt = el("option", "", p.id);
+          opt.value = p.id;
+          pipeSel.appendChild(opt);
+        });
+        pipeSel.value = defaultPipelineId || (pipelines[0] && pipelines[0].id) || "";
+        if (isEdit) pipeSel.disabled = true;
+
+        const idInput = el("input");
+        idInput.type = "text";
+        idInput.value = isEdit ? existingInst.id : (desc.type.replace(/[^a-z0-9]+/gi, "-") + "-" + String(Date.now()).slice(-4));
+        if (isEdit) idInput.readOnly = true;
+
+        const enabledLabel = el("label", "checkbox-row");
+        const enabledCheck = el("input");
+        enabledCheck.type = "checkbox";
+        enabledCheck.checked = isEdit ? (existingInst.enabled !== false) : true;
+        const mandatoryList = (state.activeConfig && state.activeConfig.mandatory_components) || ["mandatory_guard"];
+        if (mandatoryList.includes(desc.type)) {
+          enabledCheck.checked = true;
+          enabledCheck.disabled = true;
+        }
+        enabledLabel.appendChild(enabledCheck);
+        enabledLabel.appendChild(el("span", "", "挂载后立即启用该组件"));
+
+        const topRow = el("div", "form-row-2");
+        topRow.appendChild(buildFormField("目标 Pipeline", pipeSel));
+        topRow.appendChild(buildFormField("实例 ID (Pipeline 内唯一)", idInput));
+        body.appendChild(topRow);
+        body.appendChild(enabledLabel);
+
+        const fieldReaders = [];
+        if (fields.length > 0) {
+          body.appendChild(el("h4", "panel-title", "组件参数配置 (Schema 驱动)"));
+        }
+
+        fields.forEach(function (f) {
+          const initial = currentCfg[f.name] !== undefined ? currentCfg[f.name] : f.default;
+          const labelSuffix = f.required ? " *" : "";
+          const hintParts = [];
+          if (f.description) hintParts.push(f.description);
+          if (f.min !== undefined && f.min !== null) hintParts.push("最小值: " + f.min);
+          if (f.max !== undefined && f.max !== null) hintParts.push("最大值: " + f.max);
+          const hint = hintParts.join(" · ");
+
+          if (f.type === "bool") {
+            const boxWrap = el("label", "checkbox-row");
+            const cb = el("input");
+            cb.type = "checkbox";
+            cb.checked = Boolean(initial);
+            boxWrap.appendChild(cb);
+            boxWrap.appendChild(el("span", "", f.name + labelSuffix + (f.description ? " — " + f.description : "")));
+            body.appendChild(boxWrap);
+            fieldReaders.push(function (out) { out[f.name] = Boolean(cb.checked); });
+            return;
+          }
+
+          if (f.enum && f.enum.length > 0) {
+            const sel = el("select");
+            f.enum.forEach(function (optVal) {
+              const opt = el("option", "", optVal);
+              opt.value = optVal;
+              sel.appendChild(opt);
             });
-            showBanner('已撤销 API Key：' + k.id, false);
-            await renderCurrentPage();
+            if (initial !== undefined && initial !== null) sel.value = String(initial);
+            body.appendChild(buildFormField(f.name + labelSuffix, sel, hint));
+            fieldReaders.push(function (out) { out[f.name] = sel.value; });
+            return;
+          }
+
+          if (f.type === "int" || f.type === "float") {
+            const num = el("input");
+            num.type = "number";
+            if (f.type === "float") num.step = "any";
+            if (f.min !== undefined && f.min !== null) num.min = String(f.min);
+            if (f.max !== undefined && f.max !== null) num.max = String(f.max);
+            if (initial !== undefined && initial !== null) num.value = String(initial);
+            body.appendChild(buildFormField(f.name + labelSuffix, num, hint));
+            fieldReaders.push(function (out) {
+              const raw = num.value.trim();
+              if (raw === "") {
+                if (f.required) throw new Error("字段 " + f.name + " 为必填项");
+                return;
+              }
+              const parsed = f.type === "int" ? parseInt(raw, 10) : parseFloat(raw);
+              if (Number.isNaN(parsed)) throw new Error("字段 " + f.name + " 必须为数字");
+              out[f.name] = parsed;
+            });
+            return;
+          }
+
+          if (f.type === "string_slice") {
+            const ta = el("textarea");
+            ta.rows = 3;
+            ta.placeholder = "每行一个值（或英文逗号分隔）";
+            if (Array.isArray(initial)) ta.value = initial.join("\n");
+            body.appendChild(buildFormField(f.name + labelSuffix + " (字符串列表)", ta, hint));
+            fieldReaders.push(function (out) {
+              const items = ta.value
+                .split(/[\n,]/)
+                .map(function (s) { return s.trim(); })
+                .filter(Boolean);
+              if (f.required && items.length === 0) throw new Error("字段 " + f.name + " 至少需要一项");
+              if (items.length > 0 || f.required || isEdit) out[f.name] = items;
+            });
+            return;
+          }
+
+          if (f.type === "object") {
+            const ta = el("textarea");
+            ta.rows = 5;
+            ta.className = "mono";
+            ta.value = initial !== undefined ? JSON.stringify(initial, null, 2) : "{}";
+            body.appendChild(buildFormField(f.name + labelSuffix + " (JSON 对象)", ta, hint));
+            fieldReaders.push(function (out) {
+              const raw = ta.value.trim();
+              if (!raw) {
+                if (f.required) throw new Error("字段 " + f.name + " 为必填项");
+                out[f.name] = {};
+                return;
+              }
+              try {
+                out[f.name] = JSON.parse(raw);
+              } catch (_e) {
+                throw new Error("字段 " + f.name + " JSON 格式无效");
+              }
+            });
+            return;
+          }
+
+          const inp = el("input");
+          inp.type = "text";
+          if (initial !== undefined && initial !== null) inp.value = String(initial);
+          body.appendChild(buildFormField(f.name + labelSuffix, inp, hint));
+          fieldReaders.push(function (out) {
+            const val = inp.value.trim();
+            if (f.required && !val) throw new Error("字段 " + f.name + " 为必填项");
+            if (val !== "" || f.required) out[f.name] = val;
+          });
+        });
+
+        const errBox = el("div", "alert alert-danger hidden");
+        body.appendChild(errBox);
+
+        body._submitHandler = async function () {
+          setHidden(errBox, true);
+          const pid = pipeSel.value;
+          const compId = idInput.value.trim();
+          if (!pid || !compId) {
+            throw new Error("目标 Pipeline 与实例 ID 不能为空");
+          }
+          const builtCfg = {};
+          fieldReaders.forEach(function (readFn) {
+            readFn(builtCfg);
+          });
+
+          await mutateAndPublishConfig(function (draft) {
+            const p = (draft.pipelines || []).find(function (item) { return item.id === pid; });
+            if (!p) throw new Error("Pipeline 不存在: " + pid);
+            if (!p.components) p.components = [];
+
+            if (isEdit) {
+              const target = p.components.find(function (c) { return c.id === compId; });
+              if (!target) throw new Error("未找到组件实例: " + compId);
+              target.enabled = Boolean(enabledCheck.checked);
+              target.config = builtCfg;
+            } else {
+              if (p.components.some(function (c) { return c.id === compId; })) {
+                throw new Error("实例 ID「" + compId + "」在该 Pipeline 中已存在，请更换。");
+              }
+              p.components.push({
+                id: compId,
+                type: desc.type,
+                enabled: Boolean(enabledCheck.checked),
+                config: builtCfg
+              });
+            }
+          }, isEdit ? ("组件「" + compId + "」配置已更新") : ("组件「" + compId + "」已接入 Pipeline「" + pid + "」"));
+
+          state.selectedPipelineId = pid;
+          state.subTab.components = "instances";
+          closeDrawer();
+          await renderComponents();
+        };
+      },
+      renderFooter: function (footer) {
+        const cancelBtn = el("button", "btn btn-secondary", "取消");
+        cancelBtn.type = "button";
+        cancelBtn.addEventListener("click", closeDrawer);
+
+        const saveBtn = el("button", "btn btn-primary", "校验并保存发布");
+        saveBtn.type = "button";
+        saveBtn.addEventListener("click", async function () {
+          const body = $("drawer-body");
+          saveBtn.disabled = true;
+          saveBtn.textContent = "提交校验中...";
+          try {
+            if (body._submitHandler) await body._submitHandler();
           } catch (err) {
-            showBanner('撤销失败：' + err.message, true);
+            const errBox = body.querySelector(".alert-danger");
+            if (errBox) {
+              errBox.textContent = err.message || String(err);
+              setHidden(errBox, false);
+            } else {
+              showToast(err.message || String(err), "error");
+            }
+          } finally {
+            saveBtn.disabled = false;
+            saveBtn.textContent = "校验并保存发布";
           }
         });
+        footer.appendChild(cancelBtn);
+        footer.appendChild(saveBtn);
+      }
+    });
+  }
+
+  async function toggleComponentInstance(pipelineId, inst) {
+    const nextEnabled = inst.enabled === false;
+    try {
+      await mutateAndPublishConfig(function (draft) {
+        const p = (draft.pipelines || []).find(function (item) { return item.id === pipelineId; });
+        if (!p) throw new Error("Pipeline 不存在");
+        const target = (p.components || []).find(function (c) { return c.id === inst.id; });
+        if (!target) throw new Error("组件实例不存在");
+        target.enabled = nextEnabled;
+      }, "组件「" + inst.id + "」已" + (nextEnabled ? "启用" : "禁用"));
+      await renderComponents();
+    } catch (err) {
+      showToast("操作失败: " + (err.message || String(err)), "error");
+    }
+  }
+
+  async function confirmDeleteComponent(pipelineId, inst) {
+    const ok = await showConfirm({
+      title: "卸载组件实例",
+      message: "确定从 Pipeline「" + pipelineId + "」中永久删除组件实例「" + inst.id + " (" + inst.type + ")」吗？同时会清理其在 hook_order 中的排序条目。",
+      confirmText: "确认删除",
+      danger: true
+    });
+    if (!ok) return;
+
+    try {
+      await mutateAndPublishConfig(function (draft) {
+        const p = (draft.pipelines || []).find(function (item) { return item.id === pipelineId; });
+        if (!p) throw new Error("Pipeline 不存在");
+        p.components = (p.components || []).filter(function (c) { return c.id !== inst.id; });
+        if (p.hook_order) {
+          Object.keys(p.hook_order).forEach(function (hk) {
+            p.hook_order[hk] = (p.hook_order[hk] || []).filter(function (cid) { return cid !== inst.id; });
+            if (p.hook_order[hk].length === 0) delete p.hook_order[hk];
+          });
+        }
+      }, "组件「" + inst.id + "」已卸载并热更新快照");
+      await renderComponents();
+    } catch (err) {
+      showToast("卸载失败: " + (err.message || String(err)), "error");
+    }
+  }
+
+  // ===== 4. Pipeline 编排 (6 阶段生命周期流 + 源码编辑 + 回滚) =====
+  async function renderPipelines() {
+    const reqs = [apiFetch("/api/v1/pipelines"), apiFetch("/api/v1/components")];
+    if (isPlatformAdmin()) {
+      reqs.push(apiFetch("/api/v1/config/active"), apiFetch("/api/v1/config/versions"));
+    }
+    const results = await Promise.all(reqs);
+    state.pipelinesData = results[0];
+    state.components = results[1].components || [];
+    if (results[2]) {
+      state.activeConfig = results[2].config;
+      $("snapshot-indicator").textContent = "Snapshot: " + (results[2].version || "-");
+    }
+    if (results[3]) {
+      state.versionsData = results[3];
+    }
+
+    const chains = (state.pipelinesData && state.pipelinesData.chains) || [];
+    if (!state.selectedPipelineId || !chains.some(function (c) { return c.pipeline_id === state.selectedPipelineId; })) {
+      state.selectedPipelineId = chains[0] ? chains[0].pipeline_id : "";
+    }
+
+    setPrimaryCTA("+ 新建 Pipeline", openNewPipelineDrawer, !isPlatformAdmin());
+
+    const content = $("page-content");
+    clearEl(content);
+
+    const topPanel = el("div", "panel");
+    const toolbar = el("div", "toolbar");
+
+    const tabs = [{ id: "visual", label: "可视化生命周期链" }];
+    if (isPlatformAdmin()) {
+      tabs.push({ id: "source", label: "JSON / YAML 源码" });
+      tabs.push({ id: "versions", label: "版本历史与回滚" });
+    }
+    if (!tabs.some(function (t) { return t.id === state.subTab.pipelines; })) {
+      state.subTab.pipelines = "visual";
+    }
+
+    toolbar.appendChild(buildSegmented(tabs, state.subTab.pipelines, function (next) {
+      state.subTab.pipelines = next;
+      renderPipelines();
+    }));
+
+    if (state.subTab.pipelines === "visual") {
+      const pipeSel = el("select", "select-inline");
+      chains.forEach(function (c) {
+        const opt = el("option", "", "Pipeline: " + c.pipeline_id);
+        opt.value = c.pipeline_id;
+        pipeSel.appendChild(opt);
       });
+      pipeSel.value = state.selectedPipelineId;
+      pipeSel.addEventListener("change", function () {
+        state.selectedPipelineId = pipeSel.value;
+        renderPipelineBody();
+      });
+      toolbar.appendChild(pipeSel);
+    }
+
+    topPanel.appendChild(toolbar);
+    content.appendChild(topPanel);
+
+    const bodyBox = el("div");
+    content.appendChild(bodyBox);
+
+    function renderPipelineBody() {
+      clearEl(bodyBox);
+      if (state.subTab.pipelines === "visual") {
+        renderPipelineVisual(bodyBox);
+      } else if (state.subTab.pipelines === "source") {
+        renderPipelineSource(bodyBox);
+      } else {
+        renderPipelineVersions(bodyBox);
+      }
+    }
+
+    renderPipelineBody();
+  }
+
+  function renderPipelineVisual(container) {
+    const chains = (state.pipelinesData && state.pipelinesData.chains) || [];
+    const chain = chains.find(function (c) { return c.pipeline_id === state.selectedPipelineId; });
+    if (!chain) {
+      container.appendChild(el("div", "panel empty-state", "暂无可展示的 Pipeline。"));
+      return;
+    }
+
+    const descMap = getDescriptorMap();
+    const compMap = {};
+    (chain.components || []).forEach(function (c) { compMap[c.id] = c; });
+
+    const infoBar = el("div", "alert alert-info", "遵循网关内核约束：H08 与 H09 阶段上的同组件相对顺序自动保持一致，支持通过 ↑ / ↓ 直接调整 Hook 执行顺序并热更新。");
+    container.appendChild(infoBar);
+
+    const grid = el("div", "flow-stage-grid");
+    LIFECYCLE_STAGES.forEach(function (stage) {
+      const stageCol = el("div", "flow-stage");
+      const head = el("div", "flow-stage-header");
+      head.appendChild(el("div", "flow-stage-title", stage.title));
+      head.appendChild(el("div", "flow-stage-sub", stage.subtitle));
+      stageCol.appendChild(head);
+
+      stage.hooks.forEach(function (hookId) {
+        const lane = el("div", "hook-lane");
+        const laneHead = el("div", "hook-lane-head");
+        laneHead.appendChild(el("span", "", HOOK_NAMES[hookId] || hookId));
+        const orderedIds = (chain.hook_order && chain.hook_order[hookId]) || [];
+        laneHead.appendChild(el("span", "num muted", String(orderedIds.length)));
+        lane.appendChild(laneHead);
+
+        if (orderedIds.length === 0) {
+          lane.appendChild(el("div", "text-sm muted", "无挂载组件"));
+        } else {
+          orderedIds.forEach(function (cid, idx) {
+            const comp = compMap[cid];
+            const node = el("div", "stage-node");
+            const nHead = el("div", "stage-node-head");
+            nHead.appendChild(el("span", "stage-node-id", cid));
+            nHead.appendChild(el("span", "text-sm muted", comp ? comp.type : ""));
+            node.appendChild(nHead);
+
+            if (isPlatformAdmin()) {
+              const actions = el("div", "stage-node-actions");
+              if (orderedIds.length > 1) {
+                const upBtn = el("button", "btn btn-secondary btn-sm", "↑");
+                upBtn.type = "button";
+                upBtn.title = "上移执行优先级";
+                upBtn.disabled = idx === 0;
+                upBtn.addEventListener("click", function () {
+                  reorderHookComponent(chain.pipeline_id, hookId, orderedIds, idx, idx - 1);
+                });
+
+                const downBtn = el("button", "btn btn-secondary btn-sm", "↓");
+                downBtn.type = "button";
+                downBtn.title = "下移执行优先级";
+                downBtn.disabled = idx === orderedIds.length - 1;
+                downBtn.addEventListener("click", function () {
+                  reorderHookComponent(chain.pipeline_id, hookId, orderedIds, idx, idx + 1);
+                });
+
+                actions.appendChild(upBtn);
+                actions.appendChild(downBtn);
+              }
+
+              const cfgBtn = el("button", "btn btn-secondary btn-sm", "配置");
+              cfgBtn.type = "button";
+              cfgBtn.addEventListener("click", function () {
+                const d = comp && descMap[comp.type];
+                const rawInst = state.activeConfig && (state.activeConfig.pipelines || [])
+                  .find(function (p) { return p.id === chain.pipeline_id; });
+                const inst = rawInst && (rawInst.components || []).find(function (c) { return c.id === cid; });
+                if (d && inst) {
+                  openComponentDrawer("edit", chain.pipeline_id, d, inst);
+                } else {
+                  showToast("未找到组件实例元数据", "warn");
+                }
+              });
+              actions.appendChild(cfgBtn);
+              node.appendChild(actions);
+            }
+            lane.appendChild(node);
+          });
+        }
+        stageCol.appendChild(lane);
+      });
+      grid.appendChild(stageCol);
+    });
+    container.appendChild(grid);
+  }
+
+  async function reorderHookComponent(pipelineId, hookId, currentOrder, fromIdx, toIdx) {
+    if (toIdx < 0 || toIdx >= currentOrder.length) return;
+    const nextOrder = currentOrder.slice();
+    const moved = nextOrder.splice(fromIdx, 1)[0];
+    nextOrder.splice(toIdx, 0, moved);
+
+    try {
+      await mutateAndPublishConfig(function (draft) {
+        const p = (draft.pipelines || []).find(function (item) { return item.id === pipelineId; });
+        if (!p) throw new Error("Pipeline 不存在");
+        if (!p.hook_order) p.hook_order = {};
+        p.hook_order[hookId] = nextOrder;
+
+        // 保证 H08 / H09 相对顺序不变式（Kernel 强制要求二者相对顺序一致）
+        if (hookId === "H08" || hookId === "H09") {
+          const siblingHook = hookId === "H08" ? "H09" : "H08";
+          const sibOrder = p.hook_order[siblingHook];
+          if (Array.isArray(sibOrder) && sibOrder.length > 1) {
+            const rank = {};
+            nextOrder.forEach(function (cid, i) { rank[cid] = i; });
+            p.hook_order[siblingHook] = sibOrder.slice().sort(function (a, b) {
+              const ra = rank[a] !== undefined ? rank[a] : 9999;
+              const rb = rank[b] !== undefined ? rank[b] : 9999;
+              return ra - rb;
+            });
+          }
+        }
+      }, "已调整 " + hookId + " 阶段顺序并发布快照");
+      await renderPipelines();
+    } catch (err) {
+      showToast("调整顺序失败: " + (err.message || String(err)), "error");
+    }
+  }
+
+  function renderPipelineSource(container) {
+    const panel = el("div", "panel");
+    const header = el("div", "panel-header");
+    const hLeft = el("div");
+    hLeft.appendChild(el("h3", "panel-title", "全量网关配置源码 (JSON / YAML)"));
+    hLeft.appendChild(el("p", "panel-desc", "支持直接编辑 JSON 或粘贴 YAML 配置，发布前必须先通过内核静态门禁与 Schema 校验。"));
+    header.appendChild(hLeft);
+    panel.appendChild(header);
+
+    const ta = el("textarea", "code-editor");
+    ta.value = state.activeConfig ? JSON.stringify(state.activeConfig, null, 2) : "{}";
+    panel.appendChild(ta);
+
+    const statusBanner = el("div", "alert hidden");
+    const btnBar = el("div", "toolbar-group");
+    const valBtn = el("button", "btn btn-secondary", "校验配置 (Validate)");
+    valBtn.type = "button";
+    const pubBtn = el("button", "btn btn-primary", "发布并原子生效 (Publish)");
+    pubBtn.type = "button";
+
+    valBtn.addEventListener("click", async function () {
+      setHidden(statusBanner, true);
+      try {
+        const res = await apiFetch("/api/v1/config/validate", {
+          method: "POST",
+          headers: { "Content-Type": "text/plain" },
+          body: ta.value
+        });
+        statusBanner.className = "alert alert-success";
+        statusBanner.textContent = "校验通过！目标版本: " + (res.version || "-") + "（包含 " + ((res.chains && res.chains.length) || 0) + " 条 Pipeline）";
+        setHidden(statusBanner, false);
+      } catch (err) {
+        statusBanner.className = "alert alert-danger";
+        statusBanner.textContent = "校验未通过: " + (err.message || String(err));
+        setHidden(statusBanner, false);
+      }
+    });
+
+    pubBtn.addEventListener("click", async function () {
+      setHidden(statusBanner, true);
+      try {
+        const res = await apiFetch("/api/v1/config/publish", {
+          method: "POST",
+          headers: { "Content-Type": "text/plain" },
+          body: ta.value
+        });
+        showToast("配置已发布生效，当前版本: " + (res.version || "-"), "success");
+        await renderPipelines();
+      } catch (err) {
+        statusBanner.className = "alert alert-danger";
+        statusBanner.textContent = "发布失败: " + (err.message || String(err));
+        setHidden(statusBanner, false);
+      }
+    });
+
+    btnBar.appendChild(valBtn);
+    btnBar.appendChild(pubBtn);
+    panel.appendChild(btnBar);
+    panel.appendChild(statusBanner);
+    container.appendChild(panel);
+  }
+
+  function renderPipelineVersions(container) {
+    const panel = el("div", "panel");
+    const activeVer = (state.versionsData && state.versionsData.active_version) || "";
+    const list = ((state.versionsData && state.versionsData.versions) || []).slice().reverse();
+
+    const rows = list.map(function (v) {
+      const isActive = v.version === activeVer;
+      const actionCell = el("div", "row-actions");
+      if (isActive) {
+        actionCell.appendChild(buildStatusTag("当前生效", "ok"));
+      } else {
+        const rbBtn = el("button", "btn btn-secondary btn-sm", "回滚到此版本");
+        rbBtn.type = "button";
+        rbBtn.addEventListener("click", async function () {
+          const ok = await showConfirm({
+            title: "回滚配置快照",
+            message: "确定将网关热回滚至历史快照版本「" + v.version + "」吗？",
+            confirmText: "确认回滚",
+            danger: true
+          });
+          if (!ok) return;
+          try {
+            await apiFetch("/api/v1/config/rollback", {
+              method: "POST",
+              json: { version: v.version }
+            });
+            showToast("已回滚至版本 " + v.version, "success");
+            await renderPipelines();
+          } catch (err) {
+            showToast("回滚失败: " + (err.message || String(err)), "error");
+          }
+        });
+        actionCell.appendChild(rbBtn);
+      }
       return [
-        k.id,
-        k.tenant_id,
-        k.subject_id,
-        makeBadge(k.role, 'badge-info'),
-        k.key_digest_prefix,
-        k.revoked ? makeBadge('已撤销', 'badge-danger') : makeBadge('有效', 'badge-ok'),
-        k.revoked ? '-' : btn,
+        el("span", "mono", v.version),
+        el("span", "num text-sm", formatTime(v.published_at)),
+        v.published_by || "-",
+        actionCell
       ];
     });
-    kCard.appendChild(buildTable(['Key ID', '租户', '主体', '角色', 'SHA-256 前缀', '状态', '操作'], kRows));
 
-    pageContent.replaceChildren(tCard, kCard);
+    panel.appendChild(buildTable(["快照版本号", "发布时间", "发布人", "状态 / 操作"], rows, {
+      emptyText: "暂无历史快照记录。"
+    }));
+    container.appendChild(panel);
   }
+
+  function openNewPipelineDrawer() {
+    openDrawer({
+      title: "新建 Pipeline",
+      subtitle: "自动挂载平台强制组件 (mandatory_guard) 与可选基础路由组件，保证开箱通过内核校验。",
+      renderBody: function (body) {
+        const idInput = el("input");
+        idInput.type = "text";
+        idInput.placeholder = "例如 pipe-prod";
+
+        const includeRouterLabel = el("label", "checkbox-row");
+        const includeRouter = el("input");
+        includeRouter.type = "checkbox";
+        includeRouter.checked = true;
+        includeRouterLabel.appendChild(includeRouter);
+        includeRouterLabel.appendChild(el("span", "", "同时挂载默认 router_catalog（包含 gpt-4o-mini Mock 路由）"));
+
+        const errBox = el("div", "alert alert-danger hidden");
+        body.appendChild(buildFormField("新 Pipeline ID", idInput, "建议使用小写字母、数字和连字符。"));
+        body.appendChild(includeRouterLabel);
+        body.appendChild(errBox);
+
+        body._submitHandler = async function () {
+          setHidden(errBox, true);
+          const pid = idInput.value.trim();
+          if (!pid || /\s/.test(pid)) {
+            throw new Error("请输入不包含空格的 Pipeline ID");
+          }
+          await mutateAndPublishConfig(function (draft) {
+            if ((draft.pipelines || []).some(function (p) { return p.id === pid; })) {
+              throw new Error("Pipeline ID「" + pid + "」已存在");
+            }
+            const comps = [{
+              id: pid + "-guard",
+              type: "mandatory_guard",
+              enabled: true,
+              config: { policy_version: draft.policy_version || "v1", blocked_patterns: ["BLOCK_ME"] }
+            }];
+            if (includeRouter.checked) {
+              comps.push({
+                id: pid + "-router",
+                type: "router_catalog",
+                enabled: true,
+                config: {
+                  strategy: "priority",
+                  cooldown_seconds: 10,
+                  routes: {
+                    "gpt-4o-mini": [{
+                      model: "gpt-4o-mini",
+                      channel: "openai-primary",
+                      provider: "openai",
+                      endpoint_url: "MOCK_UPSTREAM",
+                      credential_ref: "mock-upstream-key",
+                      allow_private: true,
+                      priority: 1,
+                      weight: 10,
+                      cost_per_1k_tokens: 0.002
+                    }]
+                  }
+                }
+              });
+            }
+            draft.pipelines.push({ id: pid, components: comps });
+          }, "Pipeline「" + pid + "」已创建并生效");
+
+          state.selectedPipelineId = pid;
+          closeDrawer();
+          await renderPipelines();
+        };
+      },
+      renderFooter: function (footer) {
+        const cancelBtn = el("button", "btn btn-secondary", "取消");
+        cancelBtn.type = "button";
+        cancelBtn.addEventListener("click", closeDrawer);
+
+        const saveBtn = el("button", "btn btn-primary", "创建并发布");
+        saveBtn.type = "button";
+        saveBtn.addEventListener("click", async function () {
+          const body = $("drawer-body");
+          saveBtn.disabled = true;
+          try {
+            if (body._submitHandler) await body._submitHandler();
+          } catch (err) {
+            const errBox = body.querySelector(".alert-danger");
+            if (errBox) {
+              errBox.textContent = err.message || String(err);
+              setHidden(errBox, false);
+            }
+          } finally {
+            saveBtn.disabled = false;
+          }
+        });
+        footer.appendChild(cancelBtn);
+        footer.appendChild(saveBtn);
+      }
+    });
+  }
+
+  // ===== 5. 租户与密钥 (创建 API Key 一次性明文展示 + 吊销 + 租户管理) =====
+  let keySearchQuery = "";
+  let keyStatusFilter = "all";
+
+  async function renderTenants() {
+    const reqs = [apiFetch("/api/v1/tenants"), apiFetch("/api/v1/pipelines")];
+    const results = await Promise.all(reqs);
+    state.tenantsData = results[0];
+    state.pipelinesData = results[1];
+
+    if (state.subTab.tenants === "tenants") {
+      setPrimaryCTA("+ 新建租户", function () { openTenantDrawer(null); }, !isPlatformAdmin());
+    } else {
+      setPrimaryCTA("+ 创建 API Key", openCreateKeyDrawer, false);
+    }
+
+    const content = $("page-content");
+    clearEl(content);
+
+    const topPanel = el("div", "panel");
+    const toolbar = el("div", "toolbar");
+    toolbar.appendChild(buildSegmented([
+      { id: "keys", label: "API Keys 管理" },
+      { id: "tenants", label: "租户与配额策略" }
+    ], state.subTab.tenants, function (next) {
+      state.subTab.tenants = next;
+      renderTenants();
+    }));
+
+    if (state.subTab.tenants === "keys") {
+      const grp = el("div", "toolbar-group");
+      const searchInput = el("input", "search-input");
+      searchInput.type = "text";
+      searchInput.placeholder = "搜索 Key ID、Subject 或租户";
+      searchInput.value = keySearchQuery;
+      searchInput.addEventListener("input", function () {
+        keySearchQuery = searchInput.value;
+        renderTenantsBody();
+      });
+
+      const statusSel = el("select", "select-inline");
+      [
+        { v: "all", l: "全部状态" },
+        { v: "active", l: "仅有效" },
+        { v: "revoked", l: "已吊销" }
+      ].forEach(function (it) {
+        const o = el("option", "", it.l);
+        o.value = it.v;
+        statusSel.appendChild(o);
+      });
+      statusSel.value = keyStatusFilter;
+      statusSel.addEventListener("change", function () {
+        keyStatusFilter = statusSel.value;
+        renderTenantsBody();
+      });
+
+      grp.appendChild(searchInput);
+      grp.appendChild(statusSel);
+      toolbar.appendChild(grp);
+    }
+
+    topPanel.appendChild(toolbar);
+    content.appendChild(topPanel);
+
+    const bodyBox = el("div");
+    content.appendChild(bodyBox);
+
+    function renderTenantsBody() {
+      clearEl(bodyBox);
+      if (state.subTab.tenants === "keys") {
+        renderKeysTable(bodyBox);
+      } else {
+        renderTenantListTable(bodyBox);
+      }
+    }
+
+    renderTenantsBody();
+  }
+
+  function renderKeysTable(container) {
+    const keys = (state.tenantsData && state.tenantsData.api_keys) || [];
+    const q = keySearchQuery.trim().toLowerCase();
+    const filtered = keys.filter(function (k) {
+      if (keyStatusFilter === "active" && k.revoked) return false;
+      if (keyStatusFilter === "revoked" && !k.revoked) return false;
+      if (!q) return true;
+      return [k.id, k.tenant_id, k.subject_id, k.role].some(function (v) {
+        return String(v || "").toLowerCase().includes(q);
+      });
+    });
+
+    const panel = el("div", "panel");
+    const rows = filtered.map(function (k) {
+      const act = el("div", "row-actions");
+      if (k.revoked) {
+        act.appendChild(el("span", "muted text-sm", "已失效"));
+      } else {
+        const revBtn = el("button", "btn btn-danger-outline btn-sm", "吊销密钥");
+        revBtn.type = "button";
+        revBtn.addEventListener("click", async function () {
+          const ok = await showConfirm({
+            title: "吊销 API Key",
+            message: "确定立即吊销密钥「" + k.id + "」（主体: " + k.subject_id + "）吗？吊销后所有使用该密钥的数据面调用与后台会话将立即失效。",
+            confirmText: "立即吊销",
+            danger: true
+          });
+          if (!ok) return;
+          try {
+            await apiFetch("/api/v1/keys/revoke", {
+              method: "POST",
+              json: { key_id: k.id }
+            });
+            showToast("密钥 " + k.id + " 已吊销并实时生效", "success");
+            await renderTenants();
+          } catch (err) {
+            showToast("吊销失败: " + (err.message || String(err)), "error");
+          }
+        });
+        act.appendChild(revBtn);
+      }
+
+      return [
+        el("span", "mono", k.id),
+        el("span", "mono", k.tenant_id),
+        k.subject_id || "-",
+        buildStatusTag(ROLE_LABELS[k.role] || k.role, k.role === "platform_admin" ? "warn" : "neutral"),
+        el("span", "mono", k.key_digest_prefix || "-"),
+        k.revoked ? buildStatusTag("已吊销", "danger") : buildStatusTag("有效", "ok"),
+        act
+      ];
+    });
+
+    panel.appendChild(buildTable(
+      ["Key ID", "所属租户", "主体 (Subject)", "角色", "SHA-256 摘要前缀", "状态", "操作"],
+      rows,
+      { emptyText: "暂无匹配的 API Key。" }
+    ));
+    container.appendChild(panel);
+  }
+
+  function renderTenantListTable(container) {
+    const tenants = (state.tenantsData && state.tenantsData.tenants) || [];
+    const panel = el("div", "panel");
+    const rows = tenants.map(function (t) {
+      const act = el("div", "row-actions");
+      if (isPlatformAdmin()) {
+        const editBtn = el("button", "btn btn-secondary btn-sm", "编辑策略");
+        editBtn.type = "button";
+        editBtn.addEventListener("click", function () { openTenantDrawer(t); });
+        act.appendChild(editBtn);
+      } else {
+        act.appendChild(el("span", "muted text-sm", "只读"));
+      }
+      return [
+        el("span", "mono", t.id),
+        el("span", "mono", t.default_pipeline_id || "-"),
+        el("span", "mono", (t.allowed_pipelines || []).join(", ") || "*"),
+        el("span", "mono", (t.allowed_models || []).join(", ") || "*"),
+        el("span", "mono", (t.allowed_channels || []).join(", ") || "*"),
+        act
+      ];
+    });
+
+    panel.appendChild(buildTable(
+      ["Tenant ID", "默认 Pipeline", "允许 Pipeline", "允许模型", "允许渠道", "操作"],
+      rows,
+      { emptyText: "暂无租户记录。" }
+    ));
+    container.appendChild(panel);
+  }
+
+  function openCreateKeyDrawer() {
+    const tenants = (state.tenantsData && state.tenantsData.tenants) || [];
+    const pipelines = (state.pipelinesData && state.pipelinesData.chains) || [];
+
+    openDrawer({
+      title: "创建 API Key",
+      subtitle: "服务端仅保存 SHA-256 摘要，创建成功后明文密钥仅展示一次。",
+      renderBody: function (body) {
+        const tenantSel = el("select");
+        tenants.forEach(function (t) {
+          const opt = el("option", "", t.id);
+          opt.value = t.id;
+          tenantSel.appendChild(opt);
+        });
+        if (!isPlatformAdmin() && state.session && state.session.tenant_id) {
+          tenantSel.value = state.session.tenant_id;
+          tenantSel.disabled = true;
+        }
+
+        const roleSel = el("select");
+        const roles = isPlatformAdmin()
+          ? [{ v: "caller", l: "调用方 (caller)" }, { v: "tenant_admin", l: "租户管理员 (tenant_admin)" }, { v: "platform_admin", l: "平台管理员 (platform_admin)" }]
+          : [{ v: "caller", l: "调用方 (caller)" }, { v: "tenant_admin", l: "租户管理员 (tenant_admin)" }];
+        roles.forEach(function (r) {
+          const opt = el("option", "", r.l);
+          opt.value = r.v;
+          roleSel.appendChild(opt);
+        });
+
+        const keyIdInput = el("input");
+        keyIdInput.type = "text";
+        keyIdInput.placeholder = "留空则自动生成 key-xxxxxxxx";
+
+        const subjectInput = el("input");
+        subjectInput.type = "text";
+        subjectInput.placeholder = "例如 service-order-bot";
+
+        const defPipeSel = el("select");
+        const inheritOpt = el("option", "", "继承租户默认 Pipeline");
+        inheritOpt.value = "";
+        defPipeSel.appendChild(inheritOpt);
+        pipelines.forEach(function (c) {
+          const opt = el("option", "", c.pipeline_id);
+          opt.value = c.pipeline_id;
+          defPipeSel.appendChild(opt);
+        });
+
+        const modelsInput = el("input");
+        modelsInput.type = "text";
+        modelsInput.placeholder = "留空继承租户白名单，或逗号分隔如 gpt-4o-mini, gpt-mock";
+
+        const errBox = el("div", "alert alert-danger hidden");
+
+        const row1 = el("div", "form-row-2");
+        row1.appendChild(buildFormField("所属租户 (Tenant)", tenantSel));
+        row1.appendChild(buildFormField("密钥角色 (Role)", roleSel));
+        body.appendChild(row1);
+
+        const row2 = el("div", "form-row-2");
+        row2.appendChild(buildFormField("主体标识 (Subject ID) *", subjectInput));
+        row2.appendChild(buildFormField("自定义 Key ID（可选）", keyIdInput));
+        body.appendChild(row2);
+
+        body.appendChild(buildFormField("专属默认 Pipeline（可选）", defPipeSel));
+        body.appendChild(buildFormField("限定允许模型（可选）", modelsInput));
+        body.appendChild(errBox);
+
+        body._submitHandler = async function () {
+          setHidden(errBox, true);
+          const subjectId = subjectInput.value.trim();
+          const tenantId = tenantSel.value;
+          if (!tenantId || !subjectId) {
+            throw new Error("所属租户与主体标识 (Subject ID) 不能为空");
+          }
+          const payload = {
+            id: keyIdInput.value.trim(),
+            tenant_id: tenantId,
+            subject_id: subjectId,
+            role: roleSel.value,
+            default_pipeline_id: defPipeSel.value
+          };
+          const mList = modelsInput.value.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+          if (mList.length > 0) payload.allowed_models = mList;
+
+          const created = await apiFetch("/api/v1/keys/create", {
+            method: "POST",
+            json: payload
+          });
+          showToast("API Key " + created.key_id + " 已签发", "success");
+          showSecretRevealDrawer(created);
+          await renderTenants();
+        };
+      },
+      renderFooter: function (footer) {
+        const cancelBtn = el("button", "btn btn-secondary", "取消");
+        cancelBtn.type = "button";
+        cancelBtn.addEventListener("click", closeDrawer);
+
+        const createBtn = el("button", "btn btn-primary", "生成 API Key");
+        createBtn.type = "button";
+        createBtn.addEventListener("click", async function () {
+          const body = $("drawer-body");
+          createBtn.disabled = true;
+          createBtn.textContent = "签发中...";
+          try {
+            if (body._submitHandler) await body._submitHandler();
+          } catch (err) {
+            const errBox = body.querySelector(".alert-danger");
+            if (errBox) {
+              errBox.textContent = err.message || String(err);
+              setHidden(errBox, false);
+            }
+          } finally {
+            createBtn.disabled = false;
+            createBtn.textContent = "生成 API Key";
+          }
+        });
+        footer.appendChild(cancelBtn);
+        footer.appendChild(createBtn);
+      }
+    });
+  }
+
+  function showSecretRevealDrawer(created) {
+    openDrawer({
+      title: "API Key 创建成功",
+      subtitle: "请立即保存以下明文密钥，关闭窗口后将无法再次查看。",
+      renderBody: function (body) {
+        const box = el("div", "secret-reveal-box");
+        box.appendChild(el("div", "", "请妥善保管您的明文 API Key（服务端仅保存 SHA-256 哈希摘要）："));
+
+        const codeRow = el("div", "secret-code-row");
+        const keyCode = el("span", "mono", created.api_key || "");
+        const copyBtn = el("button", "btn btn-secondary btn-sm", "复制密钥");
+        copyBtn.type = "button";
+        copyBtn.addEventListener("click", async function () {
+          try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              await navigator.clipboard.writeText(created.api_key || "");
+              copyBtn.textContent = "已复制";
+              showToast("已复制到剪贴板", "success");
+            } else {
+              showToast("当前浏览器上下文不支持剪贴板 API，请手动选中复制", "warn");
+            }
+          } catch (_e) {
+            showToast("请手动选中明文密钥进行复制", "warn");
+          }
+        });
+        codeRow.appendChild(keyCode);
+        codeRow.appendChild(copyBtn);
+        box.appendChild(codeRow);
+
+        const kv = el("div", "kv-grid");
+        [
+          ["Key ID", created.key_id],
+          ["所属租户", created.tenant_id],
+          ["主体 (Subject)", created.subject_id],
+          ["角色", ROLE_LABELS[created.role] || created.role],
+          ["生效版本", created.snapshot_version]
+        ].forEach(function (pair) {
+          kv.appendChild(el("div", "kv-label", pair[0]));
+          kv.appendChild(el("div", "mono", pair[1] || "-"));
+        });
+        body.appendChild(box);
+        body.appendChild(kv);
+      },
+      renderFooter: function (footer) {
+        const doneBtn = el("button", "btn btn-primary", "我已妥善保存，关闭");
+        doneBtn.type = "button";
+        doneBtn.addEventListener("click", closeDrawer);
+        footer.appendChild(doneBtn);
+      }
+    });
+  }
+
+  function openTenantDrawer(existing) {
+    const isEdit = Boolean(existing);
+    const pipelines = (state.pipelinesData && state.pipelinesData.chains) || [];
+
+    openDrawer({
+      title: isEdit ? ("编辑租户策略 · " + existing.id) : "新建租户",
+      subtitle: "配置租户的默认 Pipeline 及模型 / 渠道访问白名单",
+      renderBody: function (body) {
+        const idInput = el("input");
+        idInput.type = "text";
+        idInput.value = isEdit ? existing.id : "";
+        idInput.placeholder = "例如 tenant-team-a";
+        if (isEdit) idInput.readOnly = true;
+
+        const defPipeSel = el("select");
+        pipelines.forEach(function (c) {
+          const opt = el("option", "", c.pipeline_id);
+          opt.value = c.pipeline_id;
+          defPipeSel.appendChild(opt);
+        });
+        if (isEdit && existing.default_pipeline_id) {
+          defPipeSel.value = existing.default_pipeline_id;
+        }
+
+        const allowPipeInput = el("input");
+        allowPipeInput.type = "text";
+        allowPipeInput.value = isEdit ? (existing.allowed_pipelines || []).join(", ") : (defPipeSel.value || "pipe-default");
+
+        const allowModelInput = el("input");
+        allowModelInput.type = "text";
+        allowModelInput.value = isEdit ? (existing.allowed_models || []).join(", ") : "gpt-4o-mini, *";
+
+        const allowChanInput = el("input");
+        allowChanInput.type = "text";
+        allowChanInput.value = isEdit ? (existing.allowed_channels || []).join(", ") : "*";
+
+        const errBox = el("div", "alert alert-danger hidden");
+
+        body.appendChild(buildFormField("Tenant ID *", idInput));
+        body.appendChild(buildFormField("默认 Pipeline *", defPipeSel));
+        body.appendChild(buildFormField("允许的 Pipelines（逗号分隔）", allowPipeInput));
+        body.appendChild(buildFormField("允许的模型（逗号分隔，支持 *）", allowModelInput));
+        body.appendChild(buildFormField("允许的渠道（逗号分隔，支持 *）", allowChanInput));
+        body.appendChild(errBox);
+
+        body._submitHandler = async function () {
+          setHidden(errBox, true);
+          const tid = idInput.value.trim();
+          const defPipe = defPipeSel.value;
+          if (!tid || !defPipe) throw new Error("Tenant ID 与默认 Pipeline 不能为空");
+
+          const splitCSV = function (raw) {
+            return raw.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+          };
+
+          const payload = {
+            id: tid,
+            default_pipeline_id: defPipe,
+            allowed_pipelines: splitCSV(allowPipeInput.value),
+            allowed_models: splitCSV(allowModelInput.value),
+            allowed_channels: splitCSV(allowChanInput.value)
+          };
+          if (!payload.allowed_pipelines.includes(defPipe)) {
+            payload.allowed_pipelines.unshift(defPipe);
+          }
+
+          await apiFetch("/api/v1/tenants/upsert", {
+            method: "POST",
+            json: payload
+          });
+          showToast(isEdit ? ("租户 " + tid + " 策略已更新") : ("租户 " + tid + " 已创建"), "success");
+          closeDrawer();
+          await renderTenants();
+        };
+      },
+      renderFooter: function (footer) {
+        const cancelBtn = el("button", "btn btn-secondary", "取消");
+        cancelBtn.type = "button";
+        cancelBtn.addEventListener("click", closeDrawer);
+
+        const saveBtn = el("button", "btn btn-primary", "保存租户策略");
+        saveBtn.type = "button";
+        saveBtn.addEventListener("click", async function () {
+          const body = $("drawer-body");
+          saveBtn.disabled = true;
+          try {
+            if (body._submitHandler) await body._submitHandler();
+          } catch (err) {
+            const errBox = body.querySelector(".alert-danger");
+            if (errBox) {
+              errBox.textContent = err.message || String(err);
+              setHidden(errBox, false);
+            }
+          } finally {
+            saveBtn.disabled = false;
+          }
+        });
+        footer.appendChild(cancelBtn);
+        footer.appendChild(saveBtn);
+      }
+    });
+  }
+
+  // ===== 6. 用量与成本 (筛选 + Attempt 详情抽屉) =====
+  let usageStatusFilter = "";
+  let usageSearchQuery = "";
 
   async function renderUsage() {
-    const data = await apiFetch('/api/v1/usage/attempts');
-    const card = el('div', 'card');
-    card.appendChild(el('h3', 'section-title', '持久化 Attempt 用量账本'));
-    const rows = (data.attempts || []).map((rec) => {
-      const u = (rec.settlement && rec.settlement.usage) || {};
-      let statusBadge = makeBadge(rec.status, 'badge-info');
-      if (rec.status === 'settled') statusBadge = makeBadge('settled', 'badge-ok');
-      if (rec.status === 'pending_reconcile') statusBadge = makeBadge('pending_reconcile', 'badge-warn');
-      return [
-        rec.intent.attempt_id,
-        rec.intent.tenant_id,
-        rec.intent.model,
-        rec.intent.channel,
-        rec.intent.provider,
-        statusBadge,
-        u.prompt_tokens || 0,
-        u.completion_tokens || 0,
-        u.cached_tokens || 0,
-        u.unknown ? makeBadge('未知/待对账', 'badge-warn') : '已确认',
-      ];
+    const query = usageStatusFilter === "pending_reconcile" ? "/api/v1/usage/pending" : "/api/v1/usage/attempts";
+    const data = await apiFetch(query);
+    state.attempts = data.attempts || [];
+
+    const content = $("page-content");
+    clearEl(content);
+
+    let totalTokens = 0;
+    let settledCount = 0;
+    let pendingCount = 0;
+    state.attempts.forEach(function (a) {
+      if (a.status === "settled") settledCount += 1;
+      if (a.status === "pending_reconcile") pendingCount += 1;
+      if (a.settlement && a.settlement.usage) {
+        totalTokens += Number(a.settlement.usage.total_tokens || 0);
+      }
     });
-    card.appendChild(buildTable(['Attempt ID', '租户', '模型', '渠道', 'Provider', '状态', 'Prompt', 'Completion', 'Cached', '用量状态'], rows));
-    pageContent.replaceChildren(card);
+
+    const kpiGrid = el("div", "kpi-grid");
+    [
+      { label: "当前列表 Attempt 数", value: String(state.attempts.length), caption: "按时间记录真实上游调用" },
+      { label: "已结算 (Settled)", value: String(settledCount), caption: "已完成记账确认" },
+      { label: "待对账 (Pending Reconcile)", value: String(pendingCount), caption: "可点击行查看中断原因" },
+      { label: "累计 Token 消耗", value: totalTokens.toLocaleString("zh-CN"), caption: "Prompt + Completion" }
+    ].forEach(function (k) {
+      const card = el("div", "kpi-card");
+      card.appendChild(el("div", "kpi-label", k.label));
+      card.appendChild(el("div", "kpi-value", k.value));
+      card.appendChild(el("div", "kpi-caption", k.caption));
+      kpiGrid.appendChild(card);
+    });
+    content.appendChild(kpiGrid);
+
+    const filterPanel = el("div", "panel");
+    const toolbar = el("div", "toolbar");
+    const grp = el("div", "toolbar-group");
+
+    const searchInput = el("input", "search-input");
+    searchInput.type = "text";
+    searchInput.placeholder = "搜索 Request ID、Attempt ID、模型或租户";
+    searchInput.value = usageSearchQuery;
+    searchInput.addEventListener("input", function () {
+      usageSearchQuery = searchInput.value;
+      updateUsageTable();
+    });
+
+    const stSel = el("select", "select-inline");
+    [
+      { v: "", l: "全部状态" },
+      { v: "settled", l: "已结算 (settled)" },
+      { v: "pending_reconcile", l: "待对账 (pending_reconcile)" },
+      { v: "pending", l: "进行中 (pending)" }
+    ].forEach(function (it) {
+      const o = el("option", "", it.l);
+      o.value = it.v;
+      stSel.appendChild(o);
+    });
+    stSel.value = usageStatusFilter;
+    stSel.addEventListener("change", function () {
+      usageStatusFilter = stSel.value;
+      renderUsage();
+    });
+
+    grp.appendChild(searchInput);
+    grp.appendChild(stSel);
+    toolbar.appendChild(grp);
+    toolbar.appendChild(el("span", "text-sm muted", "点击任意行查看 Attempt 账本详情"));
+    filterPanel.appendChild(toolbar);
+    content.appendChild(filterPanel);
+
+    const tablePanel = el("div", "panel");
+    content.appendChild(tablePanel);
+
+    function updateUsageTable() {
+      clearEl(tablePanel);
+      const q = usageSearchQuery.trim().toLowerCase();
+      const filtered = state.attempts.slice().reverse().filter(function (a) {
+        if (usageStatusFilter && usageStatusFilter !== "pending_reconcile" && a.status !== usageStatusFilter) {
+          return false;
+        }
+        if (!q) return true;
+        const intent = a.intent || {};
+        return [intent.attempt_id, intent.request_id, intent.tenant_id, intent.model, intent.channel]
+          .some(function (v) { return String(v || "").toLowerCase().includes(q); });
+      });
+
+      const rows = filtered.map(function (a) {
+        const intent = a.intent || {};
+        const set = a.settlement || {};
+        const usage = set.usage || {};
+        const statusKind = a.status === "settled" ? "ok" : (a.status === "pending_reconcile" ? "warn" : "neutral");
+
+        return {
+          onClick: function () { openAttemptDetailDrawer(a); },
+          cells: [
+            el("span", "mono", intent.attempt_id || "-"),
+            el("span", "mono", intent.request_id || "-"),
+            el("span", "mono", intent.tenant_id || "-"),
+            (intent.model || "-") + " / " + (intent.channel || "-"),
+            buildStatusTag(a.status || "-", statusKind),
+            set.outcome ? buildStatusTag(set.outcome, set.outcome === "success" ? "ok" : "danger") : "-",
+            el("span", "num", (usage.prompt_tokens || 0) + " / " + (usage.completion_tokens || 0) + " (共 " + (usage.total_tokens || 0) + ")"),
+            el("span", "num text-sm", formatTime(a.updated_at))
+          ]
+        };
+      });
+
+      tablePanel.appendChild(buildTable(
+        ["Attempt ID", "Request ID", "租户", "模型 / 渠道", "账本状态", "上游结果", "Tokens (输入 / 输出)", "更新时间"],
+        rows,
+        { emptyText: "暂无匹配的用量 Attempt 记录。" }
+      ));
+    }
+
+    updateUsageTable();
   }
+
+  function openAttemptDetailDrawer(record) {
+    const intent = record.intent || {};
+    const set = record.settlement || {};
+    const usage = set.usage || {};
+    openDrawer({
+      title: "Attempt 账本详情",
+      subtitle: intent.attempt_id || "",
+      renderBody: function (body) {
+        const kv = el("div", "kv-grid");
+        [
+          ["Attempt ID", intent.attempt_id],
+          ["Request ID", intent.request_id],
+          ["租户 / Key", (intent.tenant_id || "-") + " / " + (intent.api_key_id || "-")],
+          ["逻辑 -> 目标模型", (intent.logical_model || "-") + " -> " + (intent.model || "-")],
+          ["渠道 / Provider", (intent.channel || "-") + " / " + (intent.provider || "-")],
+          ["账本状态", record.status],
+          ["结算结果", (set.outcome || "-") + (set.status_code ? " (HTTP " + set.status_code + ")" : "")],
+          ["Token 明细", "Prompt " + (usage.prompt_tokens || 0) + " · Completion " + (usage.completion_tokens || 0) + " · Total " + (usage.total_tokens || 0)],
+          ["是否估算 / 未知", "estimated=" + Boolean(usage.estimated) + ", unknown=" + Boolean(usage.unknown)],
+          ["原因说明", set.reason || "-"]
+        ].forEach(function (pair) {
+          kv.appendChild(el("div", "kv-label", pair[0]));
+          kv.appendChild(el("div", "mono", pair[1] || "-"));
+        });
+        body.appendChild(kv);
+        body.appendChild(el("div", "kpi-label", "原始 JSON 记录"));
+        body.appendChild(el("pre", "pre-box", JSON.stringify(record, null, 2)));
+      }
+    });
+  }
+
+  // ===== 7. 请求追踪 (搜索 + 点击关联 Request ID 完整时间线抽屉) =====
+  let tracesSearchQuery = "";
+  let tracesOnlyError = false;
 
   async function renderTraces() {
-    const data = await apiFetch('/api/v1/audit');
-    const card = el('div', 'card');
-    card.appendChild(el('h3', 'section-title', '脱敏请求与生命周期审计追踪'));
-    const rows = (data.events || []).slice().reverse().map((ev) => [
-      ev.timestamp,
-      ev.request_id,
-      ev.event_type,
-      ev.tenant_id || '-',
-      ev.pipeline_id || '-',
-      ev.snapshot_version || '-',
-      ev.model || '-',
-      ev.outcome || '-',
-      ev.error_code ? makeBadge(ev.error_code, 'badge-danger') : '-',
+    const [auditRes, attemptRes] = await Promise.all([
+      apiFetch("/api/v1/audit"),
+      apiFetch("/api/v1/usage/attempts")
     ]);
-    card.appendChild(buildTable(['时间', 'Request ID', '事件类型', '租户', 'Pipeline', '快照版本', '模型', '结果', '错误码'], rows));
-    pageContent.replaceChildren(card);
-  }
+    state.auditEvents = auditRes.events || [];
+    state.attempts = attemptRes.attempts || [];
 
-  async function renderCluster() {
-    const [clusterData, auditData] = await Promise.all([
-      apiFetch('/api/v1/cluster'),
-      apiFetch('/api/v1/audit'),
-    ]);
-    const infoCard = el('div', 'card');
-    infoCard.appendChild(el('h3', 'section-title', '节点运行状态与配置收敛'));
-    const rows = [[
-      clusterData.mode,
-      clusterData.snapshot_version,
-      clusterData.policy_version,
-      clusterData.pipeline_count,
-      clusterData.version_count,
-      clusterData.uptime_seconds + 's',
-      clusterData.compiled_at,
-    ]];
-    infoCard.appendChild(buildTable(['运行模式', '生效快照版本', '策略版本', 'Pipeline 数', '历史版本数', '运行时长', '编译时间'], rows));
+    const content = $("page-content");
+    clearEl(content);
 
-    const secCard = el('div', 'card');
-    secCard.appendChild(el('h3', 'section-title', '安全与鉴权异常审计摘要'));
-    const secEvents = (auditData.events || []).filter((e) => e.error_code).slice().reverse();
-    const sRows = secEvents.map((e) => [
-      e.timestamp, e.request_id, e.event_type, e.tenant_id || '-', makeBadge(e.error_code, 'badge-danger'),
-    ]);
-    secCard.appendChild(buildTable(['时间', 'Request ID', '事件', '租户', '错误码'], sRows));
+    const filterPanel = el("div", "panel");
+    const toolbar = el("div", "toolbar");
+    const grp = el("div", "toolbar-group");
 
-    pageContent.replaceChildren(infoCard, secCard);
-  }
-
-  async function renderCurrentPage() {
-    clearBanner();
-    pageTitle.textContent = PAGE_TITLES[currentPage] || currentPage;
-    document.querySelectorAll('.nav-item').forEach((btn) => {
-      if (btn.dataset.page === currentPage) btn.classList.add('active');
-      else btn.classList.remove('active');
+    const searchInput = el("input", "search-input");
+    searchInput.type = "text";
+    searchInput.placeholder = "按 Request ID、模型、渠道或错误码检索";
+    searchInput.value = tracesSearchQuery;
+    searchInput.addEventListener("input", function () {
+      tracesSearchQuery = searchInput.value;
+      updateTracesTable();
     });
-    try {
-      switch (currentPage) {
-        case 'overview': await renderOverview(); break;
-        case 'models': await renderModels(); break;
-        case 'components': await renderComponents(); break;
-        case 'pipelines': await renderPipelines(); break;
-        case 'tenants': await renderTenants(); break;
-        case 'usage': await renderUsage(); break;
-        case 'traces': await renderTraces(); break;
-        case 'cluster': await renderCluster(); break;
-      }
-    } catch (err) {
-      showBanner('加载页面失败：' + err.message, true);
-    }
-  }
 
-  function enterAuthenticatedUI() {
-    loginView.classList.add('hidden');
-    appShell.classList.remove('hidden');
-    sessionInfo.textContent = sessionState.subjectId + ' (' + sessionState.role + ' / ' + sessionState.tenantId + ')';
-    renderCurrentPage();
-  }
+    const errLbl = el("label", "checkbox-row");
+    const errCheck = el("input");
+    errCheck.type = "checkbox";
+    errCheck.checked = tracesOnlyError;
+    errCheck.addEventListener("change", function () {
+      tracesOnlyError = Boolean(errCheck.checked);
+      updateTracesTable();
+    });
+    errLbl.appendChild(errCheck);
+    errLbl.appendChild(el("span", "", "仅显示异常 / 拦截事件"));
 
-  function showLoginUI() {
-    sessionState = { authenticated: false, csrfToken: '', role: '', tenantId: '', subjectId: '' };
-    appShell.classList.add('hidden');
-    loginView.classList.remove('hidden');
-    pageContent.replaceChildren();
-  }
+    grp.appendChild(searchInput);
+    grp.appendChild(errLbl);
+    toolbar.appendChild(grp);
+    toolbar.appendChild(el("span", "text-sm muted", "点击任意事件可聚合查看该 Request ID 的全链路轨迹"));
+    filterPanel.appendChild(toolbar);
+    content.appendChild(filterPanel);
 
-  loginForm.addEventListener('submit', async (ev) => {
-    ev.preventDefault();
-    loginError.classList.add('hidden');
-    const keyVal = apiKeyInput.value.trim();
-    apiKeyInput.value = '';
-    try {
-      const res = await apiFetch('/api/v1/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ api_key: keyVal }),
+    const tablePanel = el("div", "panel");
+    content.appendChild(tablePanel);
+
+    function updateTracesTable() {
+      clearEl(tablePanel);
+      const q = tracesSearchQuery.trim().toLowerCase();
+      const filtered = state.auditEvents.slice().reverse().filter(function (ev) {
+        const isErr = Boolean(ev.error_code || ev.outcome === "error" || ev.outcome === "blocked");
+        if (tracesOnlyError && !isErr) return false;
+        if (!q) return true;
+        return [ev.request_id, ev.event_type, ev.model, ev.channel, ev.error_code, ev.tenant_id]
+          .some(function (v) { return String(v || "").toLowerCase().includes(q); });
       });
-      sessionState = {
-        authenticated: true,
-        csrfToken: res.csrf_token || '',
-        role: res.role || '',
-        tenantId: res.tenant_id || '',
-        subjectId: res.subject_id || '',
-      };
-      enterAuthenticatedUI();
-    } catch (err) {
-      loginError.textContent = '登录失败：' + err.message;
-      loginError.classList.remove('hidden');
+
+      const rows = filtered.map(function (ev) {
+        const isErr = Boolean(ev.error_code || ev.outcome === "error" || ev.outcome === "blocked");
+        return {
+          onClick: function () { openTraceTimelineDrawer(ev.request_id); },
+          cells: [
+            el("span", "num text-sm", formatTime(ev.timestamp)),
+            el("span", "mono", ev.request_id || "-"),
+            ev.event_type || "-",
+            ev.pipeline_id || "-",
+            (ev.model || "-") + " / " + (ev.channel || "-"),
+            buildStatusTag(ev.error_code || ev.outcome || "ok", isErr ? "danger" : "ok"),
+            el("span", "num", ev.usage ? String(ev.usage.total_tokens || 0) : "-")
+          ]
+        };
+      });
+
+      tablePanel.appendChild(buildTable(
+        ["时间", "Request ID", "事件类型", "Pipeline", "模型 / 渠道", "结果 / 错误码", "Tokens"],
+        rows,
+        { emptyText: "暂无匹配的请求轨迹事件。" }
+      ));
     }
-  });
 
-  document.getElementById('logout-btn').addEventListener('click', async () => {
+    updateTracesTable();
+  }
+
+  function openTraceTimelineDrawer(requestId) {
+    const events = state.auditEvents.filter(function (ev) { return ev.request_id === requestId; });
+    const relatedAttempts = state.attempts.filter(function (a) {
+      return a.intent && a.intent.request_id === requestId;
+    });
+
+    openDrawer({
+      title: "请求全链路时间线",
+      subtitle: "Request ID: " + (requestId || "-"),
+      renderBody: function (body) {
+        body.appendChild(el("div", "panel-title", "审计事件序列 (" + events.length + ")"));
+        const evRows = events.map(function (ev) {
+          const isErr = Boolean(ev.error_code || ev.outcome === "error" || ev.outcome === "blocked");
+          return [
+            el("span", "num text-sm", formatTime(ev.timestamp)),
+            ev.event_type || "-",
+            buildStatusTag(ev.error_code || ev.outcome || "ok", isErr ? "danger" : "ok"),
+            ev.metadata ? JSON.stringify(ev.metadata) : "-"
+          ];
+        });
+        body.appendChild(buildTable(["时间", "事件", "结果", "Metadata"], evRows));
+
+        body.appendChild(el("div", "panel-title", "关联 Attempt 结算记录 (" + relatedAttempts.length + ")"));
+        const attRows = relatedAttempts.map(function (a) {
+          const set = a.settlement || {};
+          return [
+            el("span", "mono", a.intent.attempt_id),
+            (a.intent.model || "-") + " / " + (a.intent.channel || "-"),
+            buildStatusTag(a.status, a.status === "settled" ? "ok" : "warn"),
+            set.outcome || "-"
+          ];
+        });
+        body.appendChild(buildTable(["Attempt ID", "模型 / 渠道", "账本状态", "结果"], attRows, {
+          emptyText: "该请求未进入上游 Attempt 调度（可能在入口安全网关阶段即被拦截）。"
+        }));
+      }
+    });
+  }
+
+  // ===== 8. 集群与审计 (Prometheus /metrics 抽屉 + 节点状态) =====
+  async function renderCluster() {
+    const [cl, auditRes] = await Promise.all([
+      apiFetch("/api/v1/cluster"),
+      apiFetch("/api/v1/audit")
+    ]);
+    state.cluster = cl;
+    state.auditEvents = auditRes.events || [];
+    $("snapshot-indicator").textContent = "Snapshot: " + (cl.snapshot_version || "-");
+
+    setPrimaryCTA("查看 Prometheus /metrics", openMetricsDrawer);
+
+    const content = $("page-content");
+    clearEl(content);
+
+    const kpiGrid = el("div", "kpi-grid");
+    [
+      { label: "集群运行模式", value: cl.mode || "-", caption: "当前角色: " + (ROLE_LABELS[cl.role] || cl.role || "-") },
+      { label: "Snapshot / Policy", value: cl.snapshot_version || "-", caption: "Policy: " + (cl.policy_version || "-") },
+      { label: "节点运行时长", value: String(cl.uptime_seconds || 0) + "s", caption: "编译时间: " + formatTime(cl.compiled_at) },
+      { label: "历史配置版本数", value: String(cl.version_count || 0), caption: "激活 Pipeline: " + String(cl.pipeline_count || 0) }
+    ].forEach(function (k) {
+      const card = el("div", "kpi-card");
+      card.appendChild(el("div", "kpi-label", k.label));
+      card.appendChild(el("div", "kpi-value", k.value));
+      card.appendChild(el("div", "kpi-caption", k.caption));
+      kpiGrid.appendChild(card);
+    });
+    content.appendChild(kpiGrid);
+
+    const panel = el("div", "panel");
+    const header = el("div", "panel-header");
+    const hLeft = el("div");
+    hLeft.appendChild(el("h3", "panel-title", "安全与系统审计事件全集"));
+    hLeft.appendChild(el("p", "panel-desc", "展示最近记录的请求、风控拦截与上游调用审计日志（已自动脱敏）。"));
+    header.appendChild(hLeft);
+    panel.appendChild(header);
+
+    const rows = state.auditEvents.slice(-50).reverse().map(function (ev) {
+      const isErr = Boolean(ev.error_code || ev.outcome === "error" || ev.outcome === "blocked");
+      return [
+        el("span", "num text-sm", formatTime(ev.timestamp)),
+        el("span", "mono", ev.request_id || "-"),
+        el("span", "mono", ev.tenant_id || "-"),
+        ev.event_type || "-",
+        buildStatusTag(ev.error_code || ev.outcome || "ok", isErr ? "danger" : "ok"),
+        ev.snapshot_version || "-"
+      ];
+    });
+    panel.appendChild(buildTable(["时间", "Request ID", "租户", "事件类型", "结果 / 错误码", "快照版本"], rows, {
+      emptyText: "暂无审计日志。"
+    }));
+    content.appendChild(panel);
+  }
+
+  async function openMetricsDrawer() {
+    openDrawer({
+      title: "Prometheus 实时指标 (/metrics)",
+      subtitle: "需要管理员身份读取，反映请求总量、延迟与异常计数",
+      renderBody: function (body) {
+        const pre = el("pre", "pre-box", "正在读取 /metrics ...");
+        body.appendChild(pre);
+        apiFetch("/metrics").then(function (data) {
+          pre.textContent = (data && data.raw) || "(空指标输出)";
+        }).catch(function (err) {
+          pre.textContent = "读取 /metrics 失败: " + (err.message || String(err));
+        });
+      }
+    });
+  }
+
+  // ===== 初始化与事件绑定 =====
+  async function boot() {
+    $("login-form").addEventListener("submit", async function (ev) {
+      ev.preventDefault();
+      const errBox = $("login-error");
+      setHidden(errBox, true);
+      const apiKey = $("login-key").value.trim();
+      if (!apiKey) {
+        errBox.textContent = "请输入管理员 API Key。";
+        setHidden(errBox, false);
+        return;
+      }
+      try {
+        const res = await apiFetch("/api/v1/auth/login", {
+          method: "POST",
+          json: { api_key: apiKey }
+        });
+        $("login-key").value = "";
+        enterAppView(res);
+      } catch (err) {
+        errBox.textContent = err.message || "登录失败";
+        setHidden(errBox, false);
+      }
+    });
+
+    $("toggle-key-vis").addEventListener("click", function () {
+      const inp = $("login-key");
+      const btn = $("toggle-key-vis");
+      if (inp.type === "password") {
+        inp.type = "text";
+        btn.textContent = "隐藏";
+      } else {
+        inp.type = "password";
+        btn.textContent = "显示";
+      }
+    });
+
+    $("logout-btn").addEventListener("click", async function () {
+      try {
+        await apiFetch("/api/v1/auth/logout", { method: "POST" });
+      } catch (_e) {
+        // 即使会话已失效也平滑退回登录页
+      }
+      enterLoginView();
+    });
+
+    $("refresh-btn").addEventListener("click", loadCurrentTab);
+    $("drawer-close-btn").addEventListener("click", closeDrawer);
+    $("drawer-overlay").addEventListener("click", function (ev) {
+      if (ev.target === $("drawer-overlay")) closeDrawer();
+    });
+    $("mobile-menu-btn").addEventListener("click", openMobileSidebar);
+    $("sidebar-close-btn").addEventListener("click", closeMobileSidebar);
+    $("sidebar-backdrop").addEventListener("click", closeMobileSidebar);
+
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape") {
+        if (!$("drawer-overlay").classList.contains("hidden")) {
+          closeDrawer();
+        }
+        closeMobileSidebar();
+      }
+    });
+
     try {
-      await apiFetch('/api/v1/auth/logout', { method: 'POST' });
-    } catch (_) {}
-    showLoginUI();
-    window.location.href = '/ui/';
-  });
+      const me = await apiFetch("/api/v1/auth/me");
+      if (me && me.authenticated) {
+        enterAppView(me);
+        return;
+      }
+    } catch (_e) {
+      // 未登录时直接展示登录页
+    }
+    enterLoginView();
+  }
 
-  document.getElementById('refresh-btn').addEventListener('click', () => {
-    renderCurrentPage();
-  });
-
-  document.getElementById('nav-tabs').addEventListener('click', (ev) => {
-    const btn = ev.target.closest('.nav-item');
-    if (!btn) return;
-    currentPage = btn.dataset.page || 'overview';
-    renderCurrentPage();
-  });
-
-  // Restore session if HttpOnly cookie is already active
-  apiFetch('/api/v1/auth/me').then((res) => {
-    sessionState = {
-      authenticated: true,
-      csrfToken: res.csrf_token || '',
-      role: res.role || '',
-      tenantId: res.tenant_id || '',
-      subjectId: res.subject_id || '',
-    };
-    enterAuthenticatedUI();
-  }).catch(() => {
-    showLoginUI();
-  });
+  document.addEventListener("DOMContentLoaded", boot);
 })();

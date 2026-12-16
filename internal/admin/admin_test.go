@@ -161,4 +161,59 @@ func TestAdminRBACPublishRollbackRevokeAndMetrics(t *testing.T) {
 	if wUsage.Code != http.StatusOK || !strings.Contains(wUsage.Body.String(), "gpt-4o-mini") {
 		t.Fatalf("expected usage attempts response, got %d %s", wUsage.Code, wUsage.Body.String())
 	}
+
+	// 7. Tenant upsert: tenant_admin forbidden, platform_admin succeeds
+	t2New := kernel.TenantConfig{
+		ID:                "t3",
+		DefaultPipelineID: "p1",
+		AllowedPipelines:  []string{"p1"},
+		AllowedModels:     []string{"gpt-4o-mini"},
+		AllowedChannels:   []string{"*"},
+	}
+	if w := doAdmin("POST", "/api/v1/tenants/upsert", "tadmin-secret", t2New); w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for tenant_admin tenant upsert, got %d", w.Code)
+	}
+	if w := doAdmin("POST", "/api/v1/tenants/upsert", "padmin-secret", t2New); w.Code != http.StatusOK {
+		t.Fatalf("expected 200 for platform_admin tenant upsert, got %d body=%s", w.Code, w.Body.String())
+	}
+
+	// 8. API Key creation: tenant_admin cannot escalate to platform_admin or cross-tenant, but can create own caller key and use it immediately
+	if w := doAdmin("POST", "/api/v1/keys/create", "tadmin-secret", map[string]any{
+		"tenant_id":  "t1",
+		"subject_id": "esc-user",
+		"role":       "platform_admin",
+	}); w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 role escalation, got %d", w.Code)
+	}
+	if w := doAdmin("POST", "/api/v1/keys/create", "tadmin-secret", map[string]any{
+		"tenant_id":  "t2",
+		"subject_id": "cross-user",
+		"role":       "caller",
+	}); w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 cross-tenant key create, got %d", w.Code)
+	}
+	wKey := doAdmin("POST", "/api/v1/keys/create", "tadmin-secret", map[string]any{
+		"id":         "k-t1-new",
+		"tenant_id":  "t1",
+		"subject_id": "new-caller",
+		"role":       "caller",
+	})
+	if wKey.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for key create, got %d body=%s", wKey.Code, wKey.Body.String())
+	}
+	var keyResp struct {
+		Created bool   `json:"created"`
+		KeyID   string `json:"key_id"`
+		APIKey  string `json:"api_key"`
+	}
+	if err := json.Unmarshal(wKey.Body.Bytes(), &keyResp); err != nil || !keyResp.Created || !strings.HasPrefix(keyResp.APIKey, "gw-sk-") {
+		t.Fatalf("unexpected key create response: %s (err=%v)", wKey.Body.String(), err)
+	}
+	reqData3 := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}`))
+	reqData3.Header.Set("Authorization", "Bearer "+keyResp.APIKey)
+	wData3 := httptest.NewRecorder()
+	data.ServeHTTP(wData3, reqData3)
+	if wData3.Code != http.StatusOK {
+		t.Fatalf("newly created key MUST succeed on data plane immediately, got %d body=%s", wData3.Code, wData3.Body.String())
+	}
 }
