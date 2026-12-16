@@ -1,0 +1,37 @@
+{
+  "type": "object",
+  "required": ["detector", "timeout_ms"],
+  "properties": {
+    "detector": {
+      "type": "string",
+      "title": "受信检测服务资源",
+      "x-resource-type": "detector",
+      "description": "选择已在资源目录审批通过的外部检测服务或安全模型"
+    },
+    "timeout_ms": {
+      "type": "integer",
+      "title": "检测超时 (ms)",
+      "minimum": 50,
+      "maximum": 30000,
+      "default": 500
+    },
+    "threshold": {
+      "type": "number",
+      "title": "检测阈值",
+      "minimum": 0.0,
+      "maximum": 1.0,
+      "default": 0.8
+    },
+    "policy_version": {
+      "type": "string",
+      "title": "策略版本",
+      "default": "v1"
+    },
+    "fail_closed": {
+      "type": "boolean",
+      "title": "故障时拒绝放行 (Fail-Closed)",
+      "default": true
+    }
+  },
+  "additionalProperties": false
+}

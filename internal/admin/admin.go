@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -12,10 +13,14 @@ import (
 	"sync"
 	"time"
 
+	"llm-gateway/internal/bundle"
 	"llm-gateway/internal/config"
 	"llm-gateway/internal/core"
 	"llm-gateway/internal/crypto"
 	"llm-gateway/internal/kernel"
+	"llm-gateway/internal/replica"
+	"llm-gateway/internal/resources"
+	"llm-gateway/internal/worker"
 )
 
 const sessionCookieName = "llmgw_session"
@@ -40,10 +45,17 @@ type Handler struct {
 	snapshots *kernel.SnapshotManager
 	registry  *kernel.Registry
 	deps      kernel.ComponentDeps
-	metrics   *core.InMemoryMetrics
-	audit     *core.InMemoryAudit
-	ledger    core.AttemptLedger
-	creds     *crypto.EncryptedCredentialStore
+	metrics      *core.InMemoryMetrics
+	audit        *core.InMemoryAudit
+	ledger       core.AttemptLedger
+	creds        *crypto.EncryptedCredentialStore
+	engine       *kernel.Engine
+	bundles      *bundle.Store
+	sup          *worker.Supervisor
+	resources    *resources.Registry
+	replicaStore replica.StateStore
+	reconciler   *replica.Reconciler
+	replicaID    string
 
 	mode      string
 	startedAt time.Time
@@ -105,6 +117,25 @@ func (h *Handler) SetCredentialStore(c *crypto.EncryptedCredentialStore) {
 	h.creds = c
 }
 
+// SetV12Services attaches v1.2 Engine, ZIP Bundle Store, Worker Supervisor, Resource Catalog, and Replica Sync.
+func (h *Handler) SetV12Services(
+	eng *kernel.Engine,
+	bundles *bundle.Store,
+	sup *worker.Supervisor,
+	res *resources.Registry,
+	repStore replica.StateStore,
+	rec *replica.Reconciler,
+	replicaID string,
+) {
+	h.engine = eng
+	h.bundles = bundles
+	h.sup = sup
+	h.resources = res
+	h.replicaStore = repStore
+	h.reconciler = rec
+	h.replicaID = replicaID
+}
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
@@ -123,6 +154,22 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":  "ok",
 			"version": snap.Version,
+		})
+		return
+	}
+
+	if r.URL.Path == "/readyz" || r.URL.Path == "/api/v1/readyz" {
+		if r.Method != http.MethodGet {
+			writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+			return
+		}
+		if h.reconciler != nil && !h.reconciler.IsReady() {
+			writeJSONError(w, http.StatusServiceUnavailable, "NOT_READY", "replica workers or bundles not converged")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ready":   true,
+			"version": h.snapshots.Current().Version,
 		})
 		return
 	}
@@ -216,6 +263,26 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.handleCredentialUpsert(w, r, id)
 	case "/api/v1/credentials/delete":
 		h.handleCredentialDelete(w, r, id)
+	case "/api/v1/packages":
+		h.handlePackagesList(w, r)
+	case "/api/v1/packages/upload":
+		h.handlePackagesUpload(w, r, id)
+	case "/api/v1/packages/approve":
+		h.handlePackagesApprove(w, r, id)
+	case "/api/v1/packages/install":
+		h.handlePackagesInstall(w, r, id)
+	case "/api/v1/packages/uninstall":
+		h.handlePackagesUninstall(w, r, id)
+	case "/api/v1/workers":
+		h.handleWorkersList(w, r)
+	case "/api/v1/resources":
+		h.handleResourcesList(w, r, id)
+	case "/api/v1/resources/upsert":
+		h.handleResourcesUpsert(w, r, id)
+	case "/api/v1/resources/delete":
+		h.handleResourcesDelete(w, r, id)
+	case "/api/v1/replicas":
+		h.handleReplicasList(w, r, snap)
 	case "/api/v1/usage/attempts":
 		h.handleUsageAttempts(w, r, id, "")
 	case "/api/v1/usage/pending":
@@ -582,6 +649,8 @@ func (h *Handler) handleConfigPublish(w http.ResponseWriter, r *http.Request, id
 	})
 	h.mu.Unlock()
 
+	h.syncDesiredState(r.Context(), cfg, id.SubjectID)
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"published": true,
 		"version":   cfg.Version,
@@ -614,24 +683,42 @@ func (h *Handler) handleConfigRollback(w http.ResponseWriter, r *http.Request, i
 			break
 		}
 	}
+	// Preserve currently revoked keys so rollback NEVER resurrects revoked credentials!
+	revokedMap := make(map[string]bool)
+	for _, k := range h.activeCfg.APIKeys {
+		if k.Revoked {
+			revokedMap[k.ID] = true
+		}
+	}
 	h.mu.Unlock()
 
 	if target == nil {
 		writeJSONError(w, http.StatusNotFound, "NOT_FOUND", "target config version not found in history")
 		return
 	}
-	if err := h.snapshots.Reload(r.Context(), target.Config, 5*time.Second); err != nil {
+	rbCfg := target.Config
+	rbKeys := append([]kernel.APIKeyConfig(nil), rbCfg.APIKeys...)
+	for i := range rbKeys {
+		if revokedMap[rbKeys[i].ID] {
+			rbKeys[i].Revoked = true
+		}
+	}
+	rbCfg.APIKeys = rbKeys
+
+	if err := h.snapshots.Reload(r.Context(), rbCfg, 5*time.Second); err != nil {
 		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), err.Error())
 		return
 	}
 
 	h.mu.Lock()
-	h.activeCfg = target.Config
+	h.activeCfg = rbCfg
 	h.mu.Unlock()
+
+	h.syncDesiredState(r.Context(), rbCfg, id.SubjectID)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"rolled_back": true,
-		"version":     target.Version,
+		"version":     rbCfg.Version,
 	})
 }
 
@@ -762,6 +849,11 @@ func (h *Handler) handleKeyRevoke(w http.ResponseWriter, r *http.Request, id cor
 	}
 	h.mu.Unlock()
 
+	if h.engine != nil {
+		h.engine.CancelByAPIKey(req.KeyID, "api key revoked")
+	}
+	h.syncDesiredState(r.Context(), cfgCopy, id.SubjectID)
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"revoked":          true,
 		"key_id":           req.KeyID,
@@ -826,6 +918,8 @@ func (h *Handler) handleTenantUpsert(w http.ResponseWriter, r *http.Request, id 
 		Config:      cfgCopy,
 	})
 	h.mu.Unlock()
+
+	h.syncDesiredState(r.Context(), cfgCopy, id.SubjectID)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"upserted":         true,
@@ -948,6 +1042,8 @@ func (h *Handler) handleKeyCreate(w http.ResponseWriter, r *http.Request, id cor
 		Config:      cfgCopy,
 	})
 	h.mu.Unlock()
+
+	h.syncDesiredState(r.Context(), cfgCopy, id.SubjectID)
 
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"created":          true,
@@ -1153,6 +1249,290 @@ func (h *Handler) handleCredentialDelete(w http.ResponseWriter, r *http.Request,
 	writeJSON(w, http.StatusOK, map[string]any{
 		"deleted": true,
 		"ref":     req.Ref,
+	})
+}
+
+func (h *Handler) syncDesiredState(ctx context.Context, cfg kernel.GatewayConfig, actor string) {
+	if h.replicaStore == nil {
+		return
+	}
+	b, err := json.Marshal(cfg)
+	if err != nil {
+		return
+	}
+	_, _ = h.replicaStore.PublishDesiredRevision(ctx, cfg.Version, string(b), actor)
+}
+
+func (h *Handler) handlePackagesList(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+		return
+	}
+	if h.bundles == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"packages": []any{}})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"packages": h.bundles.List(),
+	})
+}
+
+func (h *Handler) handlePackagesUpload(w http.ResponseWriter, r *http.Request, id core.Identity) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+		return
+	}
+	if id.Role != core.RolePlatformAdmin {
+		writeJSONError(w, http.StatusForbidden, "FORBIDDEN", "only platform_admin may upload component packages")
+		return
+	}
+	if h.bundles == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, string(core.CodeServiceUnavailable), "bundle store not configured")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, bundle.MaxZipUploadBytes+(1<<20))
+	var zipBytes []byte
+	ct := r.Header.Get("Content-Type")
+	if strings.HasPrefix(ct, "multipart/form-data") {
+		if err := r.ParseMultipartForm(bundle.MaxZipUploadBytes); err != nil {
+			writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), "invalid multipart upload: "+err.Error())
+			return
+		}
+		f, _, err := r.FormFile("file")
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), "multipart field 'file' is required")
+			return
+		}
+		defer f.Close()
+		zipBytes, err = io.ReadAll(io.LimitReader(f, bundle.MaxZipUploadBytes+1))
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), "read uploaded zip failed: "+err.Error())
+			return
+		}
+	} else {
+		var err error
+		zipBytes, err = io.ReadAll(io.LimitReader(r.Body, bundle.MaxZipUploadBytes+1))
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), "read zip body failed: "+err.Error())
+			return
+		}
+	}
+	rec, err := h.bundles.UploadZIP(zipBytes, id.SubjectID)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), err.Error())
+		return
+	}
+	if h.audit != nil {
+		h.audit.Record(r.Context(), core.AuditEvent{
+			Timestamp: time.Now().UTC(), TenantID: id.TenantID, APIKeyID: id.APIKeyID,
+			EventType: "package_upload", Outcome: "ok", Metadata: map[string]string{"package": rec.ID + "@" + rec.Version, "digest": rec.PackageDigest},
+		})
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"uploaded": true, "package": rec})
+}
+
+func (h *Handler) handlePackagesApprove(w http.ResponseWriter, r *http.Request, id core.Identity) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+		return
+	}
+	if id.Role != core.RolePlatformAdmin {
+		writeJSONError(w, http.StatusForbidden, "FORBIDDEN", "only platform_admin may approve component packages")
+		return
+	}
+	if h.bundles == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, string(core.CodeServiceUnavailable), "bundle store not configured")
+		return
+	}
+	var req struct {
+		ID      string `json:"id"`
+		Version string `json:"version"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil || req.ID == "" || req.Version == "" {
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), "id and version are required")
+		return
+	}
+	rec, err := h.bundles.Approve(req.ID, req.Version, id.SubjectID)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), err.Error())
+		return
+	}
+	if h.audit != nil {
+		h.audit.Record(r.Context(), core.AuditEvent{
+			Timestamp: time.Now().UTC(), TenantID: id.TenantID, APIKeyID: id.APIKeyID,
+			EventType: "package_approve", Outcome: "ok", Metadata: map[string]string{"package": rec.ID + "@" + rec.Version},
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"approved": true, "package": rec})
+}
+
+func (h *Handler) handlePackagesInstall(w http.ResponseWriter, r *http.Request, id core.Identity) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+		return
+	}
+	if id.Role != core.RolePlatformAdmin {
+		writeJSONError(w, http.StatusForbidden, "FORBIDDEN", "only platform_admin may install component packages")
+		return
+	}
+	if h.bundles == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, string(core.CodeServiceUnavailable), "bundle store not configured")
+		return
+	}
+	var req struct {
+		ID      string `json:"id"`
+		Version string `json:"version"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil || req.ID == "" || req.Version == "" {
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), "id and version are required")
+		return
+	}
+	rec, err := h.bundles.Install(r.Context(), req.ID, req.Version, id.SubjectID)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"installed": true, "package": rec})
+}
+
+func (h *Handler) handlePackagesUninstall(w http.ResponseWriter, r *http.Request, id core.Identity) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+		return
+	}
+	if id.Role != core.RolePlatformAdmin {
+		writeJSONError(w, http.StatusForbidden, "FORBIDDEN", "only platform_admin may uninstall component packages")
+		return
+	}
+	if h.bundles == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, string(core.CodeServiceUnavailable), "bundle store not configured")
+		return
+	}
+	var req struct {
+		ID      string `json:"id"`
+		Version string `json:"version"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil || req.ID == "" || req.Version == "" {
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), "id and version are required")
+		return
+	}
+	err := h.bundles.Uninstall(req.ID, req.Version, h.snapshots.HasPackageReference)
+	if err != nil {
+		writeJSONError(w, http.StatusConflict, "PACKAGE_IN_USE", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"uninstalled": true, "id": req.ID, "version": req.Version})
+}
+
+func (h *Handler) handleWorkersList(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+		return
+	}
+	if h.sup == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"workers": []any{}})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"workers": h.sup.Statuses()})
+}
+
+func (h *Handler) handleResourcesList(w http.ResponseWriter, r *http.Request, id core.Identity) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+		return
+	}
+	if h.resources == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"resources": []any{}})
+		return
+	}
+	tf := id.TenantID
+	if id.Role == core.RolePlatformAdmin {
+		tf = strings.TrimSpace(r.URL.Query().Get("tenant_id"))
+	}
+	typeFilter := strings.TrimSpace(r.URL.Query().Get("type"))
+	writeJSON(w, http.StatusOK, map[string]any{"resources": h.resources.List(tf, typeFilter)})
+}
+
+func (h *Handler) handleResourcesUpsert(w http.ResponseWriter, r *http.Request, id core.Identity) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+		return
+	}
+	if h.resources == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, string(core.CodeServiceUnavailable), "resource registry not configured")
+		return
+	}
+	var req resources.ApprovedResource
+	if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), "invalid resource JSON payload")
+		return
+	}
+	if id.Role != core.RolePlatformAdmin {
+		if req.TenantID == "" {
+			req.TenantID = id.TenantID
+		}
+		if req.TenantID != id.TenantID {
+			writeJSONError(w, http.StatusForbidden, "FORBIDDEN", "tenant_admin can only manage own-tenant resources")
+			return
+		}
+	}
+	if err := h.resources.Upsert(req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), err.Error())
+		return
+	}
+	saved, _ := h.resources.Get(req.ID)
+	writeJSON(w, http.StatusOK, map[string]any{"saved": true, "resource": saved})
+}
+
+func (h *Handler) handleResourcesDelete(w http.ResponseWriter, r *http.Request, id core.Identity) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+		return
+	}
+	if h.resources == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, string(core.CodeServiceUnavailable), "resource registry not configured")
+		return
+	}
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil || strings.TrimSpace(req.ID) == "" {
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), "resource id is required")
+		return
+	}
+	if err := h.resources.Delete(id.TenantID, strings.TrimSpace(req.ID), id.Role == core.RolePlatformAdmin); err != nil {
+		writeJSONError(w, http.StatusForbidden, "FORBIDDEN", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": req.ID})
+}
+
+func (h *Handler) handleReplicasList(w http.ResponseWriter, r *http.Request, snap *kernel.Snapshot) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+		return
+	}
+	if h.replicaStore != nil {
+		if list, err := h.replicaStore.ListReplicaStatuses(r.Context()); err == nil {
+			desired, _, _ := h.replicaStore.GetDesiredRevision(r.Context())
+			writeJSON(w, http.StatusOK, map[string]any{"desired": desired, "replicas": list})
+			return
+		}
+	}
+	repID := h.replicaID
+	if repID == "" {
+		repID = "local-standalone"
+	}
+	workerCount := 0
+	if h.sup != nil {
+		workerCount = len(h.sup.Statuses())
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"desired": map[string]any{"version": snap.Version},
+		"replicas": []replica.ReplicaStatus{{
+			ReplicaID: repID, DesiredVersion: snap.Version, ActiveVersion: snap.Version,
+			Ready: true, WorkerCount: workerCount, UpdatedAt: time.Now().UTC(),
+		}},
 	})
 }
 

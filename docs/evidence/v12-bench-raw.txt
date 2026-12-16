@@ -1,0 +1,21 @@
+ENV: go=go1.24.3 os=darwin/arm64 cpus=14 GOMAXPROCS=14
+
+=== PART A: 1KiB JSON Scaling Across Worker Component Counts ===
+workers=00 reqs=1000 conc=32 rps=15557.9 p50=1.636625ms p95=5.007917ms p99=6.347792ms extra_p99=0s errs=0 alloc_per_req=91.2KiB gc=48 go_sys=25.8MiB
+workers=05 reqs=1000 conc=32 rps=3965.1 p50=7.986584ms p95=9.623583ms p99=10.097834ms extra_p99=3.750042ms errs=0 alloc_per_req=215.9KiB gc=101 go_sys=41.8MiB
+workers=10 reqs=1000 conc=32 rps=2259.2 p50=14.130208ms p95=15.6345ms p99=16.366375ms extra_p99=10.018583ms errs=0 alloc_per_req=327.7KiB gc=86 go_sys=41.8MiB
+workers=20 reqs=1000 conc=32 rps=1154.5 p50=27.631083ms p95=29.9865ms p99=31.647959ms extra_p99=25.300167ms errs=0 alloc_per_req=566.3KiB gc=105 go_sys=49.8MiB
+
+=== PART B: Concurrent SSE Streaming (200 Streams x 10 ev/s) ===
+with_workers=false streams=200 events_per_stream=30 elapsed=3.064167792s p50=3.040744916s p99=3.060563375s errs=0 goroutines=609 go_sys=82.8MiB
+with_workers=true streams=200 events_per_stream=30 elapsed=3.049562666s p50=3.028951709s p99=3.048169333s errs=0 goroutines=617 go_sys=99.3MiB
+
+=== PART C: Single-Hop UDS IPC Payload Sweep ===
+payload=metadata_0B iters=100 p50=383.5µs p99=624.709µs alloc_per_req=68.1KiB
+payload=1KiB iters=100 p50=431.625µs p99=784.708µs alloc_per_req=97.6KiB
+payload=10KiB iters=100 p50=765.042µs p99=1.537041ms alloc_per_req=421.4KiB
+payload=100KiB iters=30 p50=4.040041ms p99=4.493208ms alloc_per_req=3894.2KiB
+payload=1MiB iters=30 p50=34.220917ms p99=36.034167ms alloc_per_req=38670.0KiB
+
+=== PART D: Dual-Generation Reload Overhead (v1 <-> v2 under load) ===
+reloads=5 durations=[248.973167ms 12.687375ms 11.189291ms 16.691792ms 12.551583ms] concurrent_reqs=8409 errs=0

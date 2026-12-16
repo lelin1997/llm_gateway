@@ -1,0 +1,16 @@
+id: echo_guard
+version: "1.0.0"
+sdk_protocol: "1"
+entrypoint: bin/echo_guard
+hooks:
+  - OnRequestHeaders
+  - OnRequestReady
+  - OnResponseData
+  - OnResponseEnd
+  - OnRequestComplete
+services:
+  - approved_detector_call
+  - inc_metric
+  - record_audit
+schema: config.schema.json
+description: Multi-hook example Worker with JSON Schema form, detector RPC, and H08/H09 support

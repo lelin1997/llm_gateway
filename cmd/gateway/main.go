@@ -8,11 +8,13 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
 	"llm-gateway/internal/admin"
+	"llm-gateway/internal/bundle"
 	"llm-gateway/internal/components"
 	"llm-gateway/internal/config"
 	"llm-gateway/internal/core"
@@ -21,8 +23,11 @@ import (
 	"llm-gateway/internal/metering"
 	"llm-gateway/internal/provider"
 	"llm-gateway/internal/quota"
+	"llm-gateway/internal/replica"
+	"llm-gateway/internal/resources"
 	"llm-gateway/internal/transport"
 	"llm-gateway/internal/web"
+	"llm-gateway/internal/worker"
 )
 
 func main() {
@@ -33,7 +38,16 @@ func main() {
 	pgDSN := flag.String("pg-dsn", os.Getenv("GATEWAY_PG_DSN"), "Optional PostgreSQL DSN for durable attempt ledger")
 	redisAddr := flag.String("redis-addr", os.Getenv("GATEWAY_REDIS_ADDR"), "Optional Redis address for distributed quota engine")
 	enableMock := flag.Bool("mock-upstream", true, "Run built-in local mock upstream server on 127.0.0.1")
+	bundlesDir := flag.String("bundles-dir", "var/bundles", "Directory for component ZIP packages and extracted Worker binaries")
+	replicaID := flag.String("replica-id", os.Getenv("POD_NAME"), "Unique replica identifier for multi-replica convergence")
 	flag.Parse()
+	if strings.TrimSpace(*replicaID) == "" {
+		host, _ := os.Hostname()
+		if host == "" {
+			host = "node"
+		}
+		*replicaID = host + "-1"
+	}
 
 	var mockURL string
 	if *enableMock {
@@ -139,6 +153,62 @@ func main() {
 		Quota:     quotaSvc,
 		AuxClient: tr,
 	}
+
+	resReg := resources.NewRegistry()
+	_ = resReg.Upsert(resources.ApprovedResource{
+		ID:            "mock-detector-local",
+		Type:          "detector",
+		Name:          "Local Mock Safety Detector",
+		TenantID:      "*",
+		Protocol:      "custom_http",
+		EndpointURL:   "http://127.0.0.1:18080/api/v1/health",
+		CredentialRef: "mock-upstream-key",
+		AllowPrivate:  true,
+		Approved:      true,
+		Enabled:       true,
+	})
+
+	sup, err := worker.NewSupervisor(filepath.Join(*bundlesDir, "sockets"), worker.ServiceDeps{
+		Metrics:   metrics,
+		Audit:     audit,
+		AuxClient: tr,
+		Resources: resReg,
+	})
+	if err != nil {
+		log.Fatalf("init worker supervisor: %v", err)
+	}
+	defer sup.Shutdown()
+
+	bundleStore, err := bundle.NewStore(*bundlesDir, reg, sup)
+	if err != nil {
+		log.Fatalf("init bundle store: %v", err)
+	}
+	if err := bundleStore.RestoreOnStartup(context.Background()); err != nil {
+		log.Printf("WARNING: restore installed component packages: %v", err)
+	}
+
+	var repStore replica.StateStore
+	if *pgDSN != "" {
+		ps, err := replica.NewPGStateStore(context.Background(), *pgDSN)
+		if err != nil {
+			log.Fatalf("init pg replica store: %v", err)
+		}
+		defer ps.Close()
+		repStore = ps
+	} else {
+		repStore = replica.NewMemoryStateStore()
+	}
+	bundleStore.SetArtifactSyncHook(func(ctx context.Context, rec bundle.PackageRecord, rawZip []byte) error {
+		return repStore.PutArtifact(ctx, replica.ArtifactBlob{
+			PackageID:     rec.ID,
+			Version:       rec.Version,
+			PackageDigest: rec.PackageDigest,
+			Status:        string(rec.Status),
+			ZipBytes:      rawZip,
+			ApprovedBy:    rec.ApprovedBy,
+		})
+	})
+
 	mgr, err := kernel.NewSnapshotManager(cfg, reg, deps)
 	if err != nil {
 		log.Fatalf("compile initial snapshot: %v", err)
@@ -161,9 +231,19 @@ func main() {
 	}
 
 	dataHandler := kernel.NewHTTPHandler(engine, reloadFn)
+	rec := replica.NewReconciler(*replicaID, repStore, bundleStore, reg, sup, mgr)
+	if cfgBytes, merr := json.Marshal(cfg); merr == nil {
+		_, _ = repStore.PublishDesiredRevision(context.Background(), cfg.Version, string(cfgBytes), "bootstrap")
+	}
+	_ = rec.ReconcileOnce(context.Background())
+	repCtx, repCancel := context.WithCancel(context.Background())
+	defer repCancel()
+	rec.Start(repCtx, 2*time.Second)
+
 	controlHandler := admin.NewHandler(mgr, reg, deps, metrics, audit, ledger, cfg)
 	controlHandler.SetMode(*mode)
 	controlHandler.SetCredentialStore(creds)
+	controlHandler.SetV12Services(engine, bundleStore, sup, resReg, repStore, rec, *replicaID)
 	webHandler := web.Handler()
 
 	mux := http.NewServeMux()
@@ -172,6 +252,7 @@ func main() {
 		mux.Handle("/", dataHandler)
 	case "control":
 		mux.Handle("/api/v1/", controlHandler)
+		mux.Handle("/readyz", controlHandler)
 		mux.Handle("/metrics", controlHandler)
 		mux.Handle("/ui/", webHandler)
 		mux.Handle("/healthz", dataHandler)
@@ -184,6 +265,7 @@ func main() {
 		})
 	default: // "all"
 		mux.Handle("/api/v1/", controlHandler)
+		mux.Handle("/readyz", controlHandler)
 		mux.Handle("/metrics", controlHandler)
 		mux.Handle("/ui/", webHandler)
 		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {

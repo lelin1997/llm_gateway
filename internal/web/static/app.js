@@ -18,6 +18,10 @@
     versionsData: null,
     tenantsData: null,
     credentials: [],
+    packages: [],
+    workers: [],
+    resources: [],
+    replicas: [],
     attempts: [],
     auditEvents: [],
     cluster: null
@@ -509,6 +513,191 @@
           return customInput.value.trim();
         }
         return sel.value;
+      },
+      setValue: function (nextVal) {
+        syncOptions(nextVal);
+      }
+    };
+  }
+
+  function buildResourceRefField(options) {
+    const opts = options || {};
+    const reqType = opts.resourceType || "";
+    const group = el("div", "form-group");
+    group.appendChild(el("label", "", opts.labelText || "受信外部资源"));
+
+    const row = el("div", "field-row-inline");
+    const sel = el("select");
+    const addBtn = el("button", "btn btn-secondary btn-sm", "+ 新增受信资源");
+    addBtn.type = "button";
+    row.appendChild(sel);
+    row.appendChild(addBtn);
+    group.appendChild(row);
+
+    const customWrap = el("div", "hidden");
+    const customInput = el("input");
+    customInput.type = "text";
+    customInput.placeholder = "输入已批准资源 ID";
+    customWrap.appendChild(customInput);
+    group.appendChild(customWrap);
+
+    function syncOptions(targetValue) {
+      const list = (state.resources || []).filter(function (r) {
+        return !reqType || r.type === reqType;
+      });
+      clearEl(sel);
+
+      const emptyOpt = el("option", "", "不选择 / none");
+      emptyOpt.value = "";
+      sel.appendChild(emptyOpt);
+
+      list.forEach(function (r) {
+        const tag = (r.approved && r.enabled) ? r.protocol : (r.protocol + "·已停用");
+        const o = el("option", "", r.id + " — " + (r.name || r.endpoint_url) + " (" + tag + ")");
+        o.value = r.id;
+        sel.appendChild(o);
+      });
+
+      const customOpt = el("option", "", "手动输入资源 ID...");
+      customOpt.value = "__custom__";
+      sel.appendChild(customOpt);
+
+      const v = String(targetValue || "").trim();
+      if (!v) {
+        sel.value = "";
+        setHidden(customWrap, true);
+      } else if (list.some(function (r) { return r.id === v; })) {
+        sel.value = v;
+        setHidden(customWrap, true);
+      } else {
+        sel.value = "__custom__";
+        customInput.value = v;
+        setHidden(customWrap, false);
+      }
+    }
+
+    sel.addEventListener("change", function () {
+      setHidden(customWrap, sel.value !== "__custom__");
+    });
+
+    const inlineBox = el("div", "inline-cred-box hidden");
+    const rIdIn = el("input");
+    rIdIn.type = "text";
+    rIdIn.placeholder = "资源 ID（如 corp-secretguard-1）";
+    const rNameIn = el("input");
+    rNameIn.type = "text";
+    rNameIn.placeholder = "资源名称（如 QwenGuard 安全模型）";
+    const rProtoSel = el("select");
+    [
+      { v: "custom_http", l: "定制 DLP HTTP 服务 (custom_http)" },
+      { v: "openai_compatible", l: "OpenAI 兼容安全模型 (openai_compatible)" }
+    ].forEach(function (p) {
+      const o = el("option", "", p.l);
+      o.value = p.v;
+      rProtoSel.appendChild(o);
+    });
+    const rEndpointIn = el("input");
+    rEndpointIn.type = "text";
+    rEndpointIn.placeholder = "Endpoint URL（如 http://127.0.0.1:18080/api/v1/health）";
+    const rModelIn = el("input");
+    rModelIn.type = "text";
+    rModelIn.placeholder = "模型名称（如 qwen-guard）";
+    const rModelWrap = el("div", "hidden");
+    rModelWrap.appendChild(rModelIn);
+    rProtoSel.addEventListener("change", function () {
+      setHidden(rModelWrap, rProtoSel.value !== "openai_compatible");
+    });
+    const rPrivLbl = el("label", "checkbox-row");
+    const rPrivCb = el("input");
+    rPrivCb.type = "checkbox";
+    rPrivCb.checked = true;
+    rPrivLbl.appendChild(rPrivCb);
+    rPrivLbl.appendChild(el("span", "", "允许访问私有地址 (allow_private)"));
+
+    const rErr = el("div", "alert alert-danger hidden");
+    const rActs = el("div", "row-actions");
+    const saveResBtn = el("button", "btn btn-primary btn-sm", "审批保存并选中");
+    saveResBtn.type = "button";
+    const cancelResBtn = el("button", "btn btn-secondary btn-sm", "收起");
+    cancelResBtn.type = "button";
+    rActs.appendChild(saveResBtn);
+    rActs.appendChild(cancelResBtn);
+
+    inlineBox.appendChild(el("div", "text-sm muted", "快速注册受信外部资源（类型: " + (reqType || "detector") + "）"));
+    inlineBox.appendChild(rIdIn);
+    inlineBox.appendChild(rNameIn);
+    inlineBox.appendChild(rProtoSel);
+    inlineBox.appendChild(rEndpointIn);
+    inlineBox.appendChild(rModelWrap);
+    inlineBox.appendChild(rPrivLbl);
+    inlineBox.appendChild(rErr);
+    inlineBox.appendChild(rActs);
+    group.appendChild(inlineBox);
+
+    addBtn.addEventListener("click", function () {
+      setHidden(inlineBox, !inlineBox.classList.contains("hidden"));
+      setHidden(rErr, true);
+    });
+    cancelResBtn.addEventListener("click", function () {
+      setHidden(inlineBox, true);
+    });
+
+    saveResBtn.addEventListener("click", async function () {
+      setHidden(rErr, true);
+      const rid = rIdIn.value.trim();
+      const rep = rEndpointIn.value.trim();
+      if (!rid || !rep) {
+        rErr.textContent = "资源 ID 与 Endpoint URL 不能为空。";
+        setHidden(rErr, false);
+        return;
+      }
+      saveResBtn.disabled = true;
+      try {
+        await apiFetch("/api/v1/resources/upsert", {
+          method: "POST",
+          json: {
+            id: rid,
+            type: reqType || "detector",
+            name: rNameIn.value.trim() || rid,
+            tenant_id: isPlatformAdmin() ? "*" : (state.session ? state.session.tenant_id : "*"),
+            protocol: rProtoSel.value,
+            endpoint_url: rep,
+            model: rModelIn.value.trim(),
+            allow_private: Boolean(rPrivCb.checked),
+            approved: true,
+            enabled: true
+          }
+        });
+        const rRes = await apiFetch("/api/v1/resources");
+        state.resources = rRes.resources || [];
+        syncOptions(rid);
+        rIdIn.value = "";
+        rNameIn.value = "";
+        rEndpointIn.value = "";
+        rModelIn.value = "";
+        setHidden(inlineBox, true);
+        showToast("受信资源 " + rid + " 已保存并选中", "success");
+      } catch (err) {
+        rErr.textContent = err.message || String(err);
+        setHidden(rErr, false);
+      } finally {
+        saveResBtn.disabled = false;
+      }
+    });
+
+    syncOptions(opts.initialValue);
+    if (opts.hintText) {
+      group.appendChild(el("p", "field-hint", opts.hintText));
+    }
+
+    return {
+      node: group,
+      getValue: function () {
+        if (sel.value === "__custom__") return customInput.value.trim();
+        return sel.value;
+      },
+      setValue: function (nextVal) {
+        syncOptions(nextVal);
       }
     };
   }
@@ -1266,7 +1455,10 @@
       apiFetch("/api/v1/components"),
       apiFetch("/api/v1/pipelines"),
       apiFetch("/api/v1/credentials"),
-      apiFetch("/api/v1/tenants")
+      apiFetch("/api/v1/tenants"),
+      apiFetch("/api/v1/packages"),
+      apiFetch("/api/v1/workers"),
+      apiFetch("/api/v1/resources")
     ];
     if (isPlatformAdmin()) {
       reqs.push(apiFetch("/api/v1/config/active"));
@@ -1276,9 +1468,12 @@
     state.pipelinesData = results[1];
     state.credentials = results[2].credentials || [];
     state.tenantsData = results[3];
-    if (results[4]) {
-      state.activeConfig = results[4].config;
-      $("snapshot-indicator").textContent = "Snapshot: " + (results[4].version || "-");
+    state.packages = results[4].packages || [];
+    state.workers = results[5].workers || [];
+    state.resources = results[6].resources || [];
+    if (results[7]) {
+      state.activeConfig = results[7].config;
+      $("snapshot-indicator").textContent = "Snapshot: " + (results[7].version || "-");
     }
 
     const activePipelines = (state.activeConfig && state.activeConfig.pipelines) ||
@@ -1289,55 +1484,65 @@
       state.selectedPipelineId = activePipelines[0] ? (activePipelines[0].id || activePipelines[0].pipeline_id) : "";
     }
 
-    setPrimaryCTA("+ 接入新组件", function () {
-      state.subTab.components = "market";
-      renderComponents();
-    }, !isPlatformAdmin());
+    if (state.subTab.components === "packages") {
+      setPrimaryCTA("上传组件包 (.zip)", openUploadPackageDrawer, !isPlatformAdmin());
+    } else {
+      setPrimaryCTA("+ 接入新组件", function () {
+        state.subTab.components = "market";
+        renderComponents();
+      }, !isPlatformAdmin());
+    }
 
     const content = $("page-content");
     clearEl(content);
 
     if (!isPlatformAdmin()) {
-      content.appendChild(el("div", "alert alert-info", "当前为租户管理员只读视图；平台管理员可挂载新组件、修改 Schema 配置、启停或卸载非强制组件。"));
+      content.appendChild(el("div", "alert alert-info", "当前为租户管理员只读视图；平台管理员可上传组件包、审批安装、配置 Schema 参数、启停或卸载组件。"));
     }
 
-    // 顶部控制栏：分段视图切换 + Pipeline 选择 + 搜索
     const topPanel = el("div", "panel");
     const toolbar = el("div", "toolbar");
 
     toolbar.appendChild(buildSegmented([
       { id: "instances", label: "已挂载实例" },
-      { id: "market", label: "组件插件市场" }
+      { id: "packages", label: "组件包与安装 (" + state.packages.length + ")" },
+      { id: "market", label: "组件插件市场" },
+      { id: "workers", label: "Worker 运行态 (" + state.workers.length + ")" }
     ], state.subTab.components, function (next) {
       state.subTab.components = next;
       renderComponents();
     }));
 
     const rightGrp = el("div", "toolbar-group");
-    const pipeSel = el("select", "select-inline");
-    activePipelines.forEach(function (p) {
-      const pid = p.id || p.pipeline_id;
-      const opt = el("option", "", "Pipeline: " + pid);
-      opt.value = pid;
-      pipeSel.appendChild(opt);
-    });
-    pipeSel.value = state.selectedPipelineId;
-    pipeSel.addEventListener("change", function () {
-      state.selectedPipelineId = pipeSel.value;
-      renderComponentsBody();
-    });
+    if (state.subTab.components === "instances" || state.subTab.components === "market") {
+      const pipeSel = el("select", "select-inline");
+      activePipelines.forEach(function (p) {
+        const pid = p.id || p.pipeline_id;
+        const opt = el("option", "", "Pipeline: " + pid);
+        opt.value = pid;
+        pipeSel.appendChild(opt);
+      });
+      pipeSel.value = state.selectedPipelineId;
+      pipeSel.addEventListener("change", function () {
+        state.selectedPipelineId = pipeSel.value;
+        renderComponentsBody();
+      });
+      rightGrp.appendChild(pipeSel);
+    }
 
-    const searchInput = el("input", "search-input");
-    searchInput.type = "text";
-    searchInput.placeholder = state.subTab.components === "instances" ? "搜索实例 ID 或组件类型" : "搜索插件名称、类型或能力说明";
-    searchInput.value = componentSearchQuery;
-    searchInput.addEventListener("input", function () {
-      componentSearchQuery = searchInput.value;
-      renderComponentsBody();
-    });
-
-    rightGrp.appendChild(pipeSel);
-    rightGrp.appendChild(searchInput);
+    if (state.subTab.components !== "workers") {
+      const searchInput = el("input", "search-input");
+      searchInput.type = "text";
+      searchInput.placeholder = state.subTab.components === "packages"
+        ? "搜索包 ID、版本或摘要"
+        : (state.subTab.components === "instances" ? "搜索实例 ID 或组件类型" : "搜索插件名称、类型或能力说明");
+      searchInput.value = componentSearchQuery;
+      searchInput.addEventListener("input", function () {
+        componentSearchQuery = searchInput.value;
+        renderComponentsBody();
+      });
+      rightGrp.appendChild(searchInput);
+    }
 
     if (state.subTab.components === "market") {
       const catSel = el("select", "select-inline");
@@ -1365,6 +1570,10 @@
       clearEl(bodyBox);
       if (state.subTab.components === "instances") {
         renderMountedInstancesView(bodyBox);
+      } else if (state.subTab.components === "packages") {
+        renderPackagesView(bodyBox);
+      } else if (state.subTab.components === "workers") {
+        renderWorkersView(bodyBox);
       } else {
         renderPluginMarketView(bodyBox);
       }
@@ -1513,10 +1722,13 @@
       const head = el("div", "plugin-head");
       const titleBox = el("div");
       titleBox.appendChild(el("h4", "plugin-name", d.type));
-      titleBox.appendChild(el("div", "plugin-type", "v" + (d.version || "1") + " · " + categorizeComponent(d)));
+      const srcLabel = d.source === "worker_zip" ? "Worker ZIP" : "内置";
+      titleBox.appendChild(el("div", "plugin-type", "v" + (d.version || "1") + " · " + categorizeComponent(d) + " · " + srcLabel));
       head.appendChild(titleBox);
       if (mandatoryList.includes(d.type)) {
         head.appendChild(buildStatusTag("强制组件", "mandatory"));
+      } else if (d.source === "worker_zip") {
+        head.appendChild(buildStatusTag("ZIP Worker", "ok"));
       }
       top.appendChild(head);
 
@@ -1530,9 +1742,10 @@
       card.appendChild(top);
 
       const foot = el("div", "plugin-foot");
-      const schemaFields = (d.schema && d.schema.fields) || [];
-      const fieldCount = schemaFields.length;
-      const hasRequired = schemaFields.some(function (f) { return Boolean(f.required); });
+      const jsProps = (d.json_schema && d.json_schema.properties) || {};
+      const fieldCount = Object.keys(jsProps).length || ((d.schema && d.schema.fields && d.schema.fields.length) || 0);
+      const hasRequired = Boolean((d.json_schema && Array.isArray(d.json_schema.required) && d.json_schema.required.length > 0) ||
+        ((d.schema && d.schema.fields) || []).some(function (f) { return Boolean(f.required); }));
       foot.appendChild(el("span", "text-sm muted", "配置项: " + fieldCount + " 个字段" + (hasRequired ? " · 含外部/必填配置" : "")));
 
       const btns = el("div", "row-actions");
@@ -1557,24 +1770,228 @@
     container.appendChild(grid);
   }
 
+  function renderPackagesView(container) {
+    const q = componentSearchQuery.trim().toLowerCase();
+    const list = (state.packages || []).filter(function (p) {
+      if (!q) return true;
+      return [p.id, p.version, p.package_digest, p.status].some(function (v) {
+        return String(v || "").toLowerCase().includes(q);
+      });
+    });
+
+    const panel = el("div", "panel");
+    const header = el("div", "panel-header");
+    const hLeft = el("div");
+    hLeft.appendChild(el("h3", "panel-title", "组件安装包仓库 (.zip)"));
+    hLeft.appendChild(el("p", "panel-desc", "上传预编译 SDK Worker 组件包 -> 平台管理员安全审批 -> UDS 握手安装后进入市场。上传包不会自动执行，且受引用保护不可误删。"));
+    header.appendChild(hLeft);
+    if (isPlatformAdmin()) {
+      const upBtn = el("button", "btn btn-primary btn-sm", "上传组件包 (.zip)");
+      upBtn.type = "button";
+      upBtn.addEventListener("click", openUploadPackageDrawer);
+      header.appendChild(upBtn);
+    }
+    panel.appendChild(header);
+
+    const rows = list.map(function (pkg) {
+      const stTag = pkg.status === "installed"
+        ? buildStatusTag("已安装 (installed)", "ok")
+        : (pkg.status === "approved" ? buildStatusTag("已批准待安装", "warn") : buildStatusTag("待审批 (uploaded)", "neutral"));
+
+      const hooksEl = el("div", "hook-list");
+      ((pkg.manifest && pkg.manifest.hooks) || []).forEach(function (hk) {
+        hooksEl.appendChild(el("span", "hook-chip", hk));
+      });
+
+      const act = el("div", "row-actions");
+      if (isPlatformAdmin()) {
+        if (pkg.status === "uploaded") {
+          const appBtn = el("button", "btn btn-secondary btn-sm", "批准");
+          appBtn.type = "button";
+          appBtn.addEventListener("click", async function () {
+            try {
+              await apiFetch("/api/v1/packages/approve", { method: "POST", json: { id: pkg.id, version: pkg.version } });
+              showToast("组件包 " + pkg.id + "@" + pkg.version + " 已批准", "success");
+              await renderComponents();
+            } catch (err) {
+              showToast("审批失败: " + (err.message || String(err)), "error");
+            }
+          });
+          act.appendChild(appBtn);
+        }
+        if (pkg.status === "approved") {
+          const instBtn = el("button", "btn btn-primary btn-sm", "安装并握手");
+          instBtn.type = "button";
+          instBtn.addEventListener("click", async function () {
+            instBtn.disabled = true;
+            try {
+              await apiFetch("/api/v1/packages/install", { method: "POST", json: { id: pkg.id, version: pkg.version } });
+              showToast("组件包 " + pkg.id + "@" + pkg.version + " 安装并握手验证成功", "success");
+              await renderComponents();
+            } catch (err) {
+              showToast("安装失败: " + (err.message || String(err)), "error");
+            } finally {
+              instBtn.disabled = false;
+            }
+          });
+          act.appendChild(instBtn);
+        }
+        const delBtn = el("button", "btn btn-danger-outline btn-sm", "卸载");
+        delBtn.type = "button";
+        delBtn.addEventListener("click", async function () {
+          const ok = await showConfirm({
+            title: "卸载组件安装包",
+            message: "确定卸载组件包「" + pkg.id + "@" + pkg.version + "」吗？若当前快照或排空中快照仍在引用此包，操作将被安全拒绝。",
+            confirmText: "确认卸载",
+            danger: true
+          });
+          if (!ok) return;
+          try {
+            await apiFetch("/api/v1/packages/uninstall", { method: "POST", json: { id: pkg.id, version: pkg.version } });
+            showToast("组件包 " + pkg.id + "@" + pkg.version + " 已卸载", "success");
+            await renderComponents();
+          } catch (err) {
+            showToast("卸载失败: " + (err.message || String(err)), "error");
+          }
+        });
+        act.appendChild(delBtn);
+      } else {
+        act.appendChild(el("span", "muted text-sm", "只读"));
+      }
+
+      return [
+        el("span", "mono", pkg.id + "@" + pkg.version),
+        stTag,
+        el("span", "mono text-sm", (pkg.manifest && pkg.manifest.platform) || "-"),
+        el("span", "mono text-sm", pkg.package_digest ? pkg.package_digest.slice(0, 12) + "..." : "-"),
+        hooksEl,
+        act
+      ];
+    });
+
+    panel.appendChild(buildTable(
+      ["组件包 @ 版本", "状态", "平台", "SHA-256 摘要", "声明 Hook", "操作"],
+      rows,
+      { emptyText: "尚未上传任何 ZIP 组件包，可点击右上角「上传组件包 (.zip)」导入第三方或自研组件。" }
+    ));
+    container.appendChild(panel);
+  }
+
+  function renderWorkersView(container) {
+    const panel = el("div", "panel");
+    const header = el("div", "panel-header");
+    const hLeft = el("div");
+    hLeft.appendChild(el("h3", "panel-title", "独立 Worker 运行态监控 (UDS IPC)"));
+    hLeft.appendChild(el("p", "panel-desc", "展示由 Gateway Master 监管的本地独立 Worker 子进程 PID、镜像摘要、热代次、活跃实例与异常恢复情况。"));
+    header.appendChild(hLeft);
+    panel.appendChild(header);
+
+    const rows = (state.workers || []).map(function (w) {
+      return [
+        el("span", "mono", w.component_id + "@" + w.version),
+        el("span", "mono num", String(w.pid || 0)),
+        w.healthy ? buildStatusTag(w.state || "ready", "ok") : buildStatusTag(w.state || "degraded", "danger"),
+        el("span", "num", String(w.active_instances || 0)),
+        el("span", "num", String(w.restarts || 0)),
+        el("span", "mono text-sm", w.digest ? w.digest.slice(0, 12) + "..." : "-"),
+        el("span", "text-sm muted", w.last_error || "-")
+      ];
+    });
+
+    panel.appendChild(buildTable(
+      ["Worker 组件 @ 版本", "OS PID", "健康状态", "活跃实例数", "重启次数", "二进制摘要", "最近异常"],
+      rows,
+      { emptyText: "当前活跃 Pipeline 未挂载任何独立 Worker 组件。" }
+    ));
+    container.appendChild(panel);
+  }
+
+  function openUploadPackageDrawer() {
+    openDrawer({
+      title: "上传组件包 (.zip)",
+      subtitle: "符合 compctl 打包规范的独立 Worker 压缩包（含 manifest.yaml、config.schema.json 与 bin/<entrypoint>）",
+      renderBody: function (body) {
+        const fileIn = el("input");
+        fileIn.type = "file";
+        fileIn.accept = ".zip,application/zip";
+        const errBox = el("div", "alert alert-danger hidden");
+        const previewBox = el("div", "alert alert-info hidden");
+
+        body.appendChild(buildFormField("选择 .zip 组件包 *", fileIn, "大小上限 32 MiB，自动执行路径穿越、符号链接、Zip Bomb、平台/协议与 Schema 校验；上传后不会自动运行。"));
+        body.appendChild(previewBox);
+        body.appendChild(errBox);
+
+        body._submitHandler = async function () {
+          setHidden(errBox, true);
+          const f = fileIn.files && fileIn.files[0];
+          if (!f) throw new Error("请先选择要上传的 .zip 文件");
+          const fd = new FormData();
+          fd.append("file", f);
+          const res = await apiFetch("/api/v1/packages/upload", {
+            method: "POST",
+            body: fd
+          });
+          const pkg = res.package || {};
+          showToast("组件包 " + pkg.id + "@" + pkg.version + " 上传校验成功（待审批）", "success");
+          state.subTab.components = "packages";
+          closeDrawer();
+          await renderComponents();
+        };
+      },
+      renderFooter: function (footer) {
+        const cancelBtn = el("button", "btn btn-secondary", "取消");
+        cancelBtn.type = "button";
+        cancelBtn.addEventListener("click", closeDrawer);
+
+        const upBtn = el("button", "btn btn-primary", "上传并校验");
+        upBtn.type = "button";
+        upBtn.addEventListener("click", async function () {
+          const body = $("drawer-body");
+          upBtn.disabled = true;
+          upBtn.textContent = "上传校验中...";
+          try {
+            if (body._submitHandler) await body._submitHandler();
+          } catch (err) {
+            const errBox = body.querySelector(".alert-danger");
+            if (errBox) {
+              errBox.textContent = err.message || String(err);
+              setHidden(errBox, false);
+            }
+          } finally {
+            upBtn.disabled = false;
+            upBtn.textContent = "上传并校验";
+          }
+        });
+        footer.appendChild(cancelBtn);
+        footer.appendChild(upBtn);
+      }
+    });
+  }
+
   function openSchemaDrawer(desc) {
     openDrawer({
-      title: "组件 Schema 规范 · " + desc.type,
-      subtitle: desc.description || "",
+      title: "组件 JSON Schema 规范 · " + desc.type,
+      subtitle: (desc.description || "") + (desc.version ? " (v" + desc.version + ")" : ""),
       renderBody: function (body) {
-        const fields = (desc.schema && desc.schema.fields) || [];
-        const rows = fields.map(function (f) {
-          const defText = f.default !== undefined ? JSON.stringify(f.default) : "-";
-          const limitParts = [];
-          if (f.min !== undefined && f.min !== null) limitParts.push("min=" + f.min);
-          if (f.max !== undefined && f.max !== null) limitParts.push("max=" + f.max);
-          if (f.enum && f.enum.length) limitParts.push("enum=[" + f.enum.join(", ") + "]");
+        const js = desc.json_schema || {};
+        const props = js.properties || {};
+        const reqSet = new Set(Array.isArray(js.required) ? js.required : []);
+        const keys = Object.keys(props);
+        const rows = keys.map(function (name) {
+          const p = props[name] || {};
+          const defText = p.default !== undefined ? JSON.stringify(p.default) : "-";
+          const metaParts = [];
+          if (p.minimum !== undefined) metaParts.push("min=" + p.minimum);
+          if (p.maximum !== undefined) metaParts.push("max=" + p.maximum);
+          if (Array.isArray(p.enum)) metaParts.push("enum=[" + p.enum.join(", ") + "]");
+          if (p["x-resource-type"]) metaParts.push("x-resource-type=" + p["x-resource-type"]);
+          if (p["x-secret-ref"]) metaParts.push("x-secret-ref=true");
           return [
-            el("span", "mono", f.name),
-            el("span", "mono", f.type),
-            f.required ? buildStatusTag("必填", "warn") : el("span", "muted text-sm", "可选"),
+            el("span", "mono", name),
+            el("span", "mono", p.type || "-"),
+            reqSet.has(name) ? buildStatusTag("必填", "warn") : el("span", "muted text-sm", "可选"),
             el("span", "mono", defText),
-            el("span", "text-sm", (f.description || "-") + (limitParts.length ? " (" + limitParts.join(", ") + ")" : ""))
+            el("span", "text-sm", (p.description || p.title || "-") + (metaParts.length ? " (" + metaParts.join(", ") + ")" : ""))
           ];
         });
         body.appendChild(buildTable(["字段名", "类型", "约束", "默认值", "说明"], rows, {
@@ -1584,15 +2001,303 @@
     });
   }
 
+  // ===== 通用 JSON Schema 表单引擎（零组件特判）=====
+  function buildJSONSchemaObjectEditor(schema, initialObj, options) {
+    const opts = options || {};
+    const props = (schema && schema.properties) || {};
+    const reqSet = new Set(Array.isArray(schema && schema.required) ? schema.required : []);
+    const keys = Object.keys(props);
+    const cur = initialObj && typeof initialObj === "object" ? initialObj : {};
+
+    const container = el("div", opts.nested ? "schema-nested" : "");
+    if (opts.title) {
+      container.appendChild(el("div", "schema-nested-title", opts.title));
+    }
+
+    const readers = {};
+    const writers = {};
+    const nodesByKey = {};
+    const valueGetters = {};
+    const changeListeners = [];
+
+    function notifyChange() {
+      changeListeners.forEach(function (fn) { fn(); });
+    }
+
+    keys.forEach(function (name) {
+      const p = props[name] || {};
+      const title = p.title || name;
+      const isReq = reqSet.has(name);
+      const label = title === name ? name : (title + " (" + name + ")");
+      const fullLabel = label + (isReq ? " *" : "");
+      const initial = cur[name] !== undefined ? cur[name] : p.default;
+
+      const hints = [];
+      if (p.description) hints.push(p.description);
+      if (p.minimum !== undefined) hints.push("最小值: " + p.minimum);
+      if (p.maximum !== undefined) hints.push("最大值: " + p.maximum);
+      const hint = hints.join(" · ");
+
+      // 1. x-resource-type -> 受信外部资源目录联动选择
+      if (p["x-resource-type"]) {
+        const resField = buildResourceRefField({
+          labelText: fullLabel,
+          resourceType: p["x-resource-type"],
+          initialValue: initial !== undefined && initial !== null ? String(initial) : "",
+          hintText: hint || "选择受管控的外部资源（密钥与地址统一隔离保管）"
+        });
+        nodesByKey[name] = resField.node;
+        container.appendChild(resField.node);
+        readers[name] = function (out) {
+          const val = resField.getValue();
+          if (isReq && !val) throw new Error("字段 " + title + " 为必填项");
+          if (val !== "" || isReq) out[name] = val;
+        };
+        writers[name] = function (obj) {
+          const v = obj && obj[name] !== undefined ? obj[name] : p.default;
+          resField.setValue(v !== undefined && v !== null ? String(v) : "");
+        };
+        valueGetters[name] = function () { return resField.getValue(); };
+        return;
+      }
+
+      // 2. x-secret-ref -> 加密凭证库联动选择
+      if (p["x-secret-ref"]) {
+        const credField = buildCredentialRefField({
+          labelText: fullLabel,
+          initialValue: initial !== undefined && initial !== null ? String(initial) : "",
+          hintText: hint || "从 AES-256-GCM 凭证库选择（不存储明文默认值）"
+        });
+        nodesByKey[name] = credField.node;
+        container.appendChild(credField.node);
+        readers[name] = function (out) {
+          const val = credField.getValue();
+          if (isReq && !val) throw new Error("字段 " + title + " 为必填项");
+          if (val !== "" || isReq) out[name] = val;
+        };
+        writers[name] = function (obj) {
+          const v = obj && obj[name] !== undefined ? obj[name] : p.default;
+          credField.setValue(v !== undefined && v !== null ? String(v) : "");
+        };
+        valueGetters[name] = function () { return credField.getValue(); };
+        return;
+      }
+
+      // 3. boolean
+      if (p.type === "boolean") {
+        const boxWrap = el("label", "checkbox-row form-group");
+        const cb = el("input");
+        cb.type = "checkbox";
+        cb.checked = Boolean(initial);
+        cb.addEventListener("change", notifyChange);
+        boxWrap.appendChild(cb);
+        boxWrap.appendChild(el("span", "", fullLabel + (p.description ? " — " + p.description : "")));
+        nodesByKey[name] = boxWrap;
+        container.appendChild(boxWrap);
+        readers[name] = function (out) { out[name] = Boolean(cb.checked); };
+        writers[name] = function (obj) {
+          const v = obj && obj[name] !== undefined ? obj[name] : p.default;
+          cb.checked = Boolean(v);
+        };
+        valueGetters[name] = function () { return Boolean(cb.checked); };
+        return;
+      }
+
+      // 4. enum
+      if (Array.isArray(p.enum) && p.enum.length > 0) {
+        const sel = el("select");
+        p.enum.forEach(function (ev) {
+          const opt = el("option", "", String(ev));
+          opt.value = String(ev);
+          sel.appendChild(opt);
+        });
+        if (initial !== undefined && initial !== null) sel.value = String(initial);
+        sel.addEventListener("change", notifyChange);
+        const grp = buildFormField(fullLabel, sel, hint);
+        nodesByKey[name] = grp;
+        container.appendChild(grp);
+        readers[name] = function (out) { out[name] = sel.value; };
+        writers[name] = function (obj) {
+          const v = obj && obj[name] !== undefined ? obj[name] : p.default;
+          if (v !== undefined && v !== null) sel.value = String(v);
+        };
+        valueGetters[name] = function () { return sel.value; };
+        return;
+      }
+
+      // 5. integer / number
+      if (p.type === "integer" || p.type === "number") {
+        const num = el("input");
+        num.type = "number";
+        if (p.type === "number") num.step = "any";
+        if (p.minimum !== undefined) num.min = String(p.minimum);
+        if (p.maximum !== undefined) num.max = String(p.maximum);
+        if (initial !== undefined && initial !== null) num.value = String(initial);
+        const grp = buildFormField(fullLabel, num, hint);
+        nodesByKey[name] = grp;
+        container.appendChild(grp);
+        readers[name] = function (out) {
+          const raw = num.value.trim();
+          if (raw === "") {
+            if (isReq) throw new Error("字段 " + title + " 为必填项");
+            return;
+          }
+          const parsed = p.type === "integer" ? parseInt(raw, 10) : parseFloat(raw);
+          if (Number.isNaN(parsed)) throw new Error("字段 " + title + " 必须为数字");
+          out[name] = parsed;
+        };
+        writers[name] = function (obj) {
+          const v = obj && obj[name] !== undefined ? obj[name] : p.default;
+          num.value = (v !== undefined && v !== null) ? String(v) : "";
+        };
+        valueGetters[name] = function () { return num.value; };
+        return;
+      }
+
+      // 6. array
+      if (p.type === "array") {
+        const itemType = p.items && p.items.type;
+        const ta = el("textarea");
+        ta.rows = 3;
+        if (itemType === "string") {
+          ta.placeholder = "每行一个字符串（或英文逗号分隔）";
+          if (Array.isArray(initial)) ta.value = initial.join("\n");
+        } else {
+          ta.className = "mono";
+          ta.placeholder = "JSON 数组（如 []）";
+          ta.value = Array.isArray(initial) ? JSON.stringify(initial, null, 2) : "[]";
+        }
+        const grp = buildFormField(fullLabel + (itemType === "string" ? " (字符串数组)" : " (JSON 数组)"), ta, hint);
+        nodesByKey[name] = grp;
+        container.appendChild(grp);
+        readers[name] = function (out) {
+          if (itemType === "string") {
+            const items = ta.value.split(/[\n,]/).map(function (s) { return s.trim(); }).filter(Boolean);
+            if (isReq && items.length === 0) throw new Error("字段 " + title + " 至少需要一项");
+            if (items.length > 0 || isReq) out[name] = items;
+          } else {
+            const raw = ta.value.trim() || "[]";
+            const parsed = JSON.parse(raw);
+            if (!Array.isArray(parsed)) throw new Error("字段 " + title + " 必须是 JSON 数组");
+            out[name] = parsed;
+          }
+        };
+        writers[name] = function (obj) {
+          const v = obj && obj[name] !== undefined ? obj[name] : p.default;
+          if (itemType === "string") {
+            ta.value = Array.isArray(v) ? v.join("\n") : "";
+          } else {
+            ta.value = Array.isArray(v) ? JSON.stringify(v, null, 2) : "[]";
+          }
+        };
+        valueGetters[name] = function () { return ta.value; };
+        return;
+      }
+
+      // 7. nested object (recursive schema form when properties defined, else JSON object textarea)
+      if (p.type === "object") {
+        if (p.properties && Object.keys(p.properties).length > 0) {
+          const subEd = buildJSONSchemaObjectEditor(p, initial, { nested: true, title: fullLabel });
+          nodesByKey[name] = subEd.node;
+          container.appendChild(subEd.node);
+          readers[name] = function (out) { out[name] = subEd.read(); };
+          writers[name] = function (obj) { subEd.write(obj ? obj[name] : undefined); };
+          valueGetters[name] = function () { return subEd.read(); };
+        } else {
+          const ta = el("textarea");
+          ta.rows = 4;
+          ta.className = "mono";
+          ta.value = initial !== undefined ? JSON.stringify(initial, null, 2) : "{}";
+          const grp = buildFormField(fullLabel + " (JSON 对象)", ta, hint);
+          nodesByKey[name] = grp;
+          container.appendChild(grp);
+          readers[name] = function (out) {
+            const raw = ta.value.trim() || "{}";
+            const parsed = JSON.parse(raw);
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+              throw new Error("字段 " + title + " 必须是 JSON 对象");
+            }
+            out[name] = parsed;
+          };
+          writers[name] = function (obj) {
+            const v = obj && obj[name] !== undefined ? obj[name] : (p.default || {});
+            ta.value = JSON.stringify(v, null, 2);
+          };
+          valueGetters[name] = function () { return ta.value; };
+        }
+        return;
+      }
+
+      // 8. default string (multiline if prompt/template hint)
+      const isLong = name.includes("prompt") || Boolean(p["x-multiline"]);
+      const inp = el(isLong ? "textarea" : "input");
+      if (!isLong) {
+        inp.type = "text";
+      } else {
+        inp.rows = 3;
+      }
+      if (p.placeholder) inp.placeholder = p.placeholder;
+      if (initial !== undefined && initial !== null) inp.value = String(initial);
+      const grp = buildFormField(fullLabel, inp, hint);
+      nodesByKey[name] = grp;
+      container.appendChild(grp);
+      readers[name] = function (out) {
+        const val = inp.value.trim();
+        if (isReq && !val) throw new Error("字段 " + title + " 为必填项");
+        if (val !== "" || isReq) out[name] = val;
+      };
+      writers[name] = function (obj) {
+        const v = obj && obj[name] !== undefined ? obj[name] : p.default;
+        inp.value = (v !== undefined && v !== null) ? String(v) : "";
+      };
+      valueGetters[name] = function () { return inp.value; };
+    });
+
+    // 通用声明式条件显隐（x-visible-when: { field, equals }）
+    function syncVisibility() {
+      keys.forEach(function (name) {
+        const p = props[name] || {};
+        const vw = p["x-visible-when"];
+        if (vw && vw.field && nodesByKey[name] && valueGetters[vw.field]) {
+          const curVal = String(valueGetters[vw.field]());
+          setHidden(nodesByKey[name], curVal !== String(vw.equals));
+        }
+      });
+    }
+    changeListeners.push(syncVisibility);
+    syncVisibility();
+
+    return {
+      node: container,
+      read: function () {
+        const out = {};
+        keys.forEach(function (k) {
+          if (nodesByKey[k] && nodesByKey[k].classList.contains("hidden")) {
+            return;
+          }
+          if (readers[k]) readers[k](out);
+        });
+        return out;
+      },
+      write: function (obj) {
+        keys.forEach(function (k) {
+          if (writers[k]) writers[k](obj);
+        });
+        syncVisibility();
+      }
+    };
+  }
+
   function openComponentDrawer(mode, defaultPipelineId, desc, existingInst) {
     const isEdit = mode === "edit" && existingInst;
     const pipelines = (state.activeConfig && state.activeConfig.pipelines) || [];
-    const fields = (desc.schema && desc.schema.fields) || [];
+    const schema = desc.json_schema || {};
+    const hasFields = schema.properties && Object.keys(schema.properties).length > 0;
     const currentCfg = (existingInst && existingInst.config) || {};
 
     openDrawer({
       title: isEdit ? ("编辑组件实例 · " + existingInst.id) : ("接入组件 · " + desc.type),
-      subtitle: desc.description || "按组件 Schema 填写参数，提交后将自动校验并热更新生效。",
+      subtitle: (desc.description || "按 JSON Schema 自动生成表单") + (desc.version ? " · v" + desc.version : ""),
       renderBody: function (body) {
         const pipeSel = el("select");
         pipelines.forEach(function (p) {
@@ -1626,174 +2331,59 @@
         body.appendChild(topRow);
         body.appendChild(enabledLabel);
 
-        const fieldReaders = [];
-        const fieldNodes = {};
-        const fieldInputs = {};
-        if (fields.length > 0) {
-          body.appendChild(el("h4", "panel-title", "组件参数配置 (Schema 驱动)"));
-        }
+        let editMode = hasFields ? "form" : "json";
+        const formEditor = buildJSONSchemaObjectEditor(schema, currentCfg, {});
+        const jsonArea = el("textarea", "json-editor-sm");
+        jsonArea.value = JSON.stringify(currentCfg, null, 2);
 
-        fields.forEach(function (f) {
-          const initial = currentCfg[f.name] !== undefined ? currentCfg[f.name] : f.default;
-          const labelSuffix = f.required ? " *" : "";
-          const hintParts = [];
-          if (f.description) hintParts.push(f.description);
-          if (f.min !== undefined && f.min !== null) hintParts.push("最小值: " + f.min);
-          if (f.max !== undefined && f.max !== null) hintParts.push("最大值: " + f.max);
-          const hint = hintParts.join(" · ");
-
-          if (f.name === "credential_ref" && f.type === "string") {
-            const credField = buildCredentialRefField({
-              labelText: "外部凭证引用 (" + f.name + ")" + labelSuffix,
-              initialValue: initial !== undefined && initial !== null ? String(initial) : "",
-              hintText: hint || "从加密凭证库选择或现场新建；仅受信任 Transport 层解密。"
-            });
-            fieldNodes[f.name] = credField.node;
-            body.appendChild(credField.node);
-            fieldReaders.push(function (out) {
-              const val = credField.getValue();
-              if (f.required && !val) throw new Error("字段 " + f.name + " 为必填项");
-              if (val !== "" || f.required) out[f.name] = val;
-            });
-            return;
-          }
-
-          if (f.type === "bool") {
-            const boxWrap = el("label", "checkbox-row");
-            const cb = el("input");
-            cb.type = "checkbox";
-            cb.checked = Boolean(initial);
-            boxWrap.appendChild(cb);
-            boxWrap.appendChild(el("span", "", f.name + labelSuffix + (f.description ? " — " + f.description : "")));
-            fieldNodes[f.name] = boxWrap;
-            fieldInputs[f.name] = cb;
-            body.appendChild(boxWrap);
-            fieldReaders.push(function (out) { out[f.name] = Boolean(cb.checked); });
-            return;
-          }
-
-          if (f.enum && f.enum.length > 0) {
-            const sel = el("select");
-            f.enum.forEach(function (optVal) {
-              const opt = el("option", "", optVal);
-              opt.value = optVal;
-              sel.appendChild(opt);
-            });
-            if (initial !== undefined && initial !== null) sel.value = String(initial);
-            const grp = buildFormField(f.name + labelSuffix, sel, hint);
-            fieldNodes[f.name] = grp;
-            fieldInputs[f.name] = sel;
-            body.appendChild(grp);
-            fieldReaders.push(function (out) { out[f.name] = sel.value; });
-            return;
-          }
-
-          if (f.type === "int" || f.type === "float") {
-            const num = el("input");
-            num.type = "number";
-            if (f.type === "float") num.step = "any";
-            if (f.min !== undefined && f.min !== null) num.min = String(f.min);
-            if (f.max !== undefined && f.max !== null) num.max = String(f.max);
-            if (initial !== undefined && initial !== null) num.value = String(initial);
-            const grp = buildFormField(f.name + labelSuffix, num, hint);
-            fieldNodes[f.name] = grp;
-            fieldInputs[f.name] = num;
-            body.appendChild(grp);
-            fieldReaders.push(function (out) {
-              const raw = num.value.trim();
-              if (raw === "") {
-                if (f.required) throw new Error("字段 " + f.name + " 为必填项");
-                return;
-              }
-              const parsed = f.type === "int" ? parseInt(raw, 10) : parseFloat(raw);
-              if (Number.isNaN(parsed)) throw new Error("字段 " + f.name + " 必须为数字");
-              out[f.name] = parsed;
-            });
-            return;
-          }
-
-          if (f.type === "string_slice") {
-            const ta = el("textarea");
-            ta.rows = 3;
-            ta.placeholder = "每行一个值（或英文逗号分隔）";
-            if (Array.isArray(initial)) ta.value = initial.join("\n");
-            const grp = buildFormField(f.name + labelSuffix + " (字符串列表)", ta, hint);
-            fieldNodes[f.name] = grp;
-            fieldInputs[f.name] = ta;
-            body.appendChild(grp);
-            fieldReaders.push(function (out) {
-              const items = ta.value
-                .split(/[\n,]/)
-                .map(function (s) { return s.trim(); })
-                .filter(Boolean);
-              if (f.required && items.length === 0) throw new Error("字段 " + f.name + " 至少需要一项");
-              if (items.length > 0 || f.required || isEdit) out[f.name] = items;
-            });
-            return;
-          }
-
-          if (f.type === "object") {
-            const ta = el("textarea");
-            ta.rows = 5;
-            ta.className = "mono";
-            ta.value = initial !== undefined ? JSON.stringify(initial, null, 2) : "{}";
-            const grp = buildFormField(f.name + labelSuffix + " (JSON 对象)", ta, hint);
-            fieldNodes[f.name] = grp;
-            fieldInputs[f.name] = ta;
-            body.appendChild(grp);
-            fieldReaders.push(function (out) {
-              const raw = ta.value.trim();
-              if (!raw) {
-                if (f.required) throw new Error("字段 " + f.name + " 为必填项");
-                out[f.name] = {};
-                return;
-              }
+        const headBar = el("div", "panel-header");
+        headBar.appendChild(el("h4", "panel-title", "组件配置参数 (JSON Schema 自动适配)"));
+        const modeBar = el("div");
+        function renderModeToggle() {
+          clearEl(modeBar);
+          modeBar.appendChild(buildSegmented([
+            { id: "form", label: "可视化表单" },
+            { id: "json", label: "高级 JSON" }
+          ], editMode, function (next) {
+            if (next === "json" && editMode === "form") {
               try {
-                out[f.name] = JSON.parse(raw);
+                jsonArea.value = JSON.stringify(formEditor.read(), null, 2);
               } catch (_e) {
-                throw new Error("字段 " + f.name + " JSON 格式无效");
+                jsonArea.value = JSON.stringify(currentCfg, null, 2);
               }
-            });
-            return;
-          }
-
-          const useTextarea = f.name === "system_prompt";
-          const inp = el(useTextarea ? "textarea" : "input");
-          if (!useTextarea) {
-            inp.type = "text";
-          } else {
-            inp.rows = 3;
-          }
-          if (initial !== undefined && initial !== null) inp.value = String(initial);
-          const grp = buildFormField(f.name + labelSuffix, inp, hint);
-          fieldNodes[f.name] = grp;
-          fieldInputs[f.name] = inp;
-          body.appendChild(grp);
-          fieldReaders.push(function (out) {
-            const val = inp.value.trim();
-            if (f.required && !val) throw new Error("字段 " + f.name + " 为必填项");
-            if (val !== "" || f.required) out[f.name] = val;
-          });
-        });
-
-        // secret_guard 协议联动：openai_compatible 模式动态展示外部模型和提示词配置
-        if (desc.type === "secret_guard" && fieldInputs.mode) {
-          const syncSecretGuardMode = function () {
-            const isLLM = fieldInputs.mode.value === "openai_compatible";
-            if (fieldNodes.model) setHidden(fieldNodes.model, !isLLM);
-            if (fieldNodes.system_prompt) setHidden(fieldNodes.system_prompt, !isLLM);
-            if (fieldInputs.model) {
-              fieldInputs.model.placeholder = "例如 qwen-guard、llama-guard-3 或 gpt-4o-mini";
+            } else if (next === "form" && editMode === "json") {
+              try {
+                const parsed = JSON.parse(jsonArea.value || "{}");
+                formEditor.write(parsed);
+              } catch (err) {
+                showToast("JSON 格式有误，无法同步回表单: " + err.message, "warn");
+                return;
+              }
             }
-            if (fieldInputs.endpoint_url) {
-              fieldInputs.endpoint_url.placeholder = isLLM
-                ? "https://api.openai.com/v1/chat/completions（或内部 vLLM / Ollama 地址）"
-                : "https://dlp.internal/v1/inspect";
-            }
-          };
-          fieldInputs.mode.addEventListener("change", syncSecretGuardMode);
-          syncSecretGuardMode();
+            editMode = next;
+            renderModeToggle();
+            setHidden(formWrap, editMode !== "form");
+            setHidden(jsonWrap, editMode !== "json");
+          }));
         }
+        headBar.appendChild(modeBar);
+        body.appendChild(headBar);
+        renderModeToggle();
+
+        const formWrap = el("div");
+        if (!hasFields) {
+          formWrap.appendChild(el("div", "empty-state", "该组件无配置字段，可直接保存挂载。"));
+        } else {
+          formWrap.appendChild(formEditor.node);
+        }
+
+        const jsonWrap = el("div");
+        jsonWrap.appendChild(jsonArea);
+
+        setHidden(formWrap, editMode !== "form");
+        setHidden(jsonWrap, editMode !== "json");
+        body.appendChild(formWrap);
+        body.appendChild(jsonWrap);
 
         const errBox = el("div", "alert alert-danger hidden");
         body.appendChild(errBox);
@@ -1805,10 +2395,13 @@
           if (!pid || !compId) {
             throw new Error("目标 Pipeline 与实例 ID 不能为空");
           }
-          const builtCfg = {};
-          fieldReaders.forEach(function (readFn) {
-            readFn(builtCfg);
-          });
+          let builtCfg = {};
+          if (editMode === "json") {
+            const raw = jsonArea.value.trim() || "{}";
+            builtCfg = JSON.parse(raw);
+          } else {
+            builtCfg = formEditor.read();
+          }
 
           await mutateAndPublishConfig(function (draft) {
             const p = (draft.pipelines || []).find(function (item) { return item.id === pid; });
@@ -1820,16 +2413,25 @@
               if (!target) throw new Error("未找到组件实例: " + compId);
               target.enabled = Boolean(enabledCheck.checked);
               target.config = builtCfg;
+              if (desc.source === "worker_zip" && desc.version) {
+                target.version = desc.version;
+                target.digest = desc.digest;
+              }
             } else {
               if (p.components.some(function (c) { return c.id === compId; })) {
                 throw new Error("实例 ID「" + compId + "」在该 Pipeline 中已存在，请更换。");
               }
-              p.components.push({
+              const newInst = {
                 id: compId,
                 type: desc.type,
                 enabled: Boolean(enabledCheck.checked),
                 config: builtCfg
-              });
+              };
+              if (desc.source === "worker_zip" && desc.version) {
+                newInst.version = desc.version;
+                newInst.digest = desc.digest;
+              }
+              p.components.push(newInst);
             }
           }, isEdit ? ("组件「" + compId + "」配置已更新") : ("组件「" + compId + "」已接入 Pipeline「" + pid + "」"));
 
@@ -2333,17 +2935,21 @@
     const reqs = [
       apiFetch("/api/v1/tenants"),
       apiFetch("/api/v1/pipelines"),
-      apiFetch("/api/v1/credentials")
+      apiFetch("/api/v1/credentials"),
+      apiFetch("/api/v1/resources")
     ];
     const results = await Promise.all(reqs);
     state.tenantsData = results[0];
     state.pipelinesData = results[1];
     state.credentials = results[2].credentials || [];
+    state.resources = results[3].resources || [];
 
     if (state.subTab.tenants === "tenants") {
       setPrimaryCTA("+ 新建租户", function () { openTenantDrawer(null); }, !isPlatformAdmin());
     } else if (state.subTab.tenants === "credentials") {
       setPrimaryCTA("+ 新增外部凭证", function () { openCredentialDrawer(null); }, false);
+    } else if (state.subTab.tenants === "resources") {
+      setPrimaryCTA("+ 新增受信资源", function () { openResourceDrawer(null); }, false);
     } else {
       setPrimaryCTA("+ 创建 API Key", openCreateKeyDrawer, false);
     }
@@ -2356,7 +2962,8 @@
     toolbar.appendChild(buildSegmented([
       { id: "keys", label: "API Keys 管理" },
       { id: "tenants", label: "租户与配额策略" },
-      { id: "credentials", label: "外部服务凭证库" }
+      { id: "credentials", label: "外部服务凭证库" },
+      { id: "resources", label: "受信外部资源" }
     ], state.subTab.tenants, function (next) {
       state.subTab.tenants = next;
       renderTenants();
@@ -2406,6 +3013,8 @@
         renderKeysTable(bodyBox);
       } else if (state.subTab.tenants === "credentials") {
         renderCredentialsTable(bodyBox);
+      } else if (state.subTab.tenants === "resources") {
+        renderResourcesTable(bodyBox);
       } else {
         renderTenantListTable(bodyBox);
       }
@@ -2938,6 +3547,210 @@
       }
     });
   }
+  function renderResourcesTable(container) {
+    const list = state.resources || [];
+    const panel = el("div", "panel");
+    const header = el("div", "panel-header");
+    const hLeft = el("div");
+    hLeft.appendChild(el("h3", "panel-title", "受信外部资源目录 (Detector / Model)"));
+    hLeft.appendChild(el("p", "panel-desc", "供组件 Schema 中的 x-resource-type 字段授权引用（如 SecretGuard 检测服务），仅允许受控 SafeTransport 调用。"));
+    header.appendChild(hLeft);
+    panel.appendChild(header);
+
+    const rows = list.map(function (r) {
+      const act = el("div", "row-actions");
+      const editBtn = el("button", "btn btn-secondary btn-sm", "编辑");
+      editBtn.type = "button";
+      editBtn.addEventListener("click", function () { openResourceDrawer(r); });
+
+      const delBtn = el("button", "btn btn-danger-outline btn-sm", "删除");
+      delBtn.type = "button";
+      delBtn.addEventListener("click", async function () {
+        const ok = await showConfirm({
+          title: "删除受信外部资源",
+          message: "确定删除受信资源「" + r.id + "」吗？删除后引用该资源的 SecretGuard 等安全组件将拒绝放行 (Fail-Closed)。",
+          confirmText: "确认删除",
+          danger: true
+        });
+        if (!ok) return;
+        try {
+          await apiFetch("/api/v1/resources/delete", { method: "POST", json: { id: r.id } });
+          showToast("受信资源 " + r.id + " 已删除", "success");
+          await renderTenants();
+        } catch (err) {
+          showToast("删除失败: " + (err.message || String(err)), "error");
+        }
+      });
+      act.appendChild(editBtn);
+      act.appendChild(delBtn);
+
+      return [
+        el("span", "mono", r.id),
+        buildStatusTag(r.type || "detector", "neutral"),
+        r.name || "-",
+        el("span", "mono", r.tenant_id || "*"),
+        el("span", "mono text-sm", r.protocol + (r.model ? " · " + r.model : "")),
+        (r.approved && r.enabled) ? buildStatusTag("已审批启用", "ok") : buildStatusTag("已停用", "danger"),
+        act
+      ];
+    });
+
+    panel.appendChild(buildTable(
+      ["资源 ID", "类型", "名称", "租户", "协议 / 模型", "状态", "操作"],
+      rows,
+      { emptyText: "暂无受信外部资源，请点击右上角「+ 新增受信资源」添加。" }
+    ));
+    container.appendChild(panel);
+  }
+
+  function openResourceDrawer(existing) {
+    const isEdit = Boolean(existing);
+    openDrawer({
+      title: isEdit ? ("编辑受信资源 · " + existing.id) : "新增受信外部资源",
+      subtitle: "绑定加密凭证并由 Master Kernel 统一执行 SSRF 防护与鉴权",
+      renderBody: function (body) {
+        const idIn = el("input");
+        idIn.type = "text";
+        idIn.value = isEdit ? existing.id : "";
+        idIn.placeholder = "例如 approved-detector-prod";
+        if (isEdit) idIn.readOnly = true;
+
+        const nameIn = el("input");
+        nameIn.type = "text";
+        nameIn.value = isEdit ? (existing.name || "") : "";
+        nameIn.placeholder = "展示名称（如 企业内容合规模型）";
+
+        const typeSel = el("select");
+        ["detector", "external_model", "webhook"].forEach(function (tp) {
+          const o = el("option", "", tp);
+          o.value = tp;
+          typeSel.appendChild(o);
+        });
+        typeSel.value = (existing && existing.type) || "detector";
+
+        const tenantIn = el("input");
+        tenantIn.type = "text";
+        tenantIn.value = isEdit ? (existing.tenant_id || "*") : (isPlatformAdmin() ? "*" : (state.session ? state.session.tenant_id : "*"));
+        if (!isPlatformAdmin()) tenantIn.readOnly = true;
+
+        const protoSel = el("select");
+        ["custom_http", "openai_compatible"].forEach(function (pv) {
+          const o = el("option", "", pv);
+          o.value = pv;
+          protoSel.appendChild(o);
+        });
+        protoSel.value = (existing && existing.protocol) || "custom_http";
+
+        const epIn = el("input");
+        epIn.type = "text";
+        epIn.value = isEdit ? (existing.endpoint_url || "") : "";
+        epIn.placeholder = "https://dlp.internal/v1/inspect 或 https://api.openai.com/v1/chat/completions";
+
+        const modelIn = el("input");
+        modelIn.type = "text";
+        modelIn.value = isEdit ? (existing.model || "") : "";
+        modelIn.placeholder = "qwen-guard / llama-guard-3 / gpt-4o-mini";
+        const modelGrp = buildFormField("模型名称 (openai_compatible 必填)", modelIn);
+
+        const sysPromptIn = el("textarea");
+        sysPromptIn.rows = 3;
+        sysPromptIn.value = isEdit ? (existing.system_prompt || "") : "";
+        const promptGrp = buildFormField("System Prompt（可选）", sysPromptIn);
+
+        function syncProto() {
+          const isOA = protoSel.value === "openai_compatible";
+          setHidden(modelGrp, !isOA);
+          setHidden(promptGrp, !isOA);
+        }
+        protoSel.addEventListener("change", syncProto);
+        syncProto();
+
+        const credField = buildCredentialRefField({
+          labelText: "关联加密凭证引用 (credential_ref)",
+          initialValue: (existing && existing.credential_ref) || ""
+        });
+
+        const privLbl = el("label", "checkbox-row");
+        const privCb = el("input");
+        privCb.type = "checkbox";
+        privCb.checked = existing ? Boolean(existing.allow_private) : true;
+        privLbl.appendChild(privCb);
+        privLbl.appendChild(el("span", "", "允许访问受授权内网端点 (allow_private)"));
+
+        const enLbl = el("label", "checkbox-row");
+        const enCb = el("input");
+        enCb.type = "checkbox";
+        enCb.checked = existing ? Boolean(existing.enabled && existing.approved) : true;
+        enLbl.appendChild(enCb);
+        enLbl.appendChild(el("span", "", "已审批并启用 (approved & enabled)"));
+
+        const errBox = el("div", "alert alert-danger hidden");
+
+        body.appendChild(buildFormField("资源 ID *", idIn));
+        body.appendChild(buildFormField("显示名称", nameIn));
+        body.appendChild(buildFormField("资源类型", typeSel));
+        body.appendChild(buildFormField("作用域租户 (* 表示全平台)", tenantIn));
+        body.appendChild(buildFormField("调用协议", protoSel));
+        body.appendChild(buildFormField("Endpoint URL *", epIn));
+        body.appendChild(modelGrp);
+        body.appendChild(promptGrp);
+        body.appendChild(credField.node);
+        body.appendChild(privLbl);
+        body.appendChild(enLbl);
+        body.appendChild(errBox);
+
+        body._submitHandler = async function () {
+          setHidden(errBox, true);
+          await apiFetch("/api/v1/resources/upsert", {
+            method: "POST",
+            json: {
+              id: idIn.value.trim(),
+              type: typeSel.value,
+              name: nameIn.value.trim() || idIn.value.trim(),
+              tenant_id: tenantIn.value.trim() || "*",
+              protocol: protoSel.value,
+              endpoint_url: epIn.value.trim(),
+              model: modelIn.value.trim(),
+              system_prompt: sysPromptIn.value.trim(),
+              credential_ref: credField.getValue(),
+              allow_private: Boolean(privCb.checked),
+              approved: Boolean(enCb.checked),
+              enabled: Boolean(enCb.checked)
+            }
+          });
+          showToast("受信资源 " + idIn.value.trim() + " 已保存", "success");
+          closeDrawer();
+          await renderTenants();
+        };
+      },
+      renderFooter: function (footer) {
+        const cancelBtn = el("button", "btn btn-secondary", "取消");
+        cancelBtn.type = "button";
+        cancelBtn.addEventListener("click", closeDrawer);
+
+        const saveBtn = el("button", "btn btn-primary", "保存资源");
+        saveBtn.type = "button";
+        saveBtn.addEventListener("click", async function () {
+          const body = $("drawer-body");
+          saveBtn.disabled = true;
+          try {
+            if (body._submitHandler) await body._submitHandler();
+          } catch (err) {
+            const errBox = body.querySelector(".alert-danger");
+            if (errBox) {
+              errBox.textContent = err.message || String(err);
+              setHidden(errBox, false);
+            }
+          } finally {
+            saveBtn.disabled = false;
+          }
+        });
+        footer.appendChild(cancelBtn);
+        footer.appendChild(saveBtn);
+      }
+    });
+  }
+
   let usageStatusFilter = "";
   let usageSearchQuery = "";
 
@@ -3215,14 +4028,16 @@
     });
   }
 
-  // ===== 8. 集群与审计 (Prometheus /metrics 抽屉 + 节点状态) =====
+  // ===== 8. 集群与审计 (Prometheus /metrics 抽屉 + 多副本收敛状态 + 节点状态) =====
   async function renderCluster() {
-    const [cl, auditRes] = await Promise.all([
+    const [cl, auditRes, repRes] = await Promise.all([
       apiFetch("/api/v1/cluster"),
-      apiFetch("/api/v1/audit")
+      apiFetch("/api/v1/audit"),
+      apiFetch("/api/v1/replicas")
     ]);
     state.cluster = cl;
     state.auditEvents = auditRes.events || [];
+    state.replicas = (repRes && repRes.replicas) || [];
     $("snapshot-indicator").textContent = "Snapshot: " + (cl.snapshot_version || "-");
 
     setPrimaryCTA("查看 Prometheus /metrics", openMetricsDrawer);
@@ -3244,6 +4059,30 @@
       kpiGrid.appendChild(card);
     });
     content.appendChild(kpiGrid);
+
+    const repPanel = el("div", "panel");
+    const repHead = el("div", "panel-header");
+    const repLeft = el("div");
+    repLeft.appendChild(el("h3", "panel-title", "多副本状态与版本收敛 (" + state.replicas.length + ")"));
+    repLeft.appendChild(el("p", "panel-desc", "各独立网关副本独立拉取期望快照与已审批组件包并在本地 Reload，不跨节点共享 Worker 进程。"));
+    repHead.appendChild(repLeft);
+    repPanel.appendChild(repHead);
+
+    const repRows = state.replicas.map(function (r) {
+      return [
+        el("span", "mono", r.replica_id || "-"),
+        el("span", "mono", r.desired_version || "-"),
+        el("span", "mono", r.active_version || "-"),
+        r.ready ? buildStatusTag("Ready", "ok") : buildStatusTag("收敛中 / 未就绪", "warn"),
+        el("span", "num", String(r.worker_count || 0)),
+        el("span", "num text-sm", formatTime(r.updated_at)),
+        el("span", "text-sm muted", r.last_error || "-")
+      ];
+    });
+    repPanel.appendChild(buildTable(["Replica ID", "期望版本 (Desired)", "生效版本 (Active)", "就绪门禁", "本地 Worker 数", "最近上报时间", "异常"], repRows, {
+      emptyText: "暂无副本状态记录。"
+    }));
+    content.appendChild(repPanel);
 
     const panel = el("div", "panel");
     const header = el("div", "panel-header");

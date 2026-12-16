@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -33,6 +34,9 @@ type Engine struct {
 	ledger        core.AttemptLedger
 	requireLedger bool
 	reqSeq        atomic.Uint64
+
+	activeMu    sync.Mutex
+	activeByKey map[string]map[string]*RequestContext
 }
 
 func NewEngine(
@@ -43,12 +47,71 @@ func NewEngine(
 	audit core.AuditSink,
 ) *Engine {
 	return &Engine{
-		snapshots: snapshots,
-		providers: providers,
-		transport: tr,
-		metrics:   metrics,
-		audit:     audit,
+		snapshots:   snapshots,
+		providers:   providers,
+		transport:   tr,
+		metrics:     metrics,
+		audit:       audit,
+		activeByKey: make(map[string]map[string]*RequestContext),
 	}
+}
+
+func (e *Engine) trackActive(rctx *RequestContext) {
+	if e == nil || rctx == nil {
+		return
+	}
+	keyID := rctx.Identity().APIKeyID
+	if keyID == "" {
+		return
+	}
+	e.activeMu.Lock()
+	if e.activeByKey == nil {
+		e.activeByKey = make(map[string]map[string]*RequestContext)
+	}
+	m, ok := e.activeByKey[keyID]
+	if !ok {
+		m = make(map[string]*RequestContext)
+		e.activeByKey[keyID] = m
+	}
+	m[rctx.RequestID()] = rctx
+	e.activeMu.Unlock()
+}
+
+func (e *Engine) untrackActive(rctx *RequestContext) {
+	if e == nil || rctx == nil {
+		return
+	}
+	keyID := rctx.Identity().APIKeyID
+	e.activeMu.Lock()
+	if m, ok := e.activeByKey[keyID]; ok {
+		delete(m, rctx.RequestID())
+		if len(m) == 0 {
+			delete(e.activeByKey, keyID)
+		}
+	}
+	e.activeMu.Unlock()
+}
+
+// CancelByAPIKey immediately cancels all inflight requests/streams using a revoked API key.
+func (e *Engine) CancelByAPIKey(keyID, reason string) int {
+	if e == nil || keyID == "" {
+		return 0
+	}
+	e.activeMu.Lock()
+	m := e.activeByKey[keyID]
+	targets := make([]*RequestContext, 0, len(m))
+	for _, rctx := range m {
+		targets = append(targets, rctx)
+	}
+	e.activeMu.Unlock()
+
+	if reason == "" {
+		reason = "api key revoked"
+	}
+	for _, rctx := range targets {
+		rctx.Cancel(reason)
+	}
+	return len(targets)
 }
 
 func (e *Engine) Snapshots() *SnapshotManager {
@@ -103,6 +166,8 @@ func (e *Engine) HandleChatCompletion(ctx context.Context, reqHeaders http.Heade
 	}
 
 	rctx := newRequestContext(ctx, reqID, snap.Version, pipeline.ID, identity, reqHeaders)
+	e.trackActive(rctx)
+	defer e.untrackActive(rctx)
 	// Guarantee H10 OnRequestComplete runs once for every request entering runtime, without skipping handlers on error/panic.
 	defer e.runH10Complete(rctx, pipeline)
 

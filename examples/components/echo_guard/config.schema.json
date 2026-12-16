@@ -1,0 +1,60 @@
+{
+  "type": "object",
+  "properties": {
+    "detector": {
+      "type": "string",
+      "title": "受信外部检测器",
+      "x-resource-type": "detector",
+      "default": "none"
+    },
+    "api_secret_ref": {
+      "type": "string",
+      "title": "可选加密凭证引用",
+      "x-secret-ref": true
+    },
+    "mode": {
+      "type": "string",
+      "title": "校验模式",
+      "enum": ["audit", "strict"],
+      "default": "strict"
+    },
+    "threshold": {
+      "type": "number",
+      "title": "风险阈值",
+      "minimum": 0.0,
+      "maximum": 1.0,
+      "default": 0.8
+    },
+    "tag_header": {
+      "type": "string",
+      "title": "标记请求头",
+      "default": "X-Echo-Guard"
+    },
+    "blocked_tags": {
+      "type": "array",
+      "title": "拦截关键词列表",
+      "items": { "type": "string" },
+      "default": ["ECHO_BLOCK"]
+    },
+    "rules": {
+      "type": "object",
+      "title": "高级规则配置",
+      "properties": {
+        "strict_mode": {
+          "type": "boolean",
+          "title": "严格匹配",
+          "default": true
+        }
+      },
+      "default": { "strict_mode": true }
+    },
+    "sleep_ms": {
+      "type": "integer",
+      "title": "模拟处理延时 (ms)",
+      "minimum": 0,
+      "maximum": 10000,
+      "default": 0
+    }
+  },
+  "additionalProperties": false
+}

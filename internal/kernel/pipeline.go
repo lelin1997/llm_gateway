@@ -17,16 +17,17 @@ import (
 
 // GatewayConfig is the versioned immutable configuration compiled into a Snapshot.
 type GatewayConfig struct {
-	Version             string            `json:"version"`
-	PolicyVersion       string            `json:"policy_version"`
-	MaxBodyBytes        int64             `json:"max_body_bytes"`
-	MaxAttempts         int               `json:"max_attempts"`
-	MandatoryComponents []string          `json:"mandatory_components"`
-	Tenants             []TenantConfig    `json:"tenants"`
-	APIKeys             []APIKeyConfig    `json:"api_keys"`
-	Pipelines           []PipelineConfig  `json:"pipelines"`
-	EntrypointMappings  map[string]string `json:"entrypoint_mappings,omitempty"`
-	ModelMappings       map[string]string `json:"model_mappings,omitempty"`
+	Version             string                             `json:"version"`
+	PolicyVersion       string                             `json:"policy_version"`
+	MaxBodyBytes        int64                              `json:"max_body_bytes"`
+	MaxAttempts         int                                `json:"max_attempts"`
+	MandatoryComponents []string                           `json:"mandatory_components"`
+	Tenants             []TenantConfig                     `json:"tenants"`
+	APIKeys             []APIKeyConfig                     `json:"api_keys"`
+	ComponentInstances  map[string]ComponentInstanceConfig `json:"component_instances,omitempty"`
+	Pipelines           []PipelineConfig                   `json:"pipelines"`
+	EntrypointMappings  map[string]string                  `json:"entrypoint_mappings,omitempty"`
+	ModelMappings       map[string]string                  `json:"model_mappings,omitempty"`
 }
 
 type TenantConfig struct {
@@ -51,14 +52,17 @@ type APIKeyConfig struct {
 }
 
 type PipelineConfig struct {
-	ID         string                    `json:"id"`
-	Components []ComponentInstanceConfig `json:"components"`
-	HookOrder  map[core.HookID][]string  `json:"hook_order,omitempty"`
+	ID            string                    `json:"id"`
+	ComponentRefs []string                  `json:"component_refs,omitempty"`
+	Components    []ComponentInstanceConfig `json:"components"`
+	HookOrder     map[core.HookID][]string  `json:"hook_order,omitempty"`
 }
 
 type ComponentInstanceConfig struct {
 	ID      string         `json:"id"`
 	Type    string         `json:"type"`
+	Version string         `json:"version,omitempty"`
+	Digest  string         `json:"digest,omitempty"`
 	Enabled *bool          `json:"enabled,omitempty"` // default true
 	Config  map[string]any `json:"config,omitempty"`
 }
@@ -169,13 +173,16 @@ type ChainDescription struct {
 }
 
 type ComponentChainDescription struct {
-	ID           string                   `json:"id"`
-	Type         string                   `json:"type"`
-	Version      string                   `json:"version"`
-	Description  string                   `json:"description"`
-	MountedHooks []core.HookID            `json:"mounted_hooks"`
-	Schema       core.ConfigSchema        `json:"schema"`
-	Config       map[string]any           `json:"config"`
+	ID           string            `json:"id"`
+	Type         string            `json:"type"`
+	Version      string            `json:"version"`
+	Digest       string            `json:"digest,omitempty"`
+	Source       string            `json:"source,omitempty"`
+	Description  string            `json:"description"`
+	MountedHooks []core.HookID     `json:"mounted_hooks"`
+	Schema       core.ConfigSchema `json:"schema"`
+	JSONSchema   map[string]any    `json:"json_schema,omitempty"`
+	Config       map[string]any    `json:"config"`
 }
 
 // Snapshot is an atomic immutable runtime configuration bundle pinned per request.
@@ -233,9 +240,12 @@ func (s *Snapshot) DescribeChains() []ChainDescription {
 				ID:           inst.id,
 				Type:         inst.compType,
 				Version:      inst.desc.Version,
+				Digest:       inst.desc.Digest,
+				Source:       inst.desc.Source,
 				Description:  inst.desc.Description,
 				MountedHooks: inst.mountedHooks(),
 				Schema:       inst.desc.Schema,
+				JSONSchema:   inst.desc.JSONSchema,
 				Config:       inst.validatedCfg,
 			})
 		}
@@ -308,7 +318,7 @@ func CompileSnapshot(cfg GatewayConfig, reg *Registry, deps ComponentDeps) (*Sna
 			return nil, fmt.Errorf("duplicate pipeline id %q", pCfg.ID)
 		}
 
-		compiled, instances, err := compilePipeline(pCfg, cfg.MandatoryComponents, reg, deps)
+		compiled, instances, err := compilePipeline(pCfg, cfg.ComponentInstances, cfg.MandatoryComponents, reg, deps)
 		if err != nil {
 			// Stop any already-started or instantiated lifecycle components cleanly on failure.
 			return nil, fmt.Errorf("pipeline %q: %w", pCfg.ID, err)
@@ -339,17 +349,30 @@ func CompileSnapshot(cfg GatewayConfig, reg *Registry, deps ComponentDeps) (*Sna
 	return snap, nil
 }
 
-func compilePipeline(pCfg PipelineConfig, mandatoryTypes []string, reg *Registry, deps ComponentDeps) (*CompiledPipeline, []*mountedInstance, error) {
+func compilePipeline(pCfg PipelineConfig, globalInstances map[string]ComponentInstanceConfig, mandatoryTypes []string, reg *Registry, deps ComponentDeps) (*CompiledPipeline, []*mountedInstance, error) {
 	cp := &CompiledPipeline{
 		ID:         pCfg.ID,
 		Instances:  make(map[string]*mountedInstance),
 		HookChains: make(map[core.HookID][]*mountedInstance, len(core.AllHooks)),
 	}
 
-	orderedInstances := make([]*mountedInstance, 0, len(pCfg.Components))
+	resolved := make([]ComponentInstanceConfig, 0, len(pCfg.ComponentRefs)+len(pCfg.Components))
+	for _, refID := range pCfg.ComponentRefs {
+		instCfg, ok := globalInstances[refID]
+		if !ok {
+			return nil, nil, fmt.Errorf("component_ref %q not found in component_instances", refID)
+		}
+		if instCfg.ID == "" {
+			instCfg.ID = refID
+		}
+		resolved = append(resolved, instCfg)
+	}
+	resolved = append(resolved, pCfg.Components...)
+
+	orderedInstances := make([]*mountedInstance, 0, len(resolved))
 	presentMandatoryTypes := make(map[string]bool)
 
-	for _, instCfg := range pCfg.Components {
+	for _, instCfg := range resolved {
 		if instCfg.ID == "" || instCfg.Type == "" {
 			return nil, nil, fmt.Errorf("component instance requires id and type")
 		}
@@ -363,7 +386,7 @@ func compilePipeline(pCfg PipelineConfig, mandatoryTypes []string, reg *Registry
 			continue
 		}
 
-		comp, validCfg, err := reg.NewInstance(instCfg.ID, instCfg.Type, instCfg.Config, deps)
+		comp, validCfg, err := reg.NewInstanceVersioned(instCfg.ID, instCfg.Type, instCfg.Version, instCfg.Digest, instCfg.Config, deps)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -577,6 +600,44 @@ func (m *SnapshotManager) Reload(ctx context.Context, cfg GatewayConfig, drainTi
 		}(oldSnap)
 	}
 	return nil
+}
+
+// HasPackageReference reports whether this Snapshot pins any instance of (compType, version, digest).
+func (s *Snapshot) HasPackageReference(compType, version, digest string) bool {
+	if s == nil {
+		return false
+	}
+	for _, inst := range s.allInstances {
+		if inst.compType == compType && (version == "" || inst.desc.Version == version) {
+			if digest == "" || inst.desc.Digest == "" || inst.desc.Digest == digest {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// HasPackageReference reports whether the active snapshot or any non-drained retired snapshot still holds a package reference.
+func (m *SnapshotManager) HasPackageReference(compType, version, digest string) bool {
+	if m == nil {
+		return false
+	}
+	if m.Current().HasPackageReference(compType, version, digest) {
+		return true
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, r := range m.retired {
+		select {
+		case <-r.drainedCh:
+			continue
+		default:
+			if r.HasPackageReference(compType, version, digest) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Shutdown stops the active snapshot's lifecycle components after waiting up to drainTimeout.

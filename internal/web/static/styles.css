@@ -1191,6 +1191,28 @@ tbody tr.clickable-row {
   margin-top: 6px;
 }
 
+.schema-nested {
+  background-color: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 12px;
+  margin-bottom: 14px;
+}
+
+.schema-nested-title {
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 10px;
+}
+
+textarea.json-editor-sm {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  min-height: 240px;
+  resize: vertical;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

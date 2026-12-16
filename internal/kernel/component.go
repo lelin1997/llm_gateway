@@ -67,16 +67,29 @@ type registeredType struct {
 	desc    core.ComponentDescriptor
 }
 
-// Registry stores compile-time registered Component factories and descriptors.
+// Registry stores compile-time and dynamically installed Component factories and descriptors.
 type Registry struct {
-	mu    sync.RWMutex
-	types map[string]registeredType
+	mu        sync.RWMutex
+	types     map[string]registeredType
+	versioned map[string]registeredType // key: compType + "@" + version
 }
 
 func NewRegistry() *Registry {
 	return &Registry{
-		types: make(map[string]registeredType),
+		types:     make(map[string]registeredType),
+		versioned: make(map[string]registeredType),
 	}
+}
+
+func enrichDescriptor(compType string, desc core.ComponentDescriptor) core.ComponentDescriptor {
+	desc.Type = compType
+	if len(desc.JSONSchema) == 0 {
+		desc.JSONSchema = core.ConfigSchemaToJSONSchema(desc.Schema)
+	}
+	if desc.Source == "" {
+		desc.Source = "builtin"
+	}
+	return desc
 }
 
 // Register registers a Component type and its static descriptor.
@@ -89,12 +102,63 @@ func (r *Registry) Register(compType string, factory Factory, desc core.Componen
 	if _, exists := r.types[compType]; exists {
 		return fmt.Errorf("component type %q already registered", compType)
 	}
-	desc.Type = compType
-	r.types[compType] = registeredType{
+	desc = enrichDescriptor(compType, desc)
+	rt := registeredType{
 		factory: factory,
 		desc:    desc,
 	}
+	r.types[compType] = rt
+	if desc.Version != "" {
+		r.versioned[compType+"@"+desc.Version] = rt
+	}
 	return nil
+}
+
+// RegisterVersioned registers or updates a versioned Worker component factory (keeping prior versions intact for parallel reload/rollback).
+func (r *Registry) RegisterVersioned(compType, version string, factory Factory, desc core.ComponentDescriptor) error {
+	if compType == "" || version == "" || factory == nil {
+		return fmt.Errorf("component type, version, and factory are required")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if existing, exists := r.types[compType]; exists && existing.desc.Source == "builtin" {
+		return fmt.Errorf("cannot override builtin component %q", compType)
+	}
+	desc.Version = version
+	if desc.Source == "" {
+		desc.Source = "worker_zip"
+	}
+	desc = enrichDescriptor(compType, desc)
+	rt := registeredType{
+		factory: factory,
+		desc:    desc,
+	}
+	r.versioned[compType+"@"+version] = rt
+	r.types[compType] = rt
+	return nil
+}
+
+// UnregisterVersion removes an installed versioned component package from future config compilations.
+func (r *Registry) UnregisterVersion(compType, version string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.versioned, compType+"@"+version)
+	if cur, ok := r.types[compType]; ok && cur.desc.Version == version && cur.desc.Source != "builtin" {
+		delete(r.types, compType)
+		// Fall back to another installed version of compType if present
+		var bestVer string
+		var bestRT registeredType
+		prefix := compType + "@"
+		for k, rt := range r.versioned {
+			if len(k) > len(prefix) && k[:len(prefix)] == prefix && rt.desc.Version > bestVer {
+				bestVer = rt.desc.Version
+				bestRT = rt
+			}
+		}
+		if bestVer != "" {
+			r.types[compType] = bestRT
+		}
+	}
 }
 
 // Descriptor returns the static descriptor for a component type.
@@ -103,6 +167,25 @@ func (r *Registry) Descriptor(compType string) (core.ComponentDescriptor, bool) 
 	defer r.mu.RUnlock()
 	rt, ok := r.types[compType]
 	if !ok {
+		return core.ComponentDescriptor{}, false
+	}
+	return rt.desc, true
+}
+
+// DescriptorVersion returns the descriptor for a specific version of a component type.
+func (r *Registry) DescriptorVersion(compType, version string) (core.ComponentDescriptor, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if version != "" {
+		if rt, ok := r.versioned[compType+"@"+version]; ok {
+			return rt.desc, true
+		}
+	}
+	rt, ok := r.types[compType]
+	if !ok {
+		return core.ComponentDescriptor{}, false
+	}
+	if version != "" && rt.desc.Version != version {
 		return core.ComponentDescriptor{}, false
 	}
 	return rt.desc, true
@@ -122,13 +205,39 @@ func (r *Registry) ListDescriptors() []core.ComponentDescriptor {
 
 // NewInstance validates config against schema, applies defaults, and instantiates the Component.
 func (r *Registry) NewInstance(instanceID, compType string, rawCfg map[string]any, deps ComponentDeps) (Component, map[string]any, error) {
+	return r.NewInstanceVersioned(instanceID, compType, "", "", rawCfg, deps)
+}
+
+// NewInstanceVersioned instantiates a specific (optional) component version and verifies digest when pinned.
+func (r *Registry) NewInstanceVersioned(instanceID, compType, version, digest string, rawCfg map[string]any, deps ComponentDeps) (Component, map[string]any, error) {
 	r.mu.RLock()
-	rt, ok := r.types[compType]
+	var rt registeredType
+	var ok bool
+	if version != "" {
+		rt, ok = r.versioned[compType+"@"+version]
+	} else {
+		rt, ok = r.types[compType]
+	}
 	r.mu.RUnlock()
 	if !ok {
+		if version != "" {
+			return nil, nil, fmt.Errorf("component %q version %q is not installed", compType, version)
+		}
 		return nil, nil, fmt.Errorf("unknown component type %q", compType)
 	}
-	validatedCfg, err := core.ValidateAndApplyDefaults(rt.desc.Schema, rawCfg)
+	if digest != "" && rt.desc.Digest != "" && digest != rt.desc.Digest {
+		return nil, nil, fmt.Errorf("component %q (%s) digest mismatch: config=%s installed=%s", instanceID, compType, digest, rt.desc.Digest)
+	}
+
+	var validatedCfg map[string]any
+	var err error
+	if len(rt.desc.JSONSchema) > 0 && len(rt.desc.Schema.Fields) == 0 {
+		validatedCfg, err = core.ValidateAndApplyJSONSchema(rt.desc.JSONSchema, rawCfg)
+	} else if len(rt.desc.Schema.Fields) > 0 || !rt.desc.Schema.AllowUnknown {
+		validatedCfg, err = core.ValidateAndApplyDefaults(rt.desc.Schema, rawCfg)
+	} else {
+		validatedCfg, err = core.ValidateAndApplyJSONSchema(rt.desc.JSONSchema, rawCfg)
+	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("component %q (%s) config invalid: %w", instanceID, compType, err)
 	}

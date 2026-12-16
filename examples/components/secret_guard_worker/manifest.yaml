@@ -1,0 +1,13 @@
+id: secret_guard_worker
+version: "1.0.0"
+sdk_protocol: "1"
+entrypoint: bin/secret_guard_worker
+hooks:
+  - OnRequestReady
+  - OnUpstreamRequestReady
+services:
+  - approved_detector_call
+  - inc_metric
+  - record_audit
+schema: config.schema.json
+description: Independent Worker SecretGuard using approved detector resources and H02->H11 revision check

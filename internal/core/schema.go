@@ -38,12 +38,16 @@ type ConfigSchema struct {
 
 // ComponentDescriptor is the static + runtime metadata exported for validation and Web UI.
 type ComponentDescriptor struct {
-	Type           string       `json:"type"`
-	Version        string       `json:"version"`
-	Description    string       `json:"description"`
-	Schema         ConfigSchema `json:"schema"`
-	MountedHooks   []HookID     `json:"mounted_hooks"`
-	RequiresBefore []string     `json:"requires_before,omitempty"`
+	Type           string         `json:"type"`
+	Version        string         `json:"version"`
+	Description    string         `json:"description"`
+	Schema         ConfigSchema   `json:"schema"`
+	JSONSchema     map[string]any `json:"json_schema,omitempty"`
+	MountedHooks   []HookID       `json:"mounted_hooks"`
+	RequiresBefore []string       `json:"requires_before,omitempty"`
+	Services       []string       `json:"services,omitempty"`
+	Source         string         `json:"source,omitempty"` // "builtin" | "worker_zip"
+	Digest         string         `json:"digest,omitempty"`
 }
 
 // ValidateAndApplyDefaults validates raw config against schema, applies defaults, and rejects invalid/unknown fields.
