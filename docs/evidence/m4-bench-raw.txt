@@ -1,0 +1,23 @@
+=== LLM Gateway v1.1 Performance Benchmark ===
+GOMAXPROCS=14 CPU=14 OS=darwin/arm64
+
+[Direct Upstream (Baseline 1KiB JSON)]
+  RPS=43418.0 errors=0 P50=0.51ms P95=1.76ms P99=2.90ms Heap=8.82MB Allocs/req=138 Goroutines=98
+[Gateway (0 lightweight components, 1KiB JSON)]
+  RPS=17146.6 errors=0 P50=1.70ms P95=3.23ms P99=7.56ms (P99 overhead=+4.66ms) Heap=15.85MB Allocs/req=540 Goroutines=105
+[Gateway (5 lightweight components, 1KiB JSON)]
+  RPS=18869.9 errors=0 P50=1.58ms P95=2.97ms P99=3.63ms (P99 overhead=+0.73ms) Heap=25.87MB Allocs/req=539 Goroutines=105
+[Gateway (10 lightweight components, 1KiB JSON)]
+  RPS=17912.3 errors=0 P50=1.67ms P95=3.11ms P99=4.50ms (P99 overhead=+1.60ms) Heap=30.88MB Allocs/req=540 Goroutines=105
+[Gateway (20 lightweight components, 1KiB JSON)]
+  RPS=19219.4 errors=0 P50=1.58ms P95=2.89ms P99=4.03ms (P99 overhead=+1.13ms) Heap=41.44MB Allocs/req=540 Goroutines=105
+
+[SSE Concurrency: 200 streams x 10s @ 10 ev/s]
+  completed=200 errors=0 total_events=20000
+  TTFT: P50=11.78ms P95=14.27ms P99=14.74ms
+  Inter-event jitter/latency: P50=0.85ms P95=6.71ms P99=23.54ms
+  Peak HeapAlloc=79.26MB PeakGoroutines=1804
+
+[Isolated Redis Reserve+Settle (n=300)]: P50=0.08ms P95=0.15ms P99=0.26ms
+[Isolated PostgreSQL RecordIntent+Settle (n=200)]: P50=0.22ms P95=0.37ms P99=0.46ms
+[Isolated SecretGuard Local HTTP (n=300)]: P50=0.04ms P95=0.06ms P99=0.07ms

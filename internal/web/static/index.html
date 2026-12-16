@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>LLM Gateway v1.1 · 治理控制台</title>
+  <link rel="stylesheet" href="/ui/styles.css">
+</head>
+<body>
+  <div id="login-view" class="login-shell">
+    <div class="login-card">
+      <div class="brand-row">
+        <span class="brand-badge">v1.1</span>
+        <h1>LLM Gateway 治理控制台</h1>
+      </div>
+      <p class="muted">请使用平台管理员（<code>platform_admin</code>）或租户管理员（<code>tenant_admin</code>）API Key 登录。会话通过 <code>HttpOnly</code> Cookie 与 CSRF Token 保护。</p>
+      <form id="login-form" class="login-form">
+        <label for="api-key-input">管理员 API Key</label>
+        <input id="api-key-input" type="password" autocomplete="off" placeholder="例如：gw-admin-key" required>
+        <button type="submit" class="btn btn-primary">安全登录</button>
+      </form>
+      <div id="login-error" class="alert alert-error hidden"></div>
+    </div>
+  </div>
+
+  <div id="app-shell" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <div class="logo-title">LLM Gateway</div>
+        <div id="sidebar-version" class="version-pill">v1.1</div>
+      </div>
+      <nav id="nav-tabs" class="nav-list">
+        <button type="button" class="nav-item active" data-page="overview">1. 总览</button>
+        <button type="button" class="nav-item" data-page="models">2. 模型与渠道</button>
+        <button type="button" class="nav-item" data-page="components">3. 组件</button>
+        <button type="button" class="nav-item" data-page="pipelines">4. Pipeline</button>
+        <button type="button" class="nav-item" data-page="tenants">5. 用户与租户</button>
+        <button type="button" class="nav-item" data-page="usage">6. 用量与成本</button>
+        <button type="button" class="nav-item" data-page="traces">7. 请求追踪</button>
+        <button type="button" class="nav-item" data-page="cluster">8. 集群与审计</button>
+      </nav>
+      <div class="sidebar-footer">
+        <div id="session-info" class="session-meta"></div>
+        <button id="logout-btn" type="button" class="btn btn-secondary btn-sm">退出登录</button>
+      </div>
+    </aside>
+
+    <main class="main-area">
+      <header class="topbar">
+        <h2 id="page-title">总览</h2>
+        <div class="topbar-actions">
+          <button id="refresh-btn" type="button" class="btn btn-secondary btn-sm">刷新数据</button>
+        </div>
+      </header>
+      <div id="banner" class="alert hidden"></div>
+      <section id="page-content" class="page-content"></section>
+    </main>
+  </div>
+
+  <div id="modal-overlay" class="modal-overlay hidden">
+    <div class="modal-card">
+      <h3 id="modal-title">确认操作</h3>
+      <p id="modal-body" class="muted"></p>
+      <div class="modal-actions">
+        <button id="modal-cancel" type="button" class="btn btn-secondary btn-sm">取消</button>
+        <button id="modal-confirm" type="button" class="btn btn-danger btn-sm">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/ui/app.js"></script>
+</body>
+</html>

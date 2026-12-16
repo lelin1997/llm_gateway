@@ -1,0 +1,66 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llm-gateway-control
+  namespace: llm-gateway
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: llm-gateway-control
+  template:
+    metadata:
+      labels:
+        app: llm-gateway-control
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: gateway-control
+          image: llm-gateway:v1.1
+          args:
+            - "-addr=0.0.0.0:8080"
+            - "-config=/etc/llmgw/gateway.yaml"
+            - "-mode=control"
+            - "-mock-upstream=false"
+          ports:
+            - containerPort: 8080
+          envFrom:
+            - secretRef:
+                name: llm-gateway-secrets
+          volumeMounts:
+            - name: config
+              mountPath: /etc/llmgw
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: 8080
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: config
+          configMap:
+            name: llm-gateway-config

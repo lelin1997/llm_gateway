@@ -1,0 +1,148 @@
+package web_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+
+	"llm-gateway/internal/admin"
+	"llm-gateway/internal/components"
+	"llm-gateway/internal/core"
+	"llm-gateway/internal/kernel"
+	"llm-gateway/internal/web"
+)
+
+func TestWebSecurityHeadersAndStaticAudit(t *testing.T) {
+	h := web.Handler()
+	req := httptest.NewRequest(http.MethodGet, "/ui/", nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 for /ui/, got %d", w.Code)
+	}
+	csp := w.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "default-src 'self'") || strings.Contains(csp, "unsafe-inline") || strings.Contains(csp, "unsafe-eval") {
+		t.Fatalf("unexpected or unsafe CSP: %q", csp)
+	}
+	if w.Header().Get("X-Frame-Options") != "DENY" || w.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("missing security headers: %v", w.Header())
+	}
+
+	// Verify app.js contains ZERO forbidden XSS/Storage/Dialog patterns
+	jsBytes, err := os.ReadFile("static/app.js")
+	if err != nil {
+		t.Fatalf("read app.js: %v", err)
+	}
+	js := string(jsBytes)
+	forbidden := []string{
+		"innerHTML", "outerHTML", "insertAdjacentHTML", "document.write",
+		"localStorage", "sessionStorage", "alert(", "confirm(", "prompt(",
+	}
+	for _, pat := range forbidden {
+		if strings.Contains(js, pat) {
+			t.Fatalf("forbidden insecure pattern %q found in app.js", pat)
+		}
+	}
+}
+
+func TestWebSessionCookieLoginCSRFAndLogout(t *testing.T) {
+	reg := kernel.NewRegistry()
+	_ = components.RegisterAll(reg)
+	metrics := core.NewInMemoryMetrics()
+	audit := core.NewInMemoryAudit()
+	deps := kernel.ComponentDeps{Metrics: metrics, Audit: audit}
+
+	cfg := kernel.GatewayConfig{
+		Version:             "web-v1",
+		MandatoryComponents: []string{components.MandatoryGuardType},
+		Tenants:             []kernel.TenantConfig{{ID: "t1", DefaultPipelineID: "p1", AllowedPipelines: []string{"p1"}, AllowedModels: []string{"*"}, AllowedChannels: []string{"*"}}},
+		APIKeys: []kernel.APIKeyConfig{
+			{ID: "k-adm", TenantID: "t1", SubjectID: "adm", Role: core.RolePlatformAdmin, KeySHA256: kernel.HashAPIKey("adm-key")},
+			{ID: "k-cal", TenantID: "t1", SubjectID: "cal", Role: core.RoleCaller, KeySHA256: kernel.HashAPIKey("cal-key")},
+		},
+		Pipelines: []kernel.PipelineConfig{{
+			ID:         "p1",
+			Components: []kernel.ComponentInstanceConfig{{ID: "guard-1", Type: components.MandatoryGuardType}},
+		}},
+	}
+	mgr, err := kernel.NewSnapshotManager(cfg, reg, deps)
+	if err != nil {
+		t.Fatalf("NewSnapshotManager: %v", err)
+	}
+	adm := admin.NewHandler(mgr, reg, deps, metrics, audit, nil, cfg)
+
+	// 1. Caller role rejected on login
+	reqBad := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"api_key":"cal-key"}`))
+	wBad := httptest.NewRecorder()
+	adm.ServeHTTP(wBad, reqBad)
+	if wBad.Code != http.StatusForbidden {
+		t.Fatalf("expected caller login 403, got %d", wBad.Code)
+	}
+
+	// 2. Admin login returns HttpOnly + SameSite=Strict cookie & CSRF token
+	reqLogin := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"api_key":"adm-key"}`))
+	wLogin := httptest.NewRecorder()
+	adm.ServeHTTP(wLogin, reqLogin)
+	if wLogin.Code != http.StatusOK {
+		t.Fatalf("expected admin login 200, got %d body=%s", wLogin.Code, wLogin.Body.String())
+	}
+	cookies := wLogin.Result().Cookies()
+	var sessCookie *http.Cookie
+	for _, c := range cookies {
+		if c.Name == "llmgw_session" {
+			sessCookie = c
+		}
+	}
+	if sessCookie == nil || !sessCookie.HttpOnly || sessCookie.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("expected HttpOnly SameSite=Strict session cookie, got %+v", sessCookie)
+	}
+	var loginResp map[string]any
+	_ = json.Unmarshal(wLogin.Body.Bytes(), &loginResp)
+	csrfToken, _ := loginResp["csrf_token"].(string)
+	if csrfToken == "" {
+		t.Fatalf("missing csrf_token in login response")
+	}
+
+	// 3. State-changing POST with cookie WITHOUT X-CSRF-Token MUST fail with 403!
+	cfgBytes, _ := json.Marshal(cfg)
+	reqNoCSRF := httptest.NewRequest(http.MethodPost, "/api/v1/config/validate", bytes.NewReader(cfgBytes))
+	reqNoCSRF.AddCookie(sessCookie)
+	wNoCSRF := httptest.NewRecorder()
+	adm.ServeHTTP(wNoCSRF, reqNoCSRF)
+	if wNoCSRF.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when CSRF header missing, got %d", wNoCSRF.Code)
+	}
+
+	// 4. With valid X-CSRF-Token -> 200 OK
+	reqCSRF := httptest.NewRequest(http.MethodPost, "/api/v1/config/validate", bytes.NewReader(cfgBytes))
+	reqCSRF.AddCookie(sessCookie)
+	reqCSRF.Header.Set("X-CSRF-Token", csrfToken)
+	wCSRF := httptest.NewRecorder()
+	adm.ServeHTTP(wCSRF, reqCSRF)
+	if wCSRF.Code != http.StatusOK {
+		t.Fatalf("expected 200 with valid CSRF token, got %d body=%s", wCSRF.Code, wCSRF.Body.String())
+	}
+
+	// 5. Logout invalidates session immediately
+	reqOut := httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", nil)
+	reqOut.AddCookie(sessCookie)
+	reqOut.Header.Set("X-CSRF-Token", csrfToken)
+	wOut := httptest.NewRecorder()
+	adm.ServeHTTP(wOut, reqOut)
+	if wOut.Code != http.StatusOK {
+		t.Fatalf("expected 200 on logout, got %d", wOut.Code)
+	}
+
+	reqAfter := httptest.NewRequest(http.MethodGet, "/api/v1/overview", nil)
+	reqAfter.AddCookie(sessCookie)
+	wAfter := httptest.NewRecorder()
+	adm.ServeHTTP(wAfter, reqAfter)
+	if wAfter.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after logout, got %d", wAfter.Code)
+	}
+}

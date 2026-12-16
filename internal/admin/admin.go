@@ -1,6 +1,9 @@
 package admin
 
 import (
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,12 +17,21 @@ import (
 	"llm-gateway/internal/kernel"
 )
 
+const sessionCookieName = "llmgw_session"
+
 // ConfigVersion stores an immutable configuration snapshot version for audit and rollback.
 type ConfigVersion struct {
 	Version     string               `json:"version"`
 	PublishedAt time.Time            `json:"published_at"`
 	PublishedBy string               `json:"published_by"`
 	Config      kernel.GatewayConfig `json:"config"`
+}
+
+type adminSession struct {
+	ID        string
+	CSRFToken string
+	Identity  core.Identity
+	ExpiresAt time.Time
 }
 
 // Handler implements the authenticated, RBAC-enforced, rate-limited Control Plane / Management API.
@@ -31,10 +43,14 @@ type Handler struct {
 	audit     *core.InMemoryAudit
 	ledger    core.AttemptLedger
 
+	mode      string
+	startedAt time.Time
+
 	mu         sync.Mutex
 	history    []ConfigVersion
 	activeCfg  kernel.GatewayConfig
 	rateWindow map[string]*rateBucket
+	sessions   map[string]*adminSession
 }
 
 type rateBucket struct {
@@ -59,8 +75,11 @@ func NewHandler(
 		metrics:    metrics,
 		audit:      audit,
 		ledger:     ledger,
+		mode:       "all",
+		startedAt:  time.Now().UTC(),
 		activeCfg:  initialCfg,
 		rateWindow: make(map[string]*rateBucket),
+		sessions:   make(map[string]*adminSession),
 		history: []ConfigVersion{
 			{
 				Version:     initialCfg.Version,
@@ -72,11 +91,19 @@ func NewHandler(
 	}
 }
 
+// SetMode records the node operating mode ("all", "control", "data") for cluster inspection.
+func (h *Handler) SetMode(mode string) {
+	if mode != "" {
+		h.mode = mode
+	}
+}
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'")
+	w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
 	w.Header().Set("Content-Type", "application/json")
 
 	// Public health probe (no sensitive data)
@@ -93,14 +120,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Prometheus metrics endpoint (requires authenticated admin/tenant_admin or internal scrape key)
+	// Web Session Login (exchanges admin API key for HttpOnly cookie + CSRF token)
+	if r.URL.Path == "/api/v1/auth/login" {
+		h.handleAuthLogin(w, r)
+		return
+	}
+
+	// Prometheus metrics endpoint (requires authenticated admin/tenant_admin)
 	if r.URL.Path == "/metrics" {
 		if r.Method != http.MethodGet {
 			writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
 			return
 		}
-		snap := h.snapshots.Current()
-		id, authErr := kernel.BindIdentity(r.Header, snap)
+		id, _, _, authErr := h.authenticateRequest(r)
 		if authErr != nil {
 			writeJSONError(w, http.StatusUnauthorized, string(authErr.Code), authErr.Message)
 			return
@@ -117,9 +149,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// All /api/v1/* endpoints require authentication, rate limiting, and RBAC.
-	snap := h.snapshots.Current()
-	id, authErr := kernel.BindIdentity(r.Header, snap)
+	// All remaining /api/v1/* endpoints require authentication, CSRF (when cookie-authed), rate limit, and RBAC.
+	id, sess, viaCookie, authErr := h.authenticateRequest(r)
 	if authErr != nil {
 		writeJSONError(w, http.StatusUnauthorized, string(authErr.Code), authErr.Message)
 		return
@@ -132,14 +163,30 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "FORBIDDEN", "management API requires admin role")
 		return
 	}
+	if viaCookie && isStateChangingMethod(r.Method) {
+		csrfHeader := strings.TrimSpace(r.Header.Get("X-CSRF-Token"))
+		if sess == nil || len(csrfHeader) == 0 || subtle.ConstantTimeCompare([]byte(csrfHeader), []byte(sess.CSRFToken)) != 1 {
+			writeJSONError(w, http.StatusForbidden, "CSRF_FAILED", "missing or invalid X-CSRF-Token")
+			return
+		}
+	}
 
+	snap := h.snapshots.Current()
 	switch r.URL.Path {
+	case "/api/v1/auth/logout":
+		h.handleAuthLogout(w, r, sess)
+	case "/api/v1/auth/me":
+		h.handleAuthMe(w, r, id, sess)
 	case "/api/v1/overview":
 		h.handleOverview(w, r, id, snap)
+	case "/api/v1/models":
+		h.handleModels(w, r, id, snap)
 	case "/api/v1/components":
 		h.handleComponents(w, r)
 	case "/api/v1/pipelines":
 		h.handlePipelines(w, r, id, snap)
+	case "/api/v1/config/active":
+		h.handleConfigActive(w, r, id)
 	case "/api/v1/config/validate":
 		h.handleConfigValidate(w, r, id)
 	case "/api/v1/config/publish":
@@ -148,6 +195,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.handleConfigRollback(w, r, id)
 	case "/api/v1/config/versions":
 		h.handleConfigVersions(w, r, id)
+	case "/api/v1/tenants":
+		h.handleTenants(w, r, id)
 	case "/api/v1/keys/revoke":
 		h.handleKeyRevoke(w, r, id)
 	case "/api/v1/usage/attempts":
@@ -156,9 +205,150 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.handleUsageAttempts(w, r, id, string(core.AttemptStatusPendingReconcile))
 	case "/api/v1/audit":
 		h.handleAudit(w, r, id)
+	case "/api/v1/cluster":
+		h.handleCluster(w, r, id, snap)
 	default:
 		writeJSONError(w, http.StatusNotFound, "NOT_FOUND", "endpoint not found")
 	}
+}
+
+func (h *Handler) authenticateRequest(r *http.Request) (core.Identity, *adminSession, bool, *core.GatewayError) {
+	snap := h.snapshots.Current()
+	if r.Header.Get("Authorization") != "" || r.Header.Get("X-Api-Key") != "" {
+		id, err := kernel.BindIdentity(r.Header, snap)
+		return id, nil, false, err
+	}
+	cookie, err := r.Cookie(sessionCookieName)
+	if err != nil || strings.TrimSpace(cookie.Value) == "" {
+		return core.Identity{}, nil, false, core.NewError(core.CodeAuthFailed, core.SourceKernel, "missing credentials", false)
+	}
+
+	h.mu.Lock()
+	sess, ok := h.sessions[cookie.Value]
+	if ok && time.Now().UTC().After(sess.ExpiresAt) {
+		delete(h.sessions, cookie.Value)
+		ok = false
+		sess = nil
+	}
+	h.mu.Unlock()
+	if !ok || sess == nil {
+		return core.Identity{}, nil, true, core.NewError(core.CodeAuthFailed, core.SourceKernel, "session invalid or expired", false)
+	}
+	// Verify API key backing this session has not been revoked in active snapshot.
+	for _, k := range snap.KeysBySHA256 {
+		if k.ID == sess.Identity.APIKeyID && k.Revoked {
+			h.mu.Lock()
+			delete(h.sessions, cookie.Value)
+			h.mu.Unlock()
+			return core.Identity{}, nil, true, core.NewError(core.CodeAuthFailed, core.SourceKernel, "API key revoked", false)
+		}
+	}
+	return sess.Identity.Clone(), sess, true, nil
+}
+
+func (h *Handler) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+		return
+	}
+	var req struct {
+		APIKey string `json:"api_key"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8*1024)).Decode(&req); err != nil || strings.TrimSpace(req.APIKey) == "" {
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), "api_key is required")
+		return
+	}
+	hdr := http.Header{"Authorization": []string{"Bearer " + strings.TrimSpace(req.APIKey)}}
+	snap := h.snapshots.Current()
+	id, authErr := kernel.BindIdentity(hdr, snap)
+	if authErr != nil {
+		writeJSONError(w, http.StatusUnauthorized, string(authErr.Code), authErr.Message)
+		return
+	}
+	if id.Role != core.RolePlatformAdmin && id.Role != core.RoleTenantAdmin {
+		writeJSONError(w, http.StatusForbidden, "FORBIDDEN", "management console requires admin role")
+		return
+	}
+
+	sid, err := randomHexToken(32)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, string(core.CodeInternalError), "failed creating session")
+		return
+	}
+	csrf, err := randomHexToken(24)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, string(core.CodeInternalError), "failed creating csrf token")
+		return
+	}
+	sess := &adminSession{
+		ID:        sid,
+		CSRFToken: csrf,
+		Identity:  id.Clone(),
+		ExpiresAt: time.Now().UTC().Add(1 * time.Hour),
+	}
+
+	h.mu.Lock()
+	h.sessions[sid] = sess
+	h.mu.Unlock()
+
+	isSecure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	// TODO(security): enforce Secure=true and __Host- cookie prefix behind TLS termination in production.
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    sid,
+		Path:     "/",
+		MaxAge:   3600,
+		HttpOnly: true,
+		Secure:   isSecure,
+		SameSite: http.SameSiteStrictMode,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"authenticated": true,
+		"csrf_token":    csrf,
+		"role":          id.Role,
+		"tenant_id":     id.TenantID,
+		"subject_id":    id.SubjectID,
+	})
+}
+
+func (h *Handler) handleAuthLogout(w http.ResponseWriter, r *http.Request, sess *adminSession) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+		return
+	}
+	if sess != nil {
+		h.mu.Lock()
+		delete(h.sessions, sess.ID)
+		h.mu.Unlock()
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"logged_out": true})
+}
+
+func (h *Handler) handleAuthMe(w http.ResponseWriter, r *http.Request, id core.Identity, sess *adminSession) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+		return
+	}
+	csrf := ""
+	if sess != nil {
+		csrf = sess.CSRFToken
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"authenticated": true,
+		"csrf_token":    csrf,
+		"role":          id.Role,
+		"tenant_id":     id.TenantID,
+		"subject_id":    id.SubjectID,
+		"api_key_id":    id.APIKeyID,
+	})
 }
 
 func (h *Handler) allowRate(keyID string) bool {
@@ -199,15 +389,76 @@ func (h *Handler) handleOverview(w http.ResponseWriter, r *http.Request, id core
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"snapshot_version":   snap.Version,
-		"policy_version":     snap.PolicyVersion,
-		"compiled_at":        snap.CompiledAt,
-		"pipeline_count":     len(snap.Pipelines),
-		"total_attempts":     totalAttempts,
-		"pending_reconcile":  pendingCount,
-		"role":               id.Role,
-		"tenant_scope":       id.TenantID,
+		"snapshot_version":  snap.Version,
+		"policy_version":    snap.PolicyVersion,
+		"compiled_at":       snap.CompiledAt,
+		"pipeline_count":    len(snap.Pipelines),
+		"total_attempts":    totalAttempts,
+		"pending_reconcile": pendingCount,
+		"role":              id.Role,
+		"tenant_scope":      id.TenantID,
 	})
+}
+
+func (h *Handler) handleModels(w http.ResponseWriter, r *http.Request, id core.Identity, snap *kernel.Snapshot) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+		return
+	}
+	type modelEntry struct {
+		PipelineID   string `json:"pipeline_id"`
+		RouterID     string `json:"router_id"`
+		Strategy     string `json:"strategy"`
+		LogicalModel string `json:"logical_model"`
+		TargetModel  string `json:"target_model"`
+		Channel      string `json:"channel"`
+		Provider     string `json:"provider"`
+		EndpointURL  string `json:"endpoint_url"`
+	}
+	var items []modelEntry
+	for _, ch := range snap.DescribeChains() {
+		if id.Role != core.RolePlatformAdmin && !id.AllowsPipeline(ch.PipelineID) {
+			continue
+		}
+		for _, comp := range ch.Components {
+			if comp.Type == "router_basic" {
+				m, _ := comp.Config["model"].(string)
+				c, _ := comp.Config["channel"].(string)
+				p, _ := comp.Config["provider"].(string)
+				ep, _ := comp.Config["endpoint_url"].(string)
+				if id.Role != core.RolePlatformAdmin && (!id.AllowsModel(m) || !id.AllowsChannel(c)) {
+					continue
+				}
+				items = append(items, modelEntry{
+					PipelineID: ch.PipelineID, RouterID: comp.ID, Strategy: "basic",
+					LogicalModel: m, TargetModel: m, Channel: c, Provider: p, EndpointURL: ep,
+				})
+			}
+			if comp.Type == "router_catalog" {
+				strat, _ := comp.Config["strategy"].(string)
+				rawRoutes, _ := comp.Config["routes"].(map[string]any)
+				for lm, listRaw := range rawRoutes {
+					b, _ := json.Marshal(listRaw)
+					var cands []map[string]any
+					_ = json.Unmarshal(b, &cands)
+					for _, cand := range cands {
+						m, _ := cand["model"].(string)
+						c, _ := cand["channel"].(string)
+						p, _ := cand["provider"].(string)
+						ep, _ := cand["endpoint_url"].(string)
+						if id.Role != core.RolePlatformAdmin && (!id.AllowsModel(m) || !id.AllowsChannel(c)) {
+							continue
+						}
+						items = append(items, modelEntry{
+							PipelineID: ch.PipelineID, RouterID: comp.ID, Strategy: strat,
+							LogicalModel: lm, TargetModel: m, Channel: c, Provider: p, EndpointURL: ep,
+						})
+					}
+				}
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"models": items})
 }
 
 func (h *Handler) handleComponents(w http.ResponseWriter, r *http.Request) {
@@ -238,6 +489,24 @@ func (h *Handler) handlePipelines(w http.ResponseWriter, r *http.Request, id cor
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version": snap.Version,
 		"chains":  chains,
+	})
+}
+
+func (h *Handler) handleConfigActive(w http.ResponseWriter, r *http.Request, id core.Identity) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+		return
+	}
+	if id.Role != core.RolePlatformAdmin {
+		writeJSONError(w, http.StatusForbidden, "FORBIDDEN", "platform_admin role required")
+		return
+	}
+	h.mu.Lock()
+	cfg := h.activeCfg
+	h.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"version": cfg.Version,
+		"config":  cfg,
 	})
 }
 
@@ -374,6 +643,49 @@ func (h *Handler) handleConfigVersions(w http.ResponseWriter, r *http.Request, i
 	})
 }
 
+func (h *Handler) handleTenants(w http.ResponseWriter, r *http.Request, id core.Identity) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+		return
+	}
+	h.mu.Lock()
+	cfg := h.activeCfg
+	h.mu.Unlock()
+
+	var tenants []kernel.TenantConfig
+	for _, t := range cfg.Tenants {
+		if id.Role != core.RolePlatformAdmin && t.ID != id.TenantID {
+			continue
+		}
+		tenants = append(tenants, t)
+	}
+	type maskedKey struct {
+		ID              string    `json:"id"`
+		TenantID        string    `json:"tenant_id"`
+		SubjectID       string    `json:"subject_id"`
+		Role            core.Role `json:"role"`
+		Revoked         bool      `json:"revoked"`
+		KeyDigestPrefix string    `json:"key_digest_prefix"`
+	}
+	var keys []maskedKey
+	for _, k := range cfg.APIKeys {
+		if id.Role != core.RolePlatformAdmin && k.TenantID != id.TenantID {
+			continue
+		}
+		prefix := k.KeySHA256
+		if len(prefix) > 8 {
+			prefix = prefix[:8] + "..."
+		}
+		keys = append(keys, maskedKey{
+			ID: k.ID, TenantID: k.TenantID, SubjectID: k.SubjectID, Role: k.Role, Revoked: k.Revoked, KeyDigestPrefix: prefix,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"tenants":  tenants,
+		"api_keys": keys,
+	})
+}
+
 func (h *Handler) handleKeyRevoke(w http.ResponseWriter, r *http.Request, id core.Identity) {
 	if r.Method != http.MethodPost {
 		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
@@ -425,6 +737,12 @@ func (h *Handler) handleKeyRevoke(w http.ResponseWriter, r *http.Request, id cor
 		PublishedBy: id.SubjectID,
 		Config:      cfgCopy,
 	})
+	// Immediately invalidate any web sessions belonging to the revoked API key.
+	for sid, sess := range h.sessions {
+		if sess.Identity.APIKeyID == req.KeyID {
+			delete(h.sessions, sid)
+		}
+	}
 	h.mu.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -486,12 +804,48 @@ func (h *Handler) handleAudit(w http.ResponseWriter, r *http.Request, id core.Id
 	})
 }
 
+func (h *Handler) handleCluster(w http.ResponseWriter, r *http.Request, id core.Identity, snap *kernel.Snapshot) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+		return
+	}
+	h.mu.Lock()
+	verCount := len(h.history)
+	h.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"mode":             h.mode,
+		"snapshot_version": snap.Version,
+		"policy_version":   snap.PolicyVersion,
+		"compiled_at":      snap.CompiledAt,
+		"uptime_seconds":   int(time.Since(h.startedAt).Seconds()),
+		"pipeline_count":   len(snap.Pipelines),
+		"version_count":    verCount,
+		"role":             id.Role,
+	})
+}
+
 func decodeBoundedConfig(r io.Reader) (kernel.GatewayConfig, error) {
 	raw, err := io.ReadAll(io.LimitReader(r, 2<<20))
 	if err != nil {
 		return kernel.GatewayConfig{}, err
 	}
 	return config.ParseGatewayConfig(raw)
+}
+
+func isStateChangingMethod(m string) bool {
+	switch m {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	}
+	return false
+}
+
+func randomHexToken(numBytes int) (string, error) {
+	b := make([]byte, numBytes)
+	if _, err := io.ReadFull(rand.Reader, b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
