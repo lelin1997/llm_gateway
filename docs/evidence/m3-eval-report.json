@@ -1,0 +1,660 @@
+{
+  "suite_name": "auto_model_rule_baseline",
+  "generated_at": "2026-12-16T06:18:40.977362Z",
+  "total": 10,
+  "passed": 10,
+  "failed": 0,
+  "pass_rate": 1,
+  "results": [
+    {
+      "id": "eval-01-simple",
+      "category": "simple",
+      "passed": true,
+      "status": 200,
+      "selected_model": "gpt-4o-mini",
+      "latency_ms": 3.322,
+      "hook_trace": [
+        {
+          "hook": "H02",
+          "instance_id": "auto-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H02",
+          "instance_id": "guard-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H03",
+          "instance_id": "router-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H03",
+          "instance_id": "rl-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H11",
+          "instance_id": "guard-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H08",
+          "instance_id": "guard-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H09",
+          "instance_id": "guard-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H06",
+          "instance_id": "router-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H06",
+          "instance_id": "cm-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H10",
+          "instance_id": "cm-1",
+          "action": "Continue"
+        }
+      ]
+    },
+    {
+      "id": "eval-02-simple-2",
+      "category": "simple",
+      "passed": true,
+      "status": 200,
+      "selected_model": "gpt-4o-mini",
+      "latency_ms": 0.843,
+      "hook_trace": [
+        {
+          "hook": "H02",
+          "instance_id": "auto-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H02",
+          "instance_id": "guard-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H03",
+          "instance_id": "router-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H03",
+          "instance_id": "rl-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H11",
+          "instance_id": "guard-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H08",
+          "instance_id": "guard-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H09",
+          "instance_id": "guard-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H06",
+          "instance_id": "router-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H06",
+          "instance_id": "cm-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H10",
+          "instance_id": "cm-1",
+          "action": "Continue"
+        }
+      ]
+    },
+    {
+      "id": "eval-03-code-go",
+      "category": "code",
+      "passed": true,
+      "status": 200,
+      "selected_model": "claude-3-5-sonnet",
+      "latency_ms": 0.785,
+      "hook_trace": [
+        {
+          "hook": "H02",
+          "instance_id": "auto-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H02",
+          "instance_id": "guard-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H03",
+          "instance_id": "router-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H03",
+          "instance_id": "rl-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H11",
+          "instance_id": "guard-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H08",
+          "instance_id": "guard-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H09",
+          "instance_id": "guard-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H06",
+          "instance_id": "router-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H06",
+          "instance_id": "cm-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H10",
+          "instance_id": "cm-1",
+          "action": "Continue"
+        }
+      ]
+    },
+    {
+      "id": "eval-04-code-sql",
+      "category": "code",
+      "passed": true,
+      "status": 200,
+      "selected_model": "claude-3-5-sonnet",
+      "latency_ms": 0.71,
+      "hook_trace": [
+        {
+          "hook": "H02",
+          "instance_id": "auto-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H02",
+          "instance_id": "guard-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H03",
+          "instance_id": "router-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H03",
+          "instance_id": "rl-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H11",
+          "instance_id": "guard-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H08",
+          "instance_id": "guard-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H09",
+          "instance_id": "guard-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H06",
+          "instance_id": "router-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H06",
+          "instance_id": "cm-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H10",
+          "instance_id": "cm-1",
+          "action": "Continue"
+        }
+      ]
+    },
+    {
+      "id": "eval-05-long-ctx-unavail-fallback",
+      "category": "long_context+unavailable",
+      "passed": true,
+      "status": 200,
+      "selected_model": "claude-3-5-sonnet",
+      "latency_ms": 0.783,
+      "hook_trace": [
+        {
+          "hook": "H02",
+          "instance_id": "auto-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H02",
+          "instance_id": "guard-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H03",
+          "instance_id": "router-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H03",
+          "instance_id": "rl-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H11",
+          "instance_id": "guard-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H08",
+          "instance_id": "guard-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H09",
+          "instance_id": "guard-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H06",
+          "instance_id": "router-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H06",
+          "instance_id": "cm-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H10",
+          "instance_id": "cm-1",
+          "action": "Continue"
+        }
+      ]
+    },
+    {
+      "id": "eval-06-tool",
+      "category": "tool",
+      "passed": true,
+      "status": 200,
+      "selected_model": "gpt-4o",
+      "latency_ms": 0.889,
+      "hook_trace": [
+        {
+          "hook": "H02",
+          "instance_id": "auto-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H02",
+          "instance_id": "guard-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H03",
+          "instance_id": "router-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H03",
+          "instance_id": "rl-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H11",
+          "instance_id": "guard-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H08",
+          "instance_id": "guard-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H09",
+          "instance_id": "guard-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H06",
+          "instance_id": "router-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H06",
+          "instance_id": "cm-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H10",
+          "instance_id": "cm-1",
+          "action": "Continue"
+        }
+      ]
+    },
+    {
+      "id": "eval-07-structured",
+      "category": "structured",
+      "passed": true,
+      "status": 200,
+      "selected_model": "gpt-4o",
+      "latency_ms": 0.888,
+      "hook_trace": [
+        {
+          "hook": "H02",
+          "instance_id": "auto-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H02",
+          "instance_id": "guard-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H03",
+          "instance_id": "router-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H03",
+          "instance_id": "rl-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H11",
+          "instance_id": "guard-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H08",
+          "instance_id": "guard-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H09",
+          "instance_id": "guard-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H06",
+          "instance_id": "router-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H06",
+          "instance_id": "cm-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H10",
+          "instance_id": "cm-1",
+          "action": "Continue"
+        }
+      ]
+    },
+    {
+      "id": "eval-08-restricted-code-fallback",
+      "category": "permission_fallback",
+      "passed": true,
+      "status": 200,
+      "selected_model": "gpt-4o-mini",
+      "latency_ms": 0.815,
+      "hook_trace": [
+        {
+          "hook": "H02",
+          "instance_id": "auto-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H02",
+          "instance_id": "guard-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H03",
+          "instance_id": "router-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H03",
+          "instance_id": "rl-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H11",
+          "instance_id": "guard-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H08",
+          "instance_id": "guard-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H09",
+          "instance_id": "guard-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H06",
+          "instance_id": "router-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H06",
+          "instance_id": "cm-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H10",
+          "instance_id": "cm-1",
+          "action": "Continue"
+        }
+      ]
+    },
+    {
+      "id": "eval-09-restricted-tool-fallback",
+      "category": "permission_fallback",
+      "passed": true,
+      "status": 200,
+      "selected_model": "gpt-4o-mini",
+      "latency_ms": 1.1,
+      "hook_trace": [
+        {
+          "hook": "H02",
+          "instance_id": "auto-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H02",
+          "instance_id": "guard-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H03",
+          "instance_id": "router-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H03",
+          "instance_id": "rl-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H11",
+          "instance_id": "guard-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H08",
+          "instance_id": "guard-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H09",
+          "instance_id": "guard-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H06",
+          "instance_id": "router-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H06",
+          "instance_id": "cm-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H10",
+          "instance_id": "cm-1",
+          "action": "Continue"
+        }
+      ]
+    },
+    {
+      "id": "eval-10-explicit-non-auto",
+      "category": "explicit",
+      "passed": true,
+      "status": 200,
+      "selected_model": "gpt-4o",
+      "latency_ms": 0.79,
+      "hook_trace": [
+        {
+          "hook": "H02",
+          "instance_id": "auto-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H02",
+          "instance_id": "guard-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H03",
+          "instance_id": "router-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H03",
+          "instance_id": "rl-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H11",
+          "instance_id": "guard-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H08",
+          "instance_id": "guard-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H09",
+          "instance_id": "guard-1",
+          "action": "Continue"
+        },
+        {
+          "hook": "H06",
+          "instance_id": "router-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H06",
+          "instance_id": "cm-1",
+          "action": "Continue",
+          "attempt_index": 1
+        },
+        {
+          "hook": "H10",
+          "instance_id": "cm-1",
+          "action": "Continue"
+        }
+      ]
+    }
+  ]
+}

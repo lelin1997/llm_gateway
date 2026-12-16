@@ -182,11 +182,12 @@ func (e *Engine) HandleChatCompletion(ctx context.Context, reqHeaders http.Heade
 
 		actx := newAttemptContext(rctx, attempt)
 		done, committed, retrySuggested, attemptErr := e.executeSingleAttempt(rctx, actx, pipeline, snap, sink)
-		if done {
-			return rctx
-		}
 		if attemptErr != nil {
 			lastErr = attemptErr
+			rctx.setFinalError(attemptErr)
+		}
+		if done {
+			return rctx
 		}
 
 		// Post-commit failures CANNOT transparently retry.

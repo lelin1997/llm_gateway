@@ -31,5 +31,20 @@ func RegisterAll(reg *kernel.Registry) error {
 	if err := reg.Register(RequestCostPredictorType, NewRequestCostPredictor, RequestCostPredictorDescriptor()); err != nil {
 		return err
 	}
+	if err := reg.Register(SecretGuardType, NewSecretGuard, SecretGuardDescriptor()); err != nil {
+		return err
+	}
+	if err := reg.Register(AutoModelType, NewAutoModel, AutoModelDescriptor()); err != nil {
+		return err
+	}
+	if err := reg.Register(TaskInterruptType, NewTaskInterrupt, TaskInterruptDescriptor()); err != nil {
+		return err
+	}
+	if err := reg.Register(CacheMetricsType, NewCacheMetrics, CacheMetricsDescriptor()); err != nil {
+		return err
+	}
+	if err := reg.Register(TrafficCanaryType, NewTrafficCanary, TrafficCanaryDescriptor()); err != nil {
+		return err
+	}
 	return nil
 }

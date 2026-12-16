@@ -323,6 +323,9 @@ func (p *OpenAIProvider) ParseStream(ctx context.Context, r io.Reader, onEvent f
 				}
 				return nil
 			}
+			if ctx.Err() != nil {
+				return core.NewError(core.CodeRequestCanceled, core.SourceClient, "stream canceled", false).WithCause(ctx.Err())
+			}
 			return core.NewError(core.CodeUpstreamError, core.SourceUpstream, "error reading OpenAI SSE stream", true).WithCause(err)
 		}
 

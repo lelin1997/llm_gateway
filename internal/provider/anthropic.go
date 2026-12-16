@@ -403,6 +403,9 @@ func (p *AnthropicProvider) ParseStream(ctx context.Context, r io.Reader, onEven
 				}
 				return nil
 			}
+			if ctx.Err() != nil {
+				return core.NewError(core.CodeRequestCanceled, core.SourceClient, "stream canceled", false).WithCause(ctx.Err())
+			}
 			return core.NewError(core.CodeUpstreamError, core.SourceUpstream, "error reading Anthropic SSE stream", true).WithCause(err)
 		}
 

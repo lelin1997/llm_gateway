@@ -110,6 +110,46 @@ func (t *SafeTransport) CloseIdleConnections() {
 	}
 }
 
+// Do implements core.AuxiliaryClient for bounded, SSRF-safe auxiliary calls (e.g. SecretGuard).
+func (t *SafeTransport) Do(ctx context.Context, req core.AuxiliaryHTTPRequest) (int, []byte, error) {
+	timeout := req.Timeout
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	actx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	method := req.Method
+	if method == "" {
+		method = http.MethodPost
+	}
+	upReq := &core.UpstreamRequest{
+		Method:  method,
+		URL:     req.URL,
+		Headers: req.Headers.Clone(),
+		Body:    append([]byte(nil), req.Body...),
+		Target: core.Target{
+			EndpointURL:            req.URL,
+			AllowPrivateAuthorized: req.AllowPrivateAuthorized,
+			CredentialRef:          req.CredentialRef,
+		},
+	}
+	sealed, err := t.Seal(upReq)
+	if err != nil {
+		return 0, nil, err
+	}
+	resp, err := t.Dispatch(actx, sealed, upReq)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	body, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if rerr != nil {
+		return resp.StatusCode, nil, rerr
+	}
+	return resp.StatusCode, body, nil
+}
+
 // Seal freezes an approved UpstreamRequest immediately before Dispatch.
 func (t *SafeTransport) Seal(req *core.UpstreamRequest) (*SealedRequest, error) {
 	if req == nil {

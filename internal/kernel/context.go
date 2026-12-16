@@ -189,6 +189,13 @@ func (r *RequestContext) TryMutateSnapshotVersion(_ string) *core.GatewayError {
 	return core.NewError(core.CodeImmutableField, core.SourceKernel, "snapshot version is immutable for active request", false).WithRequestID(r.requestID)
 }
 
+// ContentRevisions returns the current logical and native content revision counters.
+func (r *RequestContext) ContentRevisions() (logicalRev int64, nativeRev int64) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.contentRevision, r.nativeContentRevision
+}
+
 // ApproveContent stamps mandatory guard approval bound to current revisions and policy version.
 func (r *RequestContext) ApproveContent(policyVersion, digest string) {
 	r.mu.Lock()

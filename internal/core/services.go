@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"net/http"
 	"sync"
 	"time"
 )
@@ -128,6 +129,22 @@ type QuotaService interface {
 	Reserve(ctx context.Context, req QuotaReserveRequest) error
 	Settle(ctx context.Context, req QuotaSettleRequest) error
 	ReleaseLease(ctx context.Context, leaseID, tenantID, model string) error
+}
+
+// AuxiliaryHTTPRequest is a bounded, SSRF-controlled outbound request for governance components (e.g. SecretGuard).
+type AuxiliaryHTTPRequest struct {
+	Method                 string
+	URL                    string
+	Headers                http.Header
+	Body                   []byte
+	Timeout                time.Duration
+	CredentialRef          string
+	AllowPrivateAuthorized bool
+}
+
+// AuxiliaryClient executes controlled auxiliary calls via Transport without exposing credentials or ResponseWriter.
+type AuxiliaryClient interface {
+	Do(ctx context.Context, req AuxiliaryHTTPRequest) (statusCode int, body []byte, err error)
 }
 
 // InMemoryCredentialStore is a thread-safe credential store for M0/testing.

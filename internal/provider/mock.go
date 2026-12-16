@@ -301,6 +301,9 @@ func (p *MockProvider) ParseStream(ctx context.Context, r io.Reader, onEvent fun
 				}
 				return nil
 			}
+			if ctx.Err() != nil {
+				return core.NewError(core.CodeRequestCanceled, core.SourceClient, "stream canceled", false).WithCause(ctx.Err())
+			}
 			return core.NewError(core.CodeUpstreamError, core.SourceUpstream, "error reading upstream SSE stream", true).WithCause(err)
 		}
 
