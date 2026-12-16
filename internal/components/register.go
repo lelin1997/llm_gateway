@@ -10,6 +10,9 @@ func RegisterAll(reg *kernel.Registry) error {
 	if err := reg.Register(RouterBasicType, NewRouterBasic, RouterBasicDescriptor()); err != nil {
 		return err
 	}
+	if err := reg.Register(RouterCatalogType, NewRouterCatalog, RouterCatalogDescriptor()); err != nil {
+		return err
+	}
 	if err := reg.Register(ModelRateLimitType, NewModelRateLimit, ModelRateLimitDescriptor()); err != nil {
 		return err
 	}

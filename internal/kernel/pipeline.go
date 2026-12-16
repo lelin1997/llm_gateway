@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -471,11 +472,11 @@ func compilePipeline(pCfg PipelineConfig, mandatoryTypes []string, reg *Registry
 		}
 	}
 
-	// Enforce finite RequiresBefore dependencies.
+	// Enforce finite RequiresBefore dependencies (supports "typeA|typeB" alternatives).
 	for _, inst := range orderedInstances {
-		for _, reqType := range inst.desc.RequiresBefore {
-			if !presentMandatoryTypes[reqType] {
-				return nil, nil, fmt.Errorf("component %q requires %q to be enabled in pipeline", inst.id, reqType)
+		for _, reqExpr := range inst.desc.RequiresBefore {
+			if !anyTypePresent(presentMandatoryTypes, reqExpr) {
+				return nil, nil, fmt.Errorf("component %q requires %q to be enabled in pipeline", inst.id, reqExpr)
 			}
 		}
 	}
@@ -487,9 +488,9 @@ func compilePipeline(pCfg PipelineConfig, mandatoryTypes []string, reg *Registry
 		}
 		seenTypes := make(map[string]bool, len(chain))
 		for _, inst := range chain {
-			for _, reqType := range inst.desc.RequiresBefore {
-				if hookHasType[reqType] && !seenTypes[reqType] {
-					return nil, nil, fmt.Errorf("hook %s: component %q requires %q to execute before it", h, inst.id, reqType)
+			for _, reqExpr := range inst.desc.RequiresBefore {
+				if anyTypePresent(hookHasType, reqExpr) && !anyTypePresent(seenTypes, reqExpr) {
+					return nil, nil, fmt.Errorf("hook %s: component %q requires %q to execute before it", h, inst.id, reqExpr)
 				}
 			}
 			seenTypes[inst.compType] = true
@@ -630,6 +631,15 @@ func stopSnapshotComponents(ctx context.Context, snap *Snapshot) error {
 func HashAPIKey(rawKey string) string {
 	sum := sha256.Sum256([]byte(rawKey))
 	return hex.EncodeToString(sum[:])
+}
+
+func anyTypePresent(m map[string]bool, expr string) bool {
+	for _, alt := range strings.Split(expr, "|") {
+		if m[strings.TrimSpace(alt)] {
+			return true
+		}
+	}
+	return false
 }
 
 func cloneStringMap(in map[string]string) map[string]string {

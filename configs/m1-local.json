@@ -1,0 +1,114 @@
+{
+  "version": "m1-v1",
+  "policy_version": "v1",
+  "max_body_bytes": 1048576,
+  "max_attempts": 2,
+  "mandatory_components": ["mandatory_guard"],
+  "tenants": [
+    {
+      "id": "tenant-demo",
+      "default_pipeline_id": "pipe-default",
+      "allowed_pipelines": ["pipe-default"],
+      "allowed_models": ["gpt-4o-mini", "gpt-mock", "*"],
+      "allowed_channels": ["openai-primary", "openai-fallback"]
+    }
+  ],
+  "api_keys": [
+    {
+      "id": "key-demo",
+      "tenant_id": "tenant-demo",
+      "subject_id": "user-demo",
+      "role": "caller",
+      "key_sha256": "3a9049c62b74d338ebcabad13065aa0a5435e1efdba0176c9c17a5bfa1fac5ff",
+      "revoked": false
+    },
+    {
+      "id": "key-tenant-admin",
+      "tenant_id": "tenant-demo",
+      "subject_id": "tenant-admin-1",
+      "role": "tenant_admin",
+      "key_sha256": "22c46227f1f93d56eec8aea2190fc1b4e57071f31bedd9b9394c5d6ffe84cfd3",
+      "revoked": false
+    },
+    {
+      "id": "key-platform-admin",
+      "tenant_id": "tenant-demo",
+      "subject_id": "platform-admin-1",
+      "role": "platform_admin",
+      "key_sha256": "995ceb032925680fb48e9864df85a9a2ae073823964a43a2795177911af83e1a",
+      "revoked": false
+    }
+  ],
+  "pipelines": [
+    {
+      "id": "pipe-default",
+      "components": [
+        {
+          "id": "guard-1",
+          "type": "mandatory_guard",
+          "config": {
+            "policy_version": "v1",
+            "blocked_patterns": ["BLOCK_ME"]
+          }
+        },
+        {
+          "id": "cost-1",
+          "type": "request_cost_predictor",
+          "config": {
+            "price_per_1k_input_tokens": 0.002,
+            "price_per_1k_output_tokens": 0.006,
+            "max_estimated_cost_usd": 1.0,
+            "default_output_tokens": 256
+          }
+        },
+        {
+          "id": "router-1",
+          "type": "router_catalog",
+          "config": {
+            "strategy": "priority",
+            "cooldown_seconds": 10,
+            "routes": {
+              "gpt-4o-mini": [
+                {
+                  "model": "gpt-4o-mini",
+                  "channel": "openai-primary",
+                  "provider": "openai",
+                  "endpoint_url": "MOCK_UPSTREAM",
+                  "credential_ref": "mock-upstream-key",
+                  "allow_private": true,
+                  "priority": 1,
+                  "weight": 10,
+                  "cost_per_1k_tokens": 0.002
+                }
+              ],
+              "*": [
+                {
+                  "model": "gpt-mock",
+                  "channel": "openai-primary",
+                  "provider": "openai",
+                  "endpoint_url": "MOCK_UPSTREAM",
+                  "credential_ref": "mock-upstream-key",
+                  "allow_private": true,
+                  "priority": 1,
+                  "weight": 10,
+                  "cost_per_1k_tokens": 0.002
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rl-1",
+          "type": "model_ratelimit",
+          "config": {
+            "max_requests": 1000
+          }
+        },
+        {
+          "id": "audit-1",
+          "type": "telemetry_audit"
+        }
+      ]
+    }
+  ]
+}

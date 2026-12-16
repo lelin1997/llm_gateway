@@ -25,12 +25,14 @@ type ResponseWriterSink interface {
 
 // Engine executes the 6-phase, 11-Hook Kernel lifecycle.
 type Engine struct {
-	snapshots *SnapshotManager
-	providers map[string]provider.Provider
-	transport *transport.SafeTransport
-	metrics   core.MetricsSink
-	audit     core.AuditSink
-	reqSeq    atomic.Uint64
+	snapshots     *SnapshotManager
+	providers     map[string]provider.Provider
+	transport     *transport.SafeTransport
+	metrics       core.MetricsSink
+	audit         core.AuditSink
+	ledger        core.AttemptLedger
+	requireLedger bool
+	reqSeq        atomic.Uint64
 }
 
 func NewEngine(
@@ -51,6 +53,12 @@ func NewEngine(
 
 func (e *Engine) Snapshots() *SnapshotManager {
 	return e.snapshots
+}
+
+// SetLedger configures the durable pre-dispatch attempt ledger and whether persistence is mandatory.
+func (e *Engine) SetLedger(ledger core.AttemptLedger, required bool) {
+	e.ledger = ledger
+	e.requireLedger = required
 }
 
 // Close drains active snapshots and closes idle outbound transport connections.
@@ -220,9 +228,37 @@ func (e *Engine) executeSingleAttempt(
 	sink ResponseWriterSink,
 ) (done bool, committed bool, retrySuggested bool, finalErr *core.GatewayError) {
 	reqID := rctx.RequestID()
+	attemptID := fmt.Sprintf("%s:%d", reqID, actx.AttemptIndex())
+	var intentPersisted bool
 
-	// Guarantee H06 OnUpstreamAttemptEnd runs for every started attempt, without skipping handlers.
+	// Guarantee durable settlement (or pending_reconcile) and H06 OnUpstreamAttemptEnd for every started attempt.
 	defer func() {
+		if e.ledger != nil && intentPersisted {
+			u := actx.AttemptUsage()
+			outcome := actx.Outcome()
+			var errCode core.ErrorCode
+			if actx.Error() != nil {
+				errCode = actx.Error().Code
+			}
+			uncertain := false
+			reason := ""
+			if actx.SentToWire() && outcome != core.AttemptSuccess {
+				if outcome == core.AttemptCanceled || errCode == core.CodeUpstreamTimeout || (u.TotalTokens == 0 && errCode == core.CodeUpstreamError) {
+					uncertain = true
+					u.Unknown = true
+					reason = "remote_consumption_unconfirmed"
+				}
+			}
+			_ = e.ledger.SettleAttempt(context.Background(), core.AttemptSettlement{
+				AttemptID: attemptID,
+				Outcome:   outcome,
+				ErrorCode: errCode,
+				Usage:     u,
+				SettledAt: time.Now().UTC(),
+				Uncertain: uncertain,
+				Reason:    reason,
+			})
+		}
 		suggested := e.runH06(actx, pipeline)
 		if suggested {
 			retrySuggested = true
@@ -284,12 +320,40 @@ func (e *Engine) executeSingleAttempt(
 		return false, false, false, gateErr
 	}
 
-	// Seal & Dispatch
+	// Seal request before pre-dispatch persistence & dispatch
 	sealed, sealErr := e.transport.Seal(actx.nativeRequestInternal())
 	if sealErr != nil {
 		gwErr := toGatewayError(sealErr, core.SourceKernel, core.CodeInvalidRequest, reqID)
 		actx.setOutcome(core.AttemptNotSent, gwErr)
 		return false, false, false, gwErr
+	}
+
+	// Mandatory Pre-Dispatch Persistence Gate: must succeed BEFORE any real outbound dispatch.
+	if e.requireLedger && e.ledger == nil {
+		gwErr := core.NewError(core.CodeInternalError, core.SourceKernel, "mandatory pre-dispatch metering ledger unavailable", false).WithRequestID(reqID)
+		actx.setOutcome(core.AttemptNotSent, gwErr)
+		return false, false, false, gwErr
+	}
+	if e.ledger != nil {
+		id := rctx.Identity()
+		intent := core.AttemptIntent{
+			AttemptID:    attemptID,
+			RequestID:    reqID,
+			AttemptIndex: actx.AttemptIndex(),
+			TenantID:     id.TenantID,
+			APIKeyID:     id.APIKeyID,
+			LogicalModel: target.LogicalModel,
+			Model:        target.Model,
+			Channel:      target.Channel,
+			Provider:     target.Provider,
+			CreatedAt:    time.Now().UTC(),
+		}
+		if lerr := e.ledger.RecordIntent(rctx.Context(), intent); lerr != nil {
+			gwErr := core.NewError(core.CodeInternalError, core.SourceKernel, "failed to persist pre-dispatch attempt intent", false).WithRequestID(reqID).WithCause(lerr)
+			actx.setOutcome(core.AttemptNotSent, gwErr)
+			return false, false, false, gwErr
+		}
+		intentPersisted = true
 	}
 
 	actx.markSentToWire()

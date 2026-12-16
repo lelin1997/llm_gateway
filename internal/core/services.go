@@ -41,6 +41,58 @@ type CredentialStore interface {
 	Resolve(ref string) (string, error)
 }
 
+// AttemptStatus tracks the lifecycle state of a durable attempt metering record.
+type AttemptStatus string
+
+const (
+	AttemptStatusPending          AttemptStatus = "pending"
+	AttemptStatusSettled          AttemptStatus = "settled"
+	AttemptStatusPendingReconcile AttemptStatus = "pending_reconcile"
+)
+
+// AttemptIntent is persisted BEFORE any real outbound upstream dispatch.
+type AttemptIntent struct {
+	AttemptID    string    `json:"attempt_id"`
+	RequestID    string    `json:"request_id"`
+	AttemptIndex int       `json:"attempt_index"`
+	TenantID     string    `json:"tenant_id"`
+	APIKeyID     string    `json:"api_key_id"`
+	LogicalModel string    `json:"logical_model"`
+	Model        string    `json:"model"`
+	Channel      string    `json:"channel"`
+	Provider     string    `json:"provider"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+// AttemptSettlement records the outcome and usage of an upstream attempt idempotently.
+type AttemptSettlement struct {
+	AttemptID  string         `json:"attempt_id"`
+	Outcome    AttemptOutcome `json:"outcome"`
+	StatusCode int            `json:"status_code,omitempty"`
+	ErrorCode  ErrorCode      `json:"error_code,omitempty"`
+	Usage      Usage          `json:"usage"`
+	SettledAt  time.Time      `json:"settled_at"`
+	Uncertain  bool           `json:"uncertain,omitempty"`
+	Reason     string         `json:"reason,omitempty"`
+}
+
+// AttemptRecord is the combined durable metering entry for an upstream attempt.
+type AttemptRecord struct {
+	Intent     AttemptIntent      `json:"intent"`
+	Status     AttemptStatus      `json:"status"`
+	Settlement *AttemptSettlement `json:"settlement,omitempty"`
+	UpdatedAt  time.Time          `json:"updated_at"`
+}
+
+// AttemptLedger provides durable pre-dispatch intent persistence and idempotent settlement.
+type AttemptLedger interface {
+	RecordIntent(ctx context.Context, intent AttemptIntent) error
+	SettleAttempt(ctx context.Context, s AttemptSettlement) error
+	MarkPendingReconcile(ctx context.Context, attemptID string, reason string) error
+	ListRecords(ctx context.Context, tenantID string, status string) ([]AttemptRecord, error)
+	RecoverOnStartup(ctx context.Context) (int, error)
+}
+
 // InMemoryCredentialStore is a thread-safe credential store for M0/testing.
 type InMemoryCredentialStore struct {
 	mu    sync.RWMutex

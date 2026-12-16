@@ -23,7 +23,7 @@ func ModelRateLimitDescriptor() core.ComponentDescriptor {
 		Type:           ModelRateLimitType,
 		Version:        "1.0.0",
 		Description:    "Per-model request rate limiter failing closed when target is absent",
-		RequiresBefore: []string{RouterBasicType},
+		RequiresBefore: []string{RouterBasicType + "|" + RouterCatalogType},
 		Schema: core.ConfigSchema{
 			Fields: []core.FieldSchema{
 				{Name: "max_requests", Type: core.FieldInt, Default: 1000, Min: core.PtrFloat64(1), Max: core.PtrFloat64(1000000), Description: "Maximum requests allowed per model"},

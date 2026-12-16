@@ -1,0 +1,164 @@
+package admin_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"llm-gateway/internal/admin"
+	"llm-gateway/internal/components"
+	"llm-gateway/internal/core"
+	"llm-gateway/internal/kernel"
+	"llm-gateway/internal/metering"
+	"llm-gateway/internal/provider"
+	"llm-gateway/internal/transport"
+)
+
+func TestAdminRBACPublishRollbackRevokeAndMetrics(t *testing.T) {
+	srv, _ := provider.NewMockUpstreamServer(nil)
+	defer srv.Close()
+
+	reg := kernel.NewRegistry()
+	_ = components.RegisterAll(reg)
+	metrics := core.NewInMemoryMetrics()
+	audit := core.NewInMemoryAudit()
+	deps := kernel.ComponentDeps{Metrics: metrics, Audit: audit}
+	ledger, err := metering.NewFileLedger(filepath.Join(t.TempDir(), "admin-ledger.jsonl"))
+	if err != nil {
+		t.Fatalf("NewFileLedger: %v", err)
+	}
+
+	cfg := kernel.GatewayConfig{
+		Version:             "cfg-v1",
+		PolicyVersion:       "v1",
+		MandatoryComponents: []string{components.MandatoryGuardType},
+		Tenants: []kernel.TenantConfig{
+			{ID: "t1", DefaultPipelineID: "p1", AllowedPipelines: []string{"p1"}, AllowedModels: []string{"*"}, AllowedChannels: []string{"*"}},
+			{ID: "t2", DefaultPipelineID: "p1", AllowedPipelines: []string{"p1"}, AllowedModels: []string{"*"}, AllowedChannels: []string{"*"}},
+		},
+		APIKeys: []kernel.APIKeyConfig{
+			{ID: "k-caller", TenantID: "t1", SubjectID: "caller-1", Role: core.RoleCaller, KeySHA256: kernel.HashAPIKey("caller-secret")},
+			{ID: "k-tadmin", TenantID: "t1", SubjectID: "tadmin-1", Role: core.RoleTenantAdmin, KeySHA256: kernel.HashAPIKey("tadmin-secret")},
+			{ID: "k-t2caller", TenantID: "t2", SubjectID: "caller-2", Role: core.RoleCaller, KeySHA256: kernel.HashAPIKey("t2-secret")},
+			{ID: "k-padmin", TenantID: "t1", SubjectID: "padmin-1", Role: core.RolePlatformAdmin, KeySHA256: kernel.HashAPIKey("padmin-secret")},
+		},
+		Pipelines: []kernel.PipelineConfig{{
+			ID: "p1",
+			Components: []kernel.ComponentInstanceConfig{
+				{ID: "guard-1", Type: components.MandatoryGuardType},
+				{ID: "router-1", Type: components.RouterBasicType, Config: map[string]any{
+					"model": "gpt-4o-mini", "channel": "c1", "provider": "openai", "endpoint_url": srv.URL, "credential_ref": "mock-key", "allow_private": true,
+				}},
+				{ID: "rl-1", Type: components.ModelRateLimitType},
+				{ID: "audit-1", Type: components.TelemetryAuditType},
+			},
+		}},
+	}
+
+	mgr, err := kernel.NewSnapshotManager(cfg, reg, deps)
+	if err != nil {
+		t.Fatalf("NewSnapshotManager: %v", err)
+	}
+	creds := core.NewInMemoryCredentialStore(map[string]string{"mock-key": "sk-mock"})
+	tr := transport.NewSafeTransport(creds, transport.Config{})
+	eng := kernel.NewEngine(mgr, map[string]provider.Provider{"openai": provider.NewOpenAIProvider("openai", nil)}, tr, metrics, audit)
+	eng.SetLedger(ledger, true)
+
+	adm := admin.NewHandler(mgr, reg, deps, metrics, audit, ledger, cfg)
+	data := kernel.NewHTTPHandler(eng, nil)
+
+	doAdmin := func(method, path, token string, body any) *httptest.ResponseRecorder {
+		var rbody []byte
+		if body != nil {
+			rbody, _ = json.Marshal(body)
+		}
+		req := httptest.NewRequest(method, path, bytes.NewReader(rbody))
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		w := httptest.NewRecorder()
+		adm.ServeHTTP(w, req)
+		return w
+	}
+
+	// 1. RBAC enforcement
+	if w := doAdmin("GET", "/api/v1/overview", "", nil); w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 unauthenticated, got %d", w.Code)
+	}
+	if w := doAdmin("GET", "/api/v1/overview", "caller-secret", nil); w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for caller role, got %d", w.Code)
+	}
+	// tenant_admin cannot query another tenant's usage or publish platform config!
+	if w := doAdmin("GET", "/api/v1/usage/attempts?tenant_id=t2", "tadmin-secret", nil); w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 cross-tenant query, got %d", w.Code)
+	}
+	if w := doAdmin("POST", "/api/v1/config/publish", "tadmin-secret", cfg); w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 tenant_admin publish, got %d", w.Code)
+	}
+
+	// 2. Validate rejects broken config, accepts valid config
+	badCfg := cfg
+	badCfg.MandatoryComponents = []string{"non_existent"}
+	if w := doAdmin("POST", "/api/v1/config/validate", "padmin-secret", badCfg); w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid config validate, got %d", w.Code)
+	}
+
+	// 3. Publish cfg-v2 & rollback to cfg-v1
+	v2 := cfg
+	v2.Version = "cfg-v2"
+	if w := doAdmin("POST", "/api/v1/config/publish", "padmin-secret", v2); w.Code != http.StatusOK {
+		t.Fatalf("publish cfg-v2 failed: %d %s", w.Code, w.Body.String())
+	}
+	if mgr.Current().Version != "cfg-v2" {
+		t.Fatalf("expected active version cfg-v2, got %s", mgr.Current().Version)
+	}
+	if w := doAdmin("POST", "/api/v1/config/rollback", "padmin-secret", map[string]string{"version": "cfg-v1"}); w.Code != http.StatusOK {
+		t.Fatalf("rollback cfg-v1 failed: %d %s", w.Code, w.Body.String())
+	}
+	if mgr.Current().Version != "cfg-v1" {
+		t.Fatalf("expected rolled back version cfg-v1, got %s", mgr.Current().Version)
+	}
+
+	// 4. Data plane request works, increments metrics, records ledger, then revoke key immediately blocks caller!
+	reqData := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}`))
+	reqData.Header.Set("Authorization", "Bearer caller-secret")
+	wData := httptest.NewRecorder()
+	data.ServeHTTP(wData, reqData)
+	if wData.Code != http.StatusOK {
+		t.Fatalf("expected 200 data request, got %d %s", wData.Code, wData.Body.String())
+	}
+
+	// Revoke k-caller
+	if w := doAdmin("POST", "/api/v1/keys/revoke", "tadmin-secret", map[string]string{"key_id": "k-caller"}); w.Code != http.StatusOK {
+		t.Fatalf("key revoke failed: %d %s", w.Code, w.Body.String())
+	}
+	// Cross-tenant revoke by t1 tenant_admin on t2 key MUST be forbidden!
+	if w := doAdmin("POST", "/api/v1/keys/revoke", "tadmin-secret", map[string]string{"key_id": "k-t2caller"}); w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 cross-tenant key revoke, got %d", w.Code)
+	}
+
+	// Immediately retry data plane with revoked key -> 401!
+	reqData2 := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}`))
+	reqData2.Header.Set("Authorization", "Bearer caller-secret")
+	wData2 := httptest.NewRecorder()
+	data.ServeHTTP(wData2, reqData2)
+	if wData2.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked key MUST fail immediately with 401, got %d", wData2.Code)
+	}
+
+	// 5. Prometheus /metrics endpoint returns valid metrics text
+	wMetrics := doAdmin("GET", "/metrics", "padmin-secret", nil)
+	if wMetrics.Code != http.StatusOK || !strings.Contains(wMetrics.Body.String(), "gateway_requests_total") {
+		t.Fatalf("expected Prometheus metrics text, got %d %s", wMetrics.Code, wMetrics.Body.String())
+	}
+
+	// 6. Usage attempts endpoint shows settled attempt for t1
+	wUsage := doAdmin("GET", "/api/v1/usage/attempts", "tadmin-secret", nil)
+	if wUsage.Code != http.StatusOK || !strings.Contains(wUsage.Body.String(), "gpt-4o-mini") {
+		t.Fatalf("expected usage attempts response, got %d %s", wUsage.Code, wUsage.Body.String())
+	}
+}
