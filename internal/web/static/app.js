@@ -2912,7 +2912,13 @@
     const opts = options || {};
     const props = (schema && schema.properties) || {};
     const reqSet = new Set(Array.isArray(schema && schema.required) ? schema.required : []);
-    const keys = Object.keys(props);
+    // Deterministic field ordering using x-order (falling back to schema property insertion order / alpha)
+    const keys = Object.keys(props).sort(function (a, b) {
+      const oa = props[a] && typeof props[a]["x-order"] === "number" ? props[a]["x-order"] : 9999;
+      const ob = props[b] && typeof props[b]["x-order"] === "number" ? props[b]["x-order"] : 9999;
+      if (oa !== ob) return oa - ob;
+      return a.localeCompare(b);
+    });
     const cur = initialObj && typeof initialObj === "object" ? initialObj : {};
 
     const container = el("div", opts.nested ? "schema-nested" : "");
@@ -2925,6 +2931,80 @@
     const nodesByKey = {};
     const valueGetters = {};
     const changeListeners = [];
+    const sections = {};
+    const sectionKeys = {};
+
+    function getFieldParent(p, fieldName) {
+      const secName = p["x-section"];
+      if (!secName || opts.nested) {
+        return container;
+      }
+      if (!sections[secName]) {
+        const secCard = el("div", "schema-section");
+        secCard.appendChild(el("div", "schema-section-title", secName));
+        sections[secName] = secCard;
+        sectionKeys[secName] = [];
+        container.appendChild(secCard);
+      }
+      sectionKeys[secName].push(fieldName);
+      return sections[secName];
+    }
+
+    function getLookupItems(kind) {
+      const seen = {};
+      const out = [];
+      function add(val, lbl) {
+        const v = String(val || "").trim();
+        if (!v || seen[v]) return;
+        seen[v] = true;
+        out.push({ value: v, label: lbl || v });
+      }
+      const catalog = (state.activeConfig && state.activeConfig.model_catalog) || [];
+      if (kind === "models") {
+        catalog.forEach(function (m) { add(m.logical_model); add(m.model); });
+        (state.models || []).forEach(function (m) { add(m.logical_model || m.id); add(m.model); });
+        const mm = (state.activeConfig && state.activeConfig.model_mappings) || {};
+        Object.keys(mm).forEach(function (k) { add(k); });
+      } else if (kind === "channels") {
+        catalog.forEach(function (m) { add(m.channel); });
+        (state.models || []).forEach(function (m) { add(m.channel); });
+      } else if (kind === "groups") {
+        ((state.tenantsData && state.tenantsData.user_groups) || []).forEach(function (g) {
+          add(g.id, g.name ? (g.name + " (" + g.id + ")") : g.id);
+        });
+      } else if (kind === "tenants") {
+        ((state.tenantsData && state.tenantsData.tenants) || []).forEach(function (t) {
+          add(t.id);
+        });
+      }
+      return out;
+    }
+
+    function resolveLookupKind(p) {
+      const dyn = p["x-lookup-by-field"];
+      if (dyn && dyn.field && dyn.map && valueGetters[dyn.field]) {
+        const fVal = String(valueGetters[dyn.field]());
+        if (dyn.map[fVal]) return dyn.map[fVal];
+      }
+      return p["x-lookup"] || "";
+    }
+
+    function evalCondition(cond) {
+      if (!cond || typeof cond !== "object") return true;
+      if (Array.isArray(cond.all)) {
+        return cond.all.every(evalCondition);
+      }
+      if (Array.isArray(cond.any)) {
+        return cond.any.some(evalCondition);
+      }
+      if (!cond.field || !valueGetters[cond.field]) return true;
+      const curVal = String(valueGetters[cond.field]());
+      if (cond.equals !== undefined) return curVal === String(cond.equals);
+      if (cond.not_equals !== undefined) return curVal !== String(cond.not_equals);
+      if (Array.isArray(cond.in)) return cond.in.map(String).includes(curVal);
+      if (Array.isArray(cond.not_in)) return !cond.not_in.map(String).includes(curVal);
+      return true;
+    }
 
     function notifyChange() {
       changeListeners.forEach(function (fn) { fn(); });
@@ -2937,6 +3017,7 @@
       const label = title === name ? name : (title + " (" + name + ")");
       const fullLabel = label + (isReq ? " *" : "");
       const initial = cur[name] !== undefined ? cur[name] : p.default;
+      const parentBox = getFieldParent(p, name);
 
       const hints = [];
       if (p.description) hints.push(p.description);
@@ -2953,7 +3034,7 @@
           hintText: hint || "选择受管控的外部资源（密钥与地址统一隔离保管）"
         });
         nodesByKey[name] = resField.node;
-        container.appendChild(resField.node);
+        parentBox.appendChild(resField.node);
         readers[name] = function (out) {
           const val = resField.getValue();
           if (isReq && !val) throw new Error("字段 " + title + " 为必填项");
@@ -2975,7 +3056,7 @@
           hintText: hint || "从 AES-256-GCM 凭证库选择（不存储明文默认值）"
         });
         nodesByKey[name] = credField.node;
-        container.appendChild(credField.node);
+        parentBox.appendChild(credField.node);
         readers[name] = function (out) {
           const val = credField.getValue();
           if (isReq && !val) throw new Error("字段 " + title + " 为必填项");
@@ -2999,7 +3080,7 @@
         boxWrap.appendChild(cb);
         boxWrap.appendChild(el("span", "", fullLabel + (p.description ? " — " + p.description : "")));
         nodesByKey[name] = boxWrap;
-        container.appendChild(boxWrap);
+        parentBox.appendChild(boxWrap);
         readers[name] = function (out) { out[name] = Boolean(cb.checked); };
         writers[name] = function (obj) {
           const v = obj && obj[name] !== undefined ? obj[name] : p.default;
@@ -3009,19 +3090,21 @@
         return;
       }
 
-      // 4. enum
+      // 4. enum (supports x-enum-labels for readable UI labels)
       if (Array.isArray(p.enum) && p.enum.length > 0) {
         const sel = el("select");
+        const lblMap = (p["x-enum-labels"] && typeof p["x-enum-labels"] === "object") ? p["x-enum-labels"] : {};
         p.enum.forEach(function (ev) {
-          const opt = el("option", "", String(ev));
-          opt.value = String(ev);
+          const keyStr = String(ev);
+          const opt = el("option", "", lblMap[keyStr] || keyStr);
+          opt.value = keyStr;
           sel.appendChild(opt);
         });
         if (initial !== undefined && initial !== null) sel.value = String(initial);
         sel.addEventListener("change", notifyChange);
         const grp = buildFormField(fullLabel, sel, hint);
         nodesByKey[name] = grp;
-        container.appendChild(grp);
+        parentBox.appendChild(grp);
         readers[name] = function (out) { out[name] = sel.value; };
         writers[name] = function (obj) {
           const v = obj && obj[name] !== undefined ? obj[name] : p.default;
@@ -3039,9 +3122,10 @@
         if (p.minimum !== undefined) num.min = String(p.minimum);
         if (p.maximum !== undefined) num.max = String(p.maximum);
         if (initial !== undefined && initial !== null) num.value = String(initial);
+        num.addEventListener("input", notifyChange);
         const grp = buildFormField(fullLabel, num, hint);
         nodesByKey[name] = grp;
-        container.appendChild(grp);
+        parentBox.appendChild(grp);
         readers[name] = function (out) {
           const raw = num.value.trim();
           if (raw === "") {
@@ -3060,22 +3144,62 @@
         return;
       }
 
-      // 6. array
+      // 6. array (supports clickable x-lookup chips for string[])
       if (p.type === "array") {
         const itemType = p.items && p.items.type;
+        const wrap = el("div");
         const ta = el("textarea");
         ta.rows = 3;
         if (itemType === "string") {
-          ta.placeholder = "每行一个字符串（或英文逗号分隔）";
+          ta.placeholder = "每行一个值（或英文逗号分隔），也可点击下方已有项快速勾选";
           if (Array.isArray(initial)) ta.value = initial.join("\n");
         } else {
           ta.className = "mono";
           ta.placeholder = "JSON 数组（如 []）";
           ta.value = Array.isArray(initial) ? JSON.stringify(initial, null, 2) : "[]";
         }
-        const grp = buildFormField(fullLabel + (itemType === "string" ? " (字符串数组)" : " (JSON 数组)"), ta, hint);
+        wrap.appendChild(ta);
+
+        let chipsRow = null;
+        function renderArrayChips() {
+          if (!chipsRow) return;
+          clearEl(chipsRow);
+          const lKind = resolveLookupKind(p);
+          if (!lKind || itemType !== "string") return;
+          const items = getLookupItems(lKind);
+          if (items.length === 0) return;
+          const activeSet = new Set(ta.value.split(/[\n,]/).map(function (s) { return s.trim(); }).filter(Boolean));
+          items.forEach(function (it) {
+            const on = activeSet.has(it.value);
+            const btn = el("button", "lookup-chip" + (on ? " lookup-chip-active" : ""), (on ? "✓ " : "+ ") + it.label);
+            btn.type = "button";
+            btn.addEventListener("click", function () {
+              const curArr = ta.value.split(/[\n,]/).map(function (s) { return s.trim(); }).filter(Boolean);
+              const idx = curArr.indexOf(it.value);
+              if (idx >= 0) {
+                curArr.splice(idx, 1);
+              } else {
+                curArr.push(it.value);
+              }
+              ta.value = curArr.join("\n");
+              renderArrayChips();
+              notifyChange();
+            });
+            chipsRow.appendChild(btn);
+          });
+        }
+        if (itemType === "string" && (p["x-lookup"] || p["x-lookup-by-field"])) {
+          chipsRow = el("div", "lookup-chips");
+          wrap.appendChild(chipsRow);
+          ta.addEventListener("input", renderArrayChips);
+          changeListeners.push(renderArrayChips);
+          renderArrayChips();
+        }
+        ta.addEventListener("input", notifyChange);
+
+        const grp = buildFormField(fullLabel + (itemType === "string" ? "" : " (JSON 数组)"), wrap, hint);
         nodesByKey[name] = grp;
-        container.appendChild(grp);
+        parentBox.appendChild(grp);
         readers[name] = function (out) {
           if (itemType === "string") {
             const items = ta.value.split(/[\n,]/).map(function (s) { return s.trim(); }).filter(Boolean);
@@ -3092,6 +3216,7 @@
           const v = obj && obj[name] !== undefined ? obj[name] : p.default;
           if (itemType === "string") {
             ta.value = Array.isArray(v) ? v.join("\n") : "";
+            renderArrayChips();
           } else {
             ta.value = Array.isArray(v) ? JSON.stringify(v, null, 2) : "[]";
           }
@@ -3100,12 +3225,12 @@
         return;
       }
 
-      // 7. nested object (recursive schema form when properties defined, else JSON object textarea)
+      // 7. nested object
       if (p.type === "object") {
         if (p.properties && Object.keys(p.properties).length > 0) {
           const subEd = buildJSONSchemaObjectEditor(p, initial, { nested: true, title: fullLabel });
           nodesByKey[name] = subEd.node;
-          container.appendChild(subEd.node);
+          parentBox.appendChild(subEd.node);
           readers[name] = function (out) { out[name] = subEd.read(); };
           writers[name] = function (obj) { subEd.write(obj ? obj[name] : undefined); };
           valueGetters[name] = function () { return subEd.read(); };
@@ -3116,7 +3241,7 @@
           ta.value = initial !== undefined ? JSON.stringify(initial, null, 2) : "{}";
           const grp = buildFormField(fullLabel + " (JSON 对象)", ta, hint);
           nodesByKey[name] = grp;
-          container.appendChild(grp);
+          parentBox.appendChild(grp);
           readers[name] = function (out) {
             const raw = ta.value.trim() || "{}";
             const parsed = JSON.parse(raw);
@@ -3134,8 +3259,9 @@
         return;
       }
 
-      // 8. default string (multiline if prompt/template hint)
+      // 8. default string (supports x-lookup / x-lookup-by-field quick-select chips & datalist)
       const isLong = name.includes("prompt") || Boolean(p["x-multiline"]);
+      const wrap = el("div");
       const inp = el(isLong ? "textarea" : "input");
       if (!isLong) {
         inp.type = "text";
@@ -3144,9 +3270,40 @@
       }
       if (p.placeholder) inp.placeholder = p.placeholder;
       if (initial !== undefined && initial !== null) inp.value = String(initial);
-      const grp = buildFormField(fullLabel, inp, hint);
+      inp.addEventListener("input", notifyChange);
+      wrap.appendChild(inp);
+
+      let strChipsRow = null;
+      function renderStringChips() {
+        if (!strChipsRow) return;
+        clearEl(strChipsRow);
+        const lKind = resolveLookupKind(p);
+        if (!lKind) return;
+        const items = getLookupItems(lKind);
+        if (items.length === 0) return;
+        items.forEach(function (it) {
+          const active = inp.value.trim() === it.value;
+          const btn = el("button", "lookup-chip" + (active ? " lookup-chip-active" : ""), it.label);
+          btn.type = "button";
+          btn.addEventListener("click", function () {
+            inp.value = it.value;
+            renderStringChips();
+            notifyChange();
+          });
+          strChipsRow.appendChild(btn);
+        });
+      }
+      if (!isLong && (p["x-lookup"] || p["x-lookup-by-field"])) {
+        strChipsRow = el("div", "lookup-chips");
+        wrap.appendChild(strChipsRow);
+        inp.addEventListener("input", renderStringChips);
+        changeListeners.push(renderStringChips);
+        renderStringChips();
+      }
+
+      const grp = buildFormField(fullLabel, wrap, hint);
       nodesByKey[name] = grp;
-      container.appendChild(grp);
+      parentBox.appendChild(grp);
       readers[name] = function (out) {
         const val = inp.value.trim();
         if (isReq && !val) throw new Error("字段 " + title + " 为必填项");
@@ -3155,19 +3312,26 @@
       writers[name] = function (obj) {
         const v = obj && obj[name] !== undefined ? obj[name] : p.default;
         inp.value = (v !== undefined && v !== null) ? String(v) : "";
+        renderStringChips();
       };
       valueGetters[name] = function () { return inp.value; };
     });
 
-    // 通用声明式条件显隐（x-visible-when: { field, equals }）
+    // 通用声明式条件显隐（支持 equals / not_equals / in / not_in / all / any，并自动隐藏空区块）
     function syncVisibility() {
       keys.forEach(function (name) {
         const p = props[name] || {};
         const vw = p["x-visible-when"];
-        if (vw && vw.field && nodesByKey[name] && valueGetters[vw.field]) {
-          const curVal = String(valueGetters[vw.field]());
-          setHidden(nodesByKey[name], curVal !== String(vw.equals));
+        if (vw && nodesByKey[name]) {
+          setHidden(nodesByKey[name], !evalCondition(vw));
         }
+      });
+      Object.keys(sections).forEach(function (secName) {
+        const childKeys = sectionKeys[secName] || [];
+        const anyVisible = childKeys.some(function (ck) {
+          return nodesByKey[ck] && !nodesByKey[ck].classList.contains("hidden");
+        });
+        setHidden(sections[secName], !anyVisible);
       });
     }
     changeListeners.push(syncVisibility);

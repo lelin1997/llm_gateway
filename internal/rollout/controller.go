@@ -6,6 +6,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"reflect"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -440,6 +443,171 @@ func (c *Controller) GetWithMetrics(ctx context.Context, id string) (RolloutReco
 
 func (c *Controller) List(ctx context.Context, pipelineID, instanceID string) ([]RolloutRecord, error) {
 	return c.store.List(ctx, pipelineID, instanceID)
+}
+
+func cfgFloat(m map[string]any, k string, def float64) float64 {
+	if m == nil {
+		return def
+	}
+	switch v := m[k].(type) {
+	case float64:
+		return v
+	case float32:
+		return float64(v)
+	case int:
+		return float64(v)
+	case int64:
+		return float64(v)
+	}
+	return def
+}
+
+func cfgBool(m map[string]any, k string, def bool) bool {
+	if m == nil {
+		return def
+	}
+	if b, ok := m[k].(bool); ok {
+		return b
+	}
+	return def
+}
+
+func cfgStr(m map[string]any, k, def string) string {
+	if m == nil {
+		return def
+	}
+	if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
+		return strings.TrimSpace(s)
+	}
+	return def
+}
+
+func parseStepPercents(speed, customRaw string) ([]float64, error) {
+	switch speed {
+	case "conservative":
+		return []float64{1, 5, 20, 50, 100}, nil
+	case "", "standard":
+		return []float64{10, 30, 60, 100}, nil
+	case "fast":
+		return []float64{25, 50, 100}, nil
+	case "custom":
+		parts := strings.Split(customRaw, ",")
+		var out []float64
+		for _, p := range parts {
+			s := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(p), "%"))
+			if s == "" {
+				continue
+			}
+			v, err := strconv.ParseFloat(s, 64)
+			if err != nil || v < 0 || v > 100 {
+				return nil, fmt.Errorf("invalid custom step percent %q", p)
+			}
+			out = append(out, v)
+		}
+		if len(out) == 0 {
+			return nil, fmt.Errorf("custom_steps_percent must contain at least one percentage")
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("unknown rollout_speed %q", speed)
+	}
+}
+
+// SyncFromComponentConfig translates progressive rollout UI fields inside a Component's Config
+// into an active Route B RolloutRecord, idempotently updating only when steps or guardrails changed.
+func (c *Controller) SyncFromComponentConfig(ctx context.Context, pipelineID, instanceID, componentID string, cfg map[string]any, actor string) (*RolloutRecord, error) {
+	if c == nil || cfg == nil {
+		return nil, nil
+	}
+	mode := cfgStr(cfg, "rollout_mode", "manual")
+	if mode != "progressive" {
+		return nil, nil
+	}
+	strategy := cfgStr(cfg, "strategy", "percentage")
+	if strategy != "percentage" && strategy != "hybrid" {
+		return nil, nil
+	}
+
+	speed := cfgStr(cfg, "rollout_speed", "standard")
+	pcts, err := parseStepPercents(speed, cfgStr(cfg, "custom_steps_percent", ""))
+	if err != nil {
+		return nil, err
+	}
+	soakSec := int(cfgFloat(cfg, "step_interval_seconds", 300))
+	if soakSec < 0 {
+		soakSec = 0
+	}
+	minSamples := int64(cfgFloat(cfg, "min_samples_per_step", 20))
+	if minSamples < 0 {
+		minSamples = 0
+	}
+	manualGate := cfgBool(cfg, "manual_approval_gate", true)
+
+	steps := make([]RolloutStep, len(pcts))
+	for i, p := range pcts {
+		isLast := i == len(pcts)-1
+		sSec, mSamp, gate := soakSec, minSamples, false
+		if isLast && p >= 100 {
+			sSec, mSamp = 0, 0
+		}
+		if manualGate && len(pcts) >= 2 && i == len(pcts)-2 {
+			gate = true
+		}
+		steps[i] = RolloutStep{
+			Percent:     p,
+			SoakSeconds: sSec,
+			MinSamples:  mSamp,
+			ManualGate:  gate,
+		}
+	}
+
+	maxErrPct := cfgFloat(cfg, "guardrail_max_error_percent", 5)
+	if maxErrPct < 0 {
+		maxErrPct = 0
+	}
+	maxP99 := cfgFloat(cfg, "guardrail_max_p99_ms", 2000)
+	if maxP99 < 0 {
+		maxP99 = 0
+	}
+	consec := int(cfgFloat(cfg, "guardrail_consecutive_failures", 2))
+	if consec < 1 {
+		consec = 1
+	}
+	guardrails := GuardrailPolicy{
+		MaxErrorRate:        maxErrPct / 100.0,
+		MaxP99LatencyMs:     maxP99,
+		ConsecutiveFailures: consec,
+	}
+
+	existing, err := c.store.List(ctx, pipelineID, instanceID)
+	if err != nil {
+		return nil, err
+	}
+	for _, old := range existing {
+		if old.Status == StatusRunning || old.Status == StatusPaused || old.Status == StatusDraft {
+			if reflect.DeepEqual(old.Steps, steps) && reflect.DeepEqual(old.Guardrails, guardrails) {
+				cp := old
+				return &cp, nil
+			}
+			// Mark superseded rollout closed before starting the newly saved progressive plan
+			old.Status = StatusCompleted
+			old.LastReason = "superseded by updated component configuration"
+			_, _ = c.store.UpdateCAS(ctx, old.Revision, old)
+		}
+	}
+
+	rec, err := c.CreateRollout(ctx, CreateRolloutInput{
+		PipelineID:  pipelineID,
+		InstanceID:  instanceID,
+		ComponentID: componentID,
+		Steps:       steps,
+		Guardrails:  guardrails,
+		AutoStart:   true,
+	}, actor)
+	if err != nil {
+		return nil, err
+	}
+	return &rec, nil
 }
 
 func (c *Controller) EvaluateOnce(ctx context.Context) error {

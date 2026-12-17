@@ -308,4 +308,35 @@ func TestCanaryRolloutProductionE2E(t *testing.T) {
 			t.Fatalf("Worker restarted during rollout! initialPID=%d newPID=%d", initialPID, st.PID)
 		}
 	}
+
+	// 4. Strategy isolation test: strategy="audience" ignores canary_percent & trusted header;
+	// publishing with rollout_mode="progressive" auto-creates & starts RolloutController!
+	cfgAud := cfg
+	cfgAud.Version = "ro-cfg-audience"
+	cfgAud.Pipelines = []kernel.PipelineConfig{{
+		ID: "p1",
+		Components: []kernel.ComponentInstanceConfig{
+			{ID: "guard-1", Type: components.MandatoryGuardType},
+			{ID: "canary-1", Type: recCanary.ID, Version: recCanary.Version, Digest: recCanary.EntrypointDigest, Config: map[string]any{
+				"mode":            "model",
+				"strategy":        "audience",
+				"source_model":    "gpt-4o-mini",
+				"baseline_target": "gpt-4o-mini",
+				"canary_target":   "gpt-4o-canary",
+				"canary_percent":  100.0, // MUST be ignored under strategy=audience!
+				"target_users":    []string{"u-tadm"},
+			}},
+			{ID: "router-1", Type: components.RouterCatalogType},
+			{ID: "rl-1", Type: components.ModelRateLimitType},
+		},
+	}}
+	if err := mgr.Reload(ctx, cfgAud, 3*time.Second); err != nil {
+		t.Fatalf("Reload audience cfg: %v", err)
+	}
+	if code, c := sendChat("caller-k", "gpt-4o-mini", "aud-miss", "yes"); code != http.StatusOK || c != "ok:gpt-4o-mini" {
+		t.Fatalf("audience strategy MUST ignore percent=100 for non-targeted user, got code=%d %q", code, c)
+	}
+	if code, c := sendChat("tadm-k", "gpt-4o-mini", "aud-hit", ""); code != http.StatusOK || c != "ok:gpt-4o-canary" {
+		t.Fatalf("audience strategy failed for target_users u-tadm: code=%d %q", code, c)
+	}
 }

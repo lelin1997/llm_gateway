@@ -746,10 +746,15 @@ func (h *Handler) handleConfigPublish(w http.ResponseWriter, r *http.Request, id
 	h.mu.Unlock()
 
 	h.syncDesiredState(r.Context(), cfg, id.SubjectID)
+	h.syncRolloutsFromPublishedConfig(r.Context(), cfg, id.SubjectID)
+
+	h.mu.Lock()
+	pubVer := h.activeCfg.Version
+	h.mu.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"published": true,
-		"version":   cfg.Version,
+		"version":   pubVer,
 	})
 }
 

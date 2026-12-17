@@ -1,0 +1,193 @@
+==> Starting ephemeral PostgreSQL on 127.0.0.1:55432...
+==> Starting ephemeral Redis on 127.0.0.1:56379...
+PONG
+==> Running full go test -race -v -count=1 ./...
+?   	llm-gateway/cmd/bench	[no test files]
+?   	llm-gateway/cmd/bench-v12	[no test files]
+?   	llm-gateway/cmd/bench-v13	[no test files]
+?   	llm-gateway/cmd/bench-v14	[no test files]
+?   	llm-gateway/cmd/compctl	[no test files]
+?   	llm-gateway/cmd/gateway	[no test files]
+=== RUN   TestKubernetesManifestsValidAndHardened
+--- PASS: TestKubernetesManifestsValidAndHardened (0.01s)
+PASS
+ok  	llm-gateway/deploy	1.480s
+?   	llm-gateway/examples/components/canary_router_worker	[no test files]
+?   	llm-gateway/examples/components/echo_guard	[no test files]
+?   	llm-gateway/examples/components/noop_bench_worker	[no test files]
+?   	llm-gateway/examples/components/secret_guard_worker	[no test files]
+?   	llm-gateway/examples/components/sse_buf_worker	[no test files]
+=== RUN   TestAdminRBACPublishRollbackRevokeAndMetrics
+--- PASS: TestAdminRBACPublishRollbackRevokeAndMetrics (0.04s)
+=== RUN   TestAdminObservabilityRBACTenantIsolationAndDashboardWidgets
+--- PASS: TestAdminObservabilityRBACTenantIsolationAndDashboardWidgets (0.01s)
+PASS
+ok  	llm-gateway/internal/admin	1.657s
+=== RUN   TestMaliciousAndInvalidZIPSecurityGatesA12_02
+--- PASS: TestMaliciousAndInvalidZIPSecurityGatesA12_02 (7.28s)
+=== RUN   TestUnseenZIPComponentUploadApproveInstallTwoInstancesAndOrderA12_01
+--- PASS: TestUnseenZIPComponentUploadApproveInstallTwoInstancesAndOrderA12_01 (2.56s)
+=== RUN   TestPackageDefaultConfigValidatePersistAndClear
+--- PASS: TestPackageDefaultConfigValidatePersistAndClear (2.03s)
+=== RUN   TestMultiArchManifestBundledDefaultsAndDeterministicResolveA13_07
+--- PASS: TestMultiArchManifestBundledDefaultsAndDeterministicResolveA13_07 (2.65s)
+PASS
+ok  	llm-gateway/internal/bundle	15.994s
+=== RUN   TestRequestCostPredictorAcceptance
+--- PASS: TestRequestCostPredictorAcceptance (0.00s)
+=== RUN   TestRouterCatalogStrategiesAndFallback
+--- PASS: TestRouterCatalogStrategiesAndFallback (0.02s)
+=== RUN   TestGlobalModelCatalogSharedAndPipelineScoped
+--- PASS: TestGlobalModelCatalogSharedAndPipelineScoped (0.01s)
+PASS
+ok  	llm-gateway/internal/components	2.144s
+=== RUN   TestParseGatewayConfigYAMLAndJSON
+--- PASS: TestParseGatewayConfigYAMLAndJSON (0.00s)
+PASS
+ok  	llm-gateway/internal/config	1.843s
+=== RUN   TestSchemaValidationAndDefaults
+--- PASS: TestSchemaValidationAndDefaults (0.00s)
+=== RUN   TestSecretRedaction
+--- PASS: TestSecretRedaction (0.00s)
+=== RUN   TestJSONSchemaValidationDefaultsAndSecurity
+--- PASS: TestJSONSchemaValidationDefaultsAndSecurity (0.00s)
+PASS
+ok  	llm-gateway/internal/core	2.648s
+=== RUN   TestEncryptedCredentialStoreRoundTripAndTenantIsolation
+--- PASS: TestEncryptedCredentialStoreRoundTripAndTenantIsolation (0.00s)
+PASS
+ok  	llm-gateway/internal/crypto	2.342s
+=== RUN   TestAutoModelLabeledEvalSuite
+--- PASS: TestAutoModelLabeledEvalSuite (0.01s)
+=== RUN   TestSecretGuardReuseH11ReCheckAndFailClosed
+--- PASS: TestSecretGuardReuseH11ReCheckAndFailClosed (0.26s)
+=== RUN   TestTaskInterruptLongTaskNoFalsePositiveIdleDurationBudgetAndLeak
+--- PASS: TestTaskInterruptLongTaskNoFalsePositiveIdleDurationBudgetAndLeak (0.38s)
+=== RUN   TestCanaryCacheMetricsAndFullCompositionWithRealRedis
+--- PASS: TestCanaryCacheMetricsAndFullCompositionWithRealRedis (0.00s)
+PASS
+ok  	llm-gateway/internal/eval	3.378s
+=== RUN   TestFaultInjectionSuiteAgainstRealInfra
+--- PASS: TestFaultInjectionSuiteAgainstRealInfra (10.50s)
+PASS
+ok  	llm-gateway/internal/fault	13.535s
+=== RUN   TestCircuitBreakerTransitionsAndActiveProbe
+--- PASS: TestCircuitBreakerTransitionsAndActiveProbe (0.00s)
+PASS
+ok  	llm-gateway/internal/health	3.884s
+=== RUN   TestGlobalDefaultGroupAndUserPipelineAuth
+--- PASS: TestGlobalDefaultGroupAndUserPipelineAuth (0.00s)
+=== RUN   TestKernel11HooksNormalJSONAndCacheShortCircuit
+--- PASS: TestKernel11HooksNormalJSONAndCacheShortCircuit (0.00s)
+=== RUN   TestKernelFallbackRetryAndPostCommitNoRetry
+--- PASS: TestKernelFallbackRetryAndPostCommitNoRetry (0.02s)
+=== RUN   TestKernelPanicIsolationAndGuaranteedCleanup
+--- PASS: TestKernelPanicIsolationAndGuaranteedCleanup (0.00s)
+=== RUN   TestPipelineOrderValidationAndSelection
+--- PASS: TestPipelineOrderValidationAndSelection (0.00s)
+=== RUN   TestPipelineSelectionAndIdentityBoundary
+--- PASS: TestPipelineSelectionAndIdentityBoundary (0.00s)
+=== RUN   TestHotReloadSnapshotConsistencyAndNoGoroutineLeak
+--- PASS: TestHotReloadSnapshotConsistencyAndNoGoroutineLeak (0.00s)
+=== RUN   TestErrorResponseH07NonRecursive
+--- PASS: TestErrorResponseH07NonRecursive (0.00s)
+=== RUN   TestHookPermissionMatrixAndPostCommitMutation
+--- PASS: TestHookPermissionMatrixAndPostCommitMutation (0.00s)
+=== RUN   TestMandatoryGuardCannotBeOmittedDisabledOrBypassed
+--- PASS: TestMandatoryGuardCannotBeOmittedDisabledOrBypassed (0.00s)
+=== RUN   TestH11BodyTamperAndPreDispatchGatesAndFailClosedRateLimit
+--- PASS: TestH11BodyTamperAndPreDispatchGatesAndFailClosedRateLimit (0.00s)
+=== RUN   TestSafeTransportTamperDetectionAndSSRFAndRedirects
+--- PASS: TestSafeTransportTamperDetectionAndSSRFAndRedirects (0.00s)
+=== RUN   TestSecurityBodyTooLargeRevokedKeyCrossTenantAndSecretRedaction
+--- PASS: TestSecurityBodyTooLargeRevokedKeyCrossTenantAndSecretRedaction (0.00s)
+=== RUN   TestContextIsolationAndImmutableFieldsAndFailClosedRateLimit
+--- PASS: TestContextIsolationAndImmutableFieldsAndFailClosedRateLimit (0.00s)
+=== RUN   TestMultiComponentSSEBufferingAndCascadingEOF
+--- PASS: TestMultiComponentSSEBufferingAndCascadingEOF (0.00s)
+=== RUN   TestSSECancelDiscardsUnverifiedBufferAndNoH09EOF
+--- PASS: TestSSECancelDiscardsUnverifiedBufferAndNoH09EOF (0.05s)
+=== RUN   TestSSEEOFNoBypassDownstreamGuard
+--- PASS: TestSSEEOFNoBypassDownstreamGuard (0.00s)
+=== RUN   TestSSEToolDeltasAndOversizedFrameAndCapabilityRejection
+--- PASS: TestSSEToolDeltasAndOversizedFrameAndCapabilityRejection (0.01s)
+PASS
+ok  	llm-gateway/internal/kernel	3.631s
+=== RUN   TestPreDispatchPersistenceGateBlocksOutboundOnFailure
+--- PASS: TestPreDispatchPersistenceGateBlocksOutboundOnFailure (0.02s)
+=== RUN   TestLedgerIdempotencyAndCrashRecovery
+--- PASS: TestLedgerIdempotencyAndCrashRecovery (0.02s)
+=== RUN   TestPGLedgerPreDispatchIdempotencyAndRecovery
+--- PASS: TestPGLedgerPreDispatchIdempotencyAndRecovery (0.01s)
+PASS
+ok  	llm-gateway/internal/metering	3.318s
+=== RUN   TestAnthropicProviderEndToEndWithEngine
+--- PASS: TestAnthropicProviderEndToEndWithEngine (0.02s)
+=== RUN   TestOpenAIProviderFullAgentCapabilities
+--- PASS: TestOpenAIProviderFullAgentCapabilities (0.00s)
+PASS
+ok  	llm-gateway/internal/provider	4.142s
+=== RUN   TestRedisQuotaTwoReplicasAtomicityLeasesAndFailClosed
+--- PASS: TestRedisQuotaTwoReplicasAtomicityLeasesAndFailClosed (0.37s)
+PASS
+ok  	llm-gateway/internal/quota	3.485s
+?   	llm-gateway/internal/replica	[no test files]
+?   	llm-gateway/internal/resources	[no test files]
+=== RUN   TestRolloutControllerProgressionPausePromoteAndAutoRollback
+--- PASS: TestRolloutControllerProgressionPausePromoteAndAutoRollback (0.00s)
+=== RUN   TestRolloutPGStoreIfConfigured
+--- PASS: TestRolloutPGStoreIfConfigured (0.01s)
+=== RUN   TestSyncFromComponentConfigSpeedPresetsAndIdempotency
+--- PASS: TestSyncFromComponentConfigSpeedPresetsAndIdempotency (0.00s)
+PASS
+ok  	llm-gateway/internal/rollout	3.008s
+=== RUN   TestValidateComponentDescriptorsSecurityAndSchemaGates
+--- PASS: TestValidateComponentDescriptorsSecurityAndSchemaGates (0.00s)
+=== RUN   TestMemoryStoreAndIngester
+--- PASS: TestMemoryStoreAndIngester (0.15s)
+=== RUN   TestPGStoreIfConfigured
+--- PASS: TestPGStoreIfConfigured (0.18s)
+PASS
+ok  	llm-gateway/internal/telemetry	3.573s
+?   	llm-gateway/internal/transport	[no test files]
+=== RUN   TestCanaryRolloutProductionE2E
+--- PASS: TestCanaryRolloutProductionE2E (3.14s)
+=== RUN   TestReloadUpgradeConfigReuseRollbackAndUninstallA12_05
+--- PASS: TestReloadUpgradeConfigReuseRollbackAndUninstallA12_05 (8.09s)
+=== RUN   TestWorkerKillRecoveryFailClosedAndMasterRestartA12_06
+--- PASS: TestWorkerKillRecoveryFailClosedAndMasterRestartA12_06 (4.48s)
+=== RUN   TestTwoReplicaConvergenceMixedVersionsQuotaAndRevokeA12_07
+--- PASS: TestTwoReplicaConvergenceMixedVersionsQuotaAndRevokeA12_07 (8.86s)
+=== RUN   TestIncrementalSnapshotSubReuseSharedWorkerAndLifecycleA13_01_02
+--- PASS: TestIncrementalSnapshotSubReuseSharedWorkerAndLifecycleA13_01_02 (2.68s)
+=== RUN   TestHandlerProjectionAndSecretGuardNotBypassedA13_04
+--- PASS: TestHandlerProjectionAndSecretGuardNotBypassedA13_04 (2.54s)
+=== RUN   TestMixedV1V2CompatReloadAndRollbackA13_05_06
+--- PASS: TestMixedV1V2CompatReloadAndRollbackA13_05_06 (7.55s)
+=== RUN   TestMultiReplicaBundleRecoveryAndCASConflictA13_07
+--- PASS: TestMultiReplicaBundleRecoveryAndCASConflictA13_07 (3.43s)
+=== RUN   TestV14V15_A14_01_02_03_CanaryRouterUnseenZIPAndReadOnlyDashboard
+--- PASS: TestV14V15_A14_01_02_03_CanaryRouterUnseenZIPAndReadOnlyDashboard (10.91s)
+=== RUN   TestV14V15_A14_04_MultiReplicaDedupGaugeHistogramAndStateCASRestart
+--- PASS: TestV14V15_A14_04_MultiReplicaDedupGaugeHistogramAndStateCASRestart (0.00s)
+=== RUN   TestV14V15_A14_05_06_07_A15_05_CapabilitiesFaultsCandidateAndDrain
+--- PASS: TestV14V15_A14_05_06_07_A15_05_CapabilitiesFaultsCandidateAndDrain (3.42s)
+PASS
+ok  	llm-gateway/internal/v12test	58.129s
+=== RUN   TestWebSecurityHeadersAndStaticAudit
+--- PASS: TestWebSecurityHeadersAndStaticAudit (0.01s)
+=== RUN   TestWebSessionCookieLoginCSRFAndLogout
+--- PASS: TestWebSessionCookieLoginCSRFAndLogout (0.00s)
+PASS
+ok  	llm-gateway/internal/web	2.952s
+=== RUN   TestHandlerFieldProjectionA13_04
+--- PASS: TestHandlerFieldProjectionA13_04 (0.00s)
+=== RUN   TestV2HybridBinaryFramingAndFaultInjectionA13_05
+--- PASS: TestV2HybridBinaryFramingAndFaultInjectionA13_05 (0.00s)
+=== RUN   TestRequestEncodeCacheReuseInvalidationAndIsolationA13_06
+--- PASS: TestRequestEncodeCacheReuseInvalidationAndIsolationA13_06 (0.02s)
+=== RUN   TestWorkerUDSIPCConcurrencyCancelPatchAndStreamingSSE
+--- PASS: TestWorkerUDSIPCConcurrencyCancelPatchAndStreamingSSE (2.42s)
+PASS
+ok  	llm-gateway/internal/worker	5.379s
+?   	llm-gateway/pkg/componentsdk	[no test files]

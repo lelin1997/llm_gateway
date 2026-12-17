@@ -16,6 +16,7 @@ import (
 
 type canaryConfig struct {
 	mode                     string
+	strategy                 string
 	sourceModel              string
 	baselineTarget           string
 	canaryTarget             string
@@ -136,9 +137,35 @@ func newCanaryRouter(instanceID string, rawCfg map[string]any) (sdk.Component, e
 	if syncMs < 100 {
 		syncMs = 100
 	}
+	exTenants := parseStringSet(rawCfg["exclude_tenants"])
+	exGroups := parseStringSet(rawCfg["exclude_groups"])
+	exUsers := parseStringSet(rawCfg["exclude_users"])
+	exKeys := parseStringSet(rawCfg["exclude_keys"])
+	tgTenants := parseStringSet(rawCfg["target_tenants"])
+	tgGroups := parseStringSet(rawCfg["target_groups"])
+	tgUsers := parseStringSet(rawCfg["target_users"])
+	tgKeys := parseStringSet(rawCfg["target_keys"])
+	hdrName := strOr(rawCfg, "trusted_canary_header", "")
+
+	// Backward compatibility: if strategy is omitted on older configs, infer hybrid when targeting/header configured, else percentage.
+	strategy := strOr(rawCfg, "strategy", "")
+	if strategy == "" {
+		if len(tgTenants)+len(tgGroups)+len(tgUsers)+len(tgKeys) > 0 || hdrName != "" {
+			strategy = "hybrid"
+		} else {
+			strategy = "percentage"
+		}
+	}
+	switch strategy {
+	case "percentage", "audience", "header", "hybrid":
+	default:
+		return nil, fmt.Errorf("invalid canary strategy %q", strategy)
+	}
+
 	return &canaryRouter{
 		cfg: canaryConfig{
 			mode:                     mode,
+			strategy:                 strategy,
 			sourceModel:              strOr(rawCfg, "source_model", ""),
 			baselineTarget:           strOr(rawCfg, "baseline_target", "gpt-4o-mini"),
 			canaryTarget:             strOr(rawCfg, "canary_target", "gpt-4o-canary"),
@@ -148,15 +175,15 @@ func newCanaryRouter(instanceID string, rawCfg map[string]any) (sdk.Component, e
 			releaseID:                strOr(rawCfg, "release_id", "rel-canary-001"),
 			requiredRequests:         reqReqs,
 			stateSyncInterval:        time.Duration(syncMs) * time.Millisecond,
-			excludeTenants:           parseStringSet(rawCfg["exclude_tenants"]),
-			excludeGroups:            parseStringSet(rawCfg["exclude_groups"]),
-			excludeUsers:             parseStringSet(rawCfg["exclude_users"]),
-			excludeKeys:              parseStringSet(rawCfg["exclude_keys"]),
-			targetTenants:            parseStringSet(rawCfg["target_tenants"]),
-			targetGroups:             parseStringSet(rawCfg["target_groups"]),
-			targetUsers:              parseStringSet(rawCfg["target_users"]),
-			targetKeys:               parseStringSet(rawCfg["target_keys"]),
-			trustedCanaryHeader:      strOr(rawCfg, "trusted_canary_header", ""),
+			excludeTenants:           exTenants,
+			excludeGroups:            exGroups,
+			excludeUsers:             exUsers,
+			excludeKeys:              exKeys,
+			targetTenants:            tgTenants,
+			targetGroups:             tgGroups,
+			targetUsers:              tgUsers,
+			targetKeys:               tgKeys,
+			trustedCanaryHeader:      hdrName,
 			trustedCanaryHeaderValue: strOr(rawCfg, "trusted_canary_header_value", "true"),
 			trustedCanaryRoles:       parseStringSet(rawCfg["trusted_canary_roles"], "platform_admin", "tenant_admin"),
 			stickyBy:                 strOr(rawCfg, "sticky_by", "session"),
@@ -192,43 +219,42 @@ func (c *canaryRouter) evaluate(ctx *sdk.HookContext) (cohort, outcome, chosenTa
 		outOutcome = "paused_hold"
 	}
 
-	// 1. Exclude rules (Pinned Baseline)
-	if (id.TenantID != "" && cfg.excludeTenants[id.TenantID]) ||
-		(id.SubjectID != "" && cfg.excludeUsers[id.SubjectID]) ||
-		(id.APIKeyID != "" && cfg.excludeKeys[id.APIKeyID]) {
-		return "baseline", "excluded", cfg.baselineTarget, "exclude_rule"
-	}
-	for _, g := range id.GroupIDs {
-		if cfg.excludeGroups[g] {
-			return "baseline", "excluded", cfg.baselineTarget, "exclude_group:" + g
+	// 1. Exclude rules (Pinned Baseline; applies to percentage, audience, hybrid)
+	if cfg.strategy != "header" {
+		if (id.TenantID != "" && cfg.excludeTenants[id.TenantID]) ||
+			(id.SubjectID != "" && cfg.excludeUsers[id.SubjectID]) ||
+			(id.APIKeyID != "" && cfg.excludeKeys[id.APIKeyID]) {
+			return "baseline", "excluded", cfg.baselineTarget, "exclude_rule"
 		}
-	}
-
-	// 2. Allowlist targeting (Pinned Canary)
-	if (id.TenantID != "" && cfg.targetTenants[id.TenantID]) ||
-		(id.SubjectID != "" && cfg.targetUsers[id.SubjectID]) ||
-		(id.APIKeyID != "" && cfg.targetKeys[id.APIKeyID]) {
-		return "canary", outOutcome, cfg.canaryTarget, "target_rule"
-	}
-	for _, g := range id.GroupIDs {
-		if cfg.targetGroups[g] {
-			return "canary", outOutcome, cfg.canaryTarget, "target_group:" + g
-		}
-	}
-
-	// 3. Trusted Header routing (strictly role-gated)
-	if cfg.trustedCanaryHeader != "" && cfg.trustedCanaryRoles[id.Role] {
-		hv, _ := ctx.GetRequestState("trusted_header_val")
-		if s, _ := hv.(string); s == "" {
-			if ctx.Hook() == sdk.H02OnRequestReady {
-				s = strings.TrimSpace(ctx.RequestHeaders().Get(cfg.trustedCanaryHeader))
+		for _, g := range id.GroupIDs {
+			if cfg.excludeGroups[g] {
+				return "baseline", "excluded", cfg.baselineTarget, "exclude_group:" + g
 			}
-		} else {
+		}
+	}
+
+	// 2. Allowlist targeting (Pinned Canary; active ONLY for audience & hybrid strategies)
+	if cfg.strategy == "audience" || cfg.strategy == "hybrid" {
+		if (id.TenantID != "" && cfg.targetTenants[id.TenantID]) ||
+			(id.SubjectID != "" && cfg.targetUsers[id.SubjectID]) ||
+			(id.APIKeyID != "" && cfg.targetKeys[id.APIKeyID]) {
+			return "canary", outOutcome, cfg.canaryTarget, "target_rule"
+		}
+		for _, g := range id.GroupIDs {
+			if cfg.targetGroups[g] {
+				return "canary", outOutcome, cfg.canaryTarget, "target_group:" + g
+			}
+		}
+	}
+
+	// 3. Trusted Header routing (strictly role-gated; active ONLY for header & hybrid strategies)
+	if (cfg.strategy == "header" || cfg.strategy == "hybrid") && cfg.trustedCanaryHeader != "" && cfg.trustedCanaryRoles[id.Role] {
+		hv, _ := ctx.GetRequestState("trusted_header_val")
+		if s, _ := hv.(string); s != "" {
 			if strings.EqualFold(s, cfg.trustedCanaryHeaderValue) {
 				return "canary", outOutcome, cfg.canaryTarget, "trusted_header"
 			}
-		}
-		if ctx.Hook() == sdk.H02OnRequestReady {
+		} else if ctx.Hook() == sdk.H02OnRequestReady {
 			s := strings.TrimSpace(ctx.RequestHeaders().Get(cfg.trustedCanaryHeader))
 			if s != "" && strings.EqualFold(s, cfg.trustedCanaryHeaderValue) {
 				return "canary", outOutcome, cfg.canaryTarget, "trusted_header"
@@ -236,7 +262,12 @@ func (c *canaryRouter) evaluate(ctx *sdk.HookContext) (cohort, outcome, chosenTa
 		}
 	}
 
-	// 4. Basis-point monotonic deterministic hash [0, 10000) -> supports 0.01% increments
+	// Pure audience or pure header modes do NOT fall through to percentage split
+	if cfg.strategy == "audience" || cfg.strategy == "header" {
+		return "baseline", outOutcome, cfg.baselineTarget, "strategy_" + cfg.strategy + "_miss"
+	}
+
+	// 4. Basis-point monotonic deterministic hash [0, 10000) -> supports 0.01% increments (percentage & hybrid)
 	seed := ctx.RequestID()
 	switch cfg.stickyBy {
 	case "user":

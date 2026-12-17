@@ -165,3 +165,64 @@ func TestRolloutPGStoreIfConfigured(t *testing.T) {
 		t.Fatalf("pg.ListEvents = %+v, err=%v", evs, err)
 	}
 }
+
+func TestSyncFromComponentConfigSpeedPresetsAndIdempotency(t *testing.T) {
+	ctx := context.Background()
+	st := rollout.NewMemoryStore()
+	tStore := telemetry.NewMemoryStore()
+	var patchCalls int
+	ctrl := rollout.NewController(st, tStore, func(_ context.Context, pid, iid string, patch map[string]any, _, _ string) (string, error) {
+		patchCalls++
+		return "patched", nil
+	}, "rep-sync", time.Second)
+
+	// 1. manual mode -> returns nil without creating rollout
+	if ro, err := ctrl.SyncFromComponentConfig(ctx, "p1", "c1", "canary_router_worker", map[string]any{
+		"strategy": "percentage", "rollout_mode": "manual",
+	}, "padmin"); err != nil || ro != nil {
+		t.Fatalf("manual mode must not create rollout: ro=%+v err=%v", ro, err)
+	}
+
+	// 2. progressive fast preset -> creates [25, 50 (ManualGate), 100] and starts at 25%
+	fastCfg := map[string]any{
+		"strategy":                      "percentage",
+		"rollout_mode":                  "progressive",
+		"rollout_speed":                 "fast",
+		"step_interval_seconds":         120,
+		"min_samples_per_step":          15,
+		"manual_approval_gate":          true,
+		"guardrail_max_error_percent":   3.5,
+		"guardrail_max_p99_ms":          1500.0,
+		"guardrail_consecutive_failures": 3,
+	}
+	ro, err := ctrl.SyncFromComponentConfig(ctx, "p1", "c1", "canary_router_worker", fastCfg, "padmin")
+	if err != nil || ro == nil {
+		t.Fatalf("SyncFromComponentConfig fast: %v", err)
+	}
+	if len(ro.Steps) != 3 || ro.Steps[0].Percent != 25 || !ro.Steps[1].ManualGate || ro.Steps[2].Percent != 100 || ro.CurrentPercent != 25 {
+		t.Fatalf("unexpected fast steps: %+v", ro)
+	}
+	if ro.Guardrails.MaxErrorRate != 0.035 || ro.Guardrails.MaxP99LatencyMs != 1500 || ro.Guardrails.ConsecutiveFailures != 3 {
+		t.Fatalf("unexpected guardrails: %+v", ro.Guardrails)
+	}
+
+	// 3. Repeating identical config is idempotent (no duplicate rollout or patch)
+	prevCalls := patchCalls
+	roSame, err := ctrl.SyncFromComponentConfig(ctx, "p1", "c1", "canary_router_worker", fastCfg, "padmin")
+	if err != nil || roSame.ID != ro.ID || patchCalls != prevCalls {
+		t.Fatalf("expected idempotent reuse, got %s vs %s, patchCalls=%d/%d", roSame.ID, ro.ID, patchCalls, prevCalls)
+	}
+
+	// 4. Changing to custom steps supersedes old rollout and starts new one
+	customCfg := map[string]any{
+		"strategy":             "hybrid",
+		"rollout_mode":         "progressive",
+		"rollout_speed":        "custom",
+		"custom_steps_percent": "5, 40, 100",
+		"manual_approval_gate": false,
+	}
+	roCust, err := ctrl.SyncFromComponentConfig(ctx, "p1", "c1", "canary_router_worker", customCfg, "padmin")
+	if err != nil || roCust.ID == ro.ID || len(roCust.Steps) != 3 || roCust.Steps[0].Percent != 5 || roCust.Steps[1].ManualGate {
+		t.Fatalf("unexpected custom rollout: %+v", roCust)
+	}
+}

@@ -19,6 +19,25 @@ func (h *Handler) SetRolloutController(ctrl *rollout.Controller) {
 	h.rolloutCtrl = ctrl
 }
 
+func (h *Handler) syncRolloutsFromPublishedConfig(ctx context.Context, cfg kernel.GatewayConfig, actor string) {
+	if h.rolloutCtrl == nil {
+		return
+	}
+	for _, p := range cfg.Pipelines {
+		for _, c := range p.Components {
+			if c.Enabled != nil && !*c.Enabled {
+				continue
+			}
+			if c.Config == nil {
+				continue
+			}
+			if rm, _ := c.Config["rollout_mode"].(string); rm == "progressive" {
+				_, _ = h.rolloutCtrl.SyncFromComponentConfig(ctx, p.ID, c.ID, c.Type, c.Config, actor)
+			}
+		}
+	}
+}
+
 // PatchComponentConfig atomically updates one mounted component's Config via SnapshotManager.Reload (0 Worker restarts).
 func (h *Handler) PatchComponentConfig(
 	ctx context.Context,

@@ -3,137 +3,393 @@
   "type": "object",
   "title": "模型/渠道灰度路由组件配置",
   "additionalProperties": false,
-  "required": ["mode", "baseline_target", "canary_target", "canary_percent"],
+  "required": ["mode", "baseline_target", "canary_target"],
   "properties": {
     "mode": {
       "type": "string",
-      "title": "灰度作用域模式",
-      "description": "model 模式在 H02 重写逻辑模型；channel 模式在 H03 按目录映射选择上游渠道",
+      "title": "灰度对象类型",
+      "description": "模型灰度在 H02 轻量重写逻辑模型；渠道灰度在 H03 按目录映射切换上游渠道",
       "enum": ["model", "channel"],
-      "default": "model"
+      "x-enum-labels": {
+        "model": "模型灰度 (H02 重写逻辑模型)",
+        "channel": "渠道灰度 (H03 切换上游渠道)"
+      },
+      "default": "model",
+      "x-section": "1. 选择灰度对象（灰什么）",
+      "x-order": 10
     },
     "source_model": {
       "type": "string",
       "title": "匹配源逻辑模型",
-      "description": "留空或 * 匹配 Pipeline 全量请求；设置具体模型名则仅对该模型执行灰度",
-      "default": ""
+      "description": "留空或 * 匹配该 Pipeline 全量请求；选具体模型则仅对该模型执行灰度",
+      "default": "",
+      "x-lookup": "models",
+      "x-section": "1. 选择灰度对象（灰什么）",
+      "x-order": 20
     },
     "baseline_target": {
       "type": "string",
       "title": "基线目标 (Baseline)",
-      "description": "基线逻辑模型名或基线渠道 ID",
-      "default": "gpt-4o-mini"
+      "description": "未命中灰度的基线逻辑模型或基线渠道 ID",
+      "default": "gpt-4o-mini",
+      "x-lookup-by-field": { "field": "mode", "map": { "model": "models", "channel": "channels" } },
+      "x-section": "1. 选择灰度对象（灰什么）",
+      "x-order": 30
     },
     "canary_target": {
       "type": "string",
       "title": "灰度目标 (Canary)",
-      "description": "灰度逻辑模型名或灰度渠道 ID",
-      "default": "gpt-4o-canary"
+      "description": "命中灰度后切入的新版本模型或新渠道 ID",
+      "default": "gpt-4o-canary",
+      "x-lookup-by-field": { "field": "mode", "map": { "model": "models", "channel": "channels" } },
+      "x-section": "1. 选择灰度对象（灰什么）",
+      "x-order": 40
+    },
+
+    "strategy": {
+      "type": "string",
+      "title": "灰度策略",
+      "description": "先选定灰度方式，下方会自动切换对应策略的范围与放量选项",
+      "enum": ["percentage", "audience", "header", "hybrid"],
+      "x-enum-labels": {
+        "percentage": "按流量比例灰度（一致性哈希分流）",
+        "audience": "按用户 / 用户组 / 租户定向灰度",
+        "header": "按请求头染色灰度（Header 匹配）",
+        "hybrid": "组合策略（定向白名单 + 染色优先，其余按比例）"
+      },
+      "x-section": "2. 选择灰度策略与范围（怎么灰）",
+      "x-order": 100
     },
     "canary_percent": {
       "type": "number",
       "title": "灰度流量比例 (%)",
-      "description": "支持 0.01% 万分比精度 (0 ~ 100)",
+      "description": "当前生效比例（自动渐进模式下作为初始/当前步权重，支持 0.01% 精度）",
       "minimum": 0,
       "maximum": 100,
-      "default": 20
+      "default": 20,
+      "x-visible-when": { "field": "strategy", "in": ["percentage", "hybrid"] },
+      "x-section": "2. 选择灰度策略与范围（怎么灰）",
+      "x-order": 110
+    },
+    "sticky_by": {
+      "type": "string",
+      "title": "会话粘性分流键",
+      "description": "确保同一会话或用户在比例放大时留在灰度，不撕裂多轮对话上下文",
+      "enum": ["session", "user", "request"],
+      "x-enum-labels": {
+        "session": "按会话粘性（推荐，读 X-Session-Id）",
+        "user": "按用户粘性（读 Subject ID）",
+        "request": "按单次请求独立随机"
+      },
+      "default": "session",
+      "x-visible-when": { "field": "strategy", "in": ["percentage", "hybrid"] },
+      "x-section": "2. 选择灰度策略与范围（怎么灰）",
+      "x-order": 120
+    },
+    "sticky_header": {
+      "type": "string",
+      "title": "会话粘性 Header 名称",
+      "default": "X-Session-Id",
+      "x-visible-when": {
+        "all": [
+          { "field": "strategy", "in": ["percentage", "hybrid"] },
+          { "field": "sticky_by", "equals": "session" }
+        ]
+      },
+      "x-section": "2. 选择灰度策略与范围（怎么灰）",
+      "x-order": 125
+    },
+
+    "target_groups": {
+      "type": "array",
+      "title": "灰度目标用户组",
+      "description": "命中这些分组的请求 100% 切入灰度（可点击下方已有分组快速勾选）",
+      "items": { "type": "string" },
+      "x-lookup": "groups",
+      "x-visible-when": { "field": "strategy", "in": ["audience", "hybrid"] },
+      "x-section": "2. 选择灰度策略与范围（怎么灰）",
+      "x-order": 130
+    },
+    "target_tenants": {
+      "type": "array",
+      "title": "灰度目标租户",
+      "items": { "type": "string" },
+      "x-lookup": "tenants",
+      "x-visible-when": { "field": "strategy", "in": ["audience", "hybrid"] },
+      "x-section": "2. 选择灰度策略与范围（怎么灰）",
+      "x-order": 135
+    },
+    "target_users": {
+      "type": "array",
+      "title": "灰度目标用户 ID (Subject)",
+      "items": { "type": "string" },
+      "x-visible-when": { "field": "strategy", "in": ["audience", "hybrid"] },
+      "x-section": "2. 选择灰度策略与范围（怎么灰）",
+      "x-order": 140
+    },
+    "target_keys": {
+      "type": "array",
+      "title": "灰度目标 API Key ID",
+      "items": { "type": "string" },
+      "x-visible-when": { "field": "strategy", "in": ["audience", "hybrid"] },
+      "x-section": "2. 选择灰度策略与范围（怎么灰）",
+      "x-order": 145
+    },
+
+    "trusted_canary_header": {
+      "type": "string",
+      "title": "染色请求头名称",
+      "description": "例如 X-Force-Canary（仅对下方授权角色生效，防止外部伪造越权）",
+      "placeholder": "X-Force-Canary",
+      "x-visible-when": { "field": "strategy", "in": ["header", "hybrid"] },
+      "x-section": "2. 选择灰度策略与范围（怎么灰）",
+      "x-order": 150
+    },
+    "trusted_canary_header_value": {
+      "type": "string",
+      "title": "染色请求头匹配值",
+      "default": "true",
+      "x-visible-when": { "field": "strategy", "in": ["header", "hybrid"] },
+      "x-section": "2. 选择灰度策略与范围（怎么灰）",
+      "x-order": 155
+    },
+    "trusted_canary_roles": {
+      "type": "array",
+      "title": "允许使用染色头的身份角色",
+      "items": { "type": "string" },
+      "default": ["platform_admin", "tenant_admin"],
+      "x-visible-when": { "field": "strategy", "in": ["header", "hybrid"] },
+      "x-section": "2. 选择灰度策略与范围（怎么灰）",
+      "x-order": 160
+    },
+
+    "exclude_groups": {
+      "type": "array",
+      "title": "排除用户组（强制走基线 Baseline）",
+      "items": { "type": "string" },
+      "x-lookup": "groups",
+      "x-visible-when": { "field": "strategy", "in": ["percentage", "audience", "hybrid"] },
+      "x-section": "2. 选择灰度策略与范围（怎么灰）",
+      "x-order": 170
+    },
+    "exclude_tenants": {
+      "type": "array",
+      "title": "排除租户（强制走基线 Baseline）",
+      "items": { "type": "string" },
+      "x-lookup": "tenants",
+      "x-visible-when": { "field": "strategy", "in": ["percentage", "audience", "hybrid"] },
+      "x-section": "2. 选择灰度策略与范围（怎么灰）",
+      "x-order": 175
+    },
+    "exclude_users": {
+      "type": "array",
+      "title": "排除用户 ID（优先于灰度白名单）",
+      "items": { "type": "string" },
+      "x-visible-when": { "field": "strategy", "in": ["percentage", "audience", "hybrid"] },
+      "x-section": "2. 选择灰度策略与范围（怎么灰）",
+      "x-order": 180
+    },
+    "exclude_keys": {
+      "type": "array",
+      "title": "排除 API Key ID",
+      "items": { "type": "string" },
+      "x-visible-when": { "field": "strategy", "in": ["percentage", "audience", "hybrid"] },
+      "x-section": "2. 选择灰度策略与范围（怎么灰）",
+      "x-order": 185
+    },
+
+    "rollout_mode": {
+      "type": "string",
+      "title": "灰度到全量的推进方式",
+      "description": "选择「自动渐进放量至 100%」后，保存配置将自动启动控制面阶梯发布单",
+      "enum": ["manual", "progressive"],
+      "x-enum-labels": {
+        "manual": "手动固定（保持当前比例与范围，不自动放大）",
+        "progressive": "自动渐进放量至 100%（按阶梯速度自动推进）"
+      },
+      "default": "manual",
+      "x-visible-when": { "field": "strategy", "in": ["percentage", "hybrid"] },
+      "x-section": "3. 灰度到全量的推进速度（多快推到 100%）",
+      "x-order": 200
+    },
+    "rollout_speed": {
+      "type": "string",
+      "title": "放量速度预设",
+      "enum": ["conservative", "standard", "fast", "custom"],
+      "x-enum-labels": {
+        "conservative": "保守渐进 (1% → 5% → 20% → 50% → 100%)",
+        "standard": "标准渐进 (10% → 30% → 60% → 100%)",
+        "fast": "快速放量 (25% → 50% → 100%)",
+        "custom": "自定义阶梯百分比"
+      },
+      "default": "standard",
+      "x-visible-when": {
+        "all": [
+          { "field": "strategy", "in": ["percentage", "hybrid"] },
+          { "field": "rollout_mode", "equals": "progressive" }
+        ]
+      },
+      "x-section": "3. 灰度到全量的推进速度（多快推到 100%）",
+      "x-order": 210
+    },
+    "custom_steps_percent": {
+      "type": "string",
+      "title": "自定义阶梯序列 (%)",
+      "description": "用英文逗号分隔的递增百分比，例如 5, 20, 50, 100",
+      "default": "10, 30, 60, 100",
+      "x-visible-when": {
+        "all": [
+          { "field": "strategy", "in": ["percentage", "hybrid"] },
+          { "field": "rollout_mode", "equals": "progressive" },
+          { "field": "rollout_speed", "equals": "custom" }
+        ]
+      },
+      "x-section": "3. 灰度到全量的推进速度（多快推到 100%）",
+      "x-order": 215
+    },
+    "step_interval_seconds": {
+      "type": "integer",
+      "title": "每阶段最小观察时长 (秒)",
+      "description": "每级比例至少浸泡该时长且达到最小样本量后，自动进入下一阶梯",
+      "minimum": 0,
+      "maximum": 86400,
+      "default": 300,
+      "x-visible-when": {
+        "all": [
+          { "field": "strategy", "in": ["percentage", "hybrid"] },
+          { "field": "rollout_mode", "equals": "progressive" }
+        ]
+      },
+      "x-section": "3. 灰度到全量的推进速度（多快推到 100%）",
+      "x-order": 220
+    },
+    "min_samples_per_step": {
+      "type": "integer",
+      "title": "每阶段最小 Canary 样本数",
+      "description": "防止低流量时段因 0 错直接跳过验证阶段",
+      "minimum": 0,
+      "maximum": 1000000,
+      "default": 20,
+      "x-visible-when": {
+        "all": [
+          { "field": "strategy", "in": ["percentage", "hybrid"] },
+          { "field": "rollout_mode", "equals": "progressive" }
+        ]
+      },
+      "x-section": "3. 灰度到全量的推进速度（多快推到 100%）",
+      "x-order": 230
+    },
+    "manual_approval_gate": {
+      "type": "boolean",
+      "title": "全量前设置人工确认门禁",
+      "description": "放量至倒数第二档后自动暂停，等待管理员在「详情 / 监控」点击推进全量",
+      "default": true,
+      "x-visible-when": {
+        "all": [
+          { "field": "strategy", "in": ["percentage", "hybrid"] },
+          { "field": "rollout_mode", "equals": "progressive" }
+        ]
+      },
+      "x-section": "3. 灰度到全量的推进速度（多快推到 100%）",
+      "x-order": 240
     },
     "rollout_state": {
       "type": "string",
-      "title": "灰度发布控制状态",
+      "title": "手动运行状态",
       "enum": ["validating", "paused", "rolled_back", "completed"],
-      "default": "validating"
-    },
-    "managed_by_controller": {
-      "type": "boolean",
-      "title": "由控制面 Rollout Controller 托管状态",
-      "default": false
+      "x-enum-labels": {
+        "validating": "运行/验证中",
+        "paused": "暂停推进（保持当前配置）",
+        "rolled_back": "已回滚 (强制 0% Baseline)",
+        "completed": "已全量 (强制 100% Canary)"
+      },
+      "default": "validating",
+      "x-visible-when": { "field": "rollout_mode", "not_equals": "progressive" },
+      "x-section": "3. 灰度到全量的推进速度（多快推到 100%）",
+      "x-order": 250
     },
     "release_id": {
       "type": "string",
-      "title": "发布批次 ID",
-      "default": "rel-canary-001"
+      "title": "发布批次 ID (可选)",
+      "default": "rel-canary-001",
+      "x-visible-when": { "field": "rollout_mode", "equals": "__hidden_in_form__" },
+      "x-section": "3. 灰度到全量的推进速度（多快推到 100%）",
+      "x-order": 260
     },
     "required_requests": {
       "type": "integer",
       "title": "阶段放量验证样本目标数",
       "minimum": 1,
       "maximum": 1000000,
-      "default": 50
+      "default": 50,
+      "x-visible-when": { "field": "rollout_mode", "equals": "__hidden_in_form__" },
+      "x-section": "3. 灰度到全量的推进速度（多快推到 100%）",
+      "x-order": 270
+    },
+    "managed_by_controller": {
+      "type": "boolean",
+      "title": "由控制面 Rollout Controller 托管状态",
+      "default": false,
+      "x-visible-when": { "field": "rollout_mode", "equals": "__hidden_in_form__" },
+      "x-section": "3. 灰度到全量的推进速度（多快推到 100%）",
+      "x-order": 280
     },
     "state_sync_interval_ms": {
       "type": "integer",
       "title": "Worker 节流状态同步周期 (ms)",
       "minimum": 100,
       "maximum": 60000,
-      "default": 1000
+      "default": 1000,
+      "x-visible-when": { "field": "rollout_mode", "equals": "__hidden_in_form__" },
+      "x-section": "3. 灰度到全量的推进速度（多快推到 100%）",
+      "x-order": 290
     },
-    "exclude_tenants": {
-      "type": "array",
-      "title": "排除租户名单 (锁定 Baseline)",
-      "items": { "type": "string" }
+
+    "guardrail_max_error_percent": {
+      "type": "number",
+      "title": "异常自动回滚：Canary 错误率上限 (%)",
+      "description": "超出即累计异常计数，连续达标自动回滚至 0% Baseline（0 表示不限）",
+      "minimum": 0,
+      "maximum": 100,
+      "default": 5,
+      "x-visible-when": {
+        "all": [
+          { "field": "strategy", "in": ["percentage", "hybrid"] },
+          { "field": "rollout_mode", "equals": "progressive" }
+        ]
+      },
+      "x-section": "4. 异常自动回滚护栏（SLA 保护）",
+      "x-order": 300
     },
-    "exclude_groups": {
-      "type": "array",
-      "title": "排除用户组名单 (锁定 Baseline)",
-      "items": { "type": "string" }
+    "guardrail_max_p99_ms": {
+      "type": "number",
+      "title": "异常自动回滚：P99 延迟上限 (ms)",
+      "minimum": 0,
+      "maximum": 600000,
+      "default": 2000,
+      "x-visible-when": {
+        "all": [
+          { "field": "strategy", "in": ["percentage", "hybrid"] },
+          { "field": "rollout_mode", "equals": "progressive" }
+        ]
+      },
+      "x-section": "4. 异常自动回滚护栏（SLA 保护）",
+      "x-order": 310
     },
-    "exclude_users": {
-      "type": "array",
-      "title": "排除用户名单 (锁定 Baseline)",
-      "items": { "type": "string" }
-    },
-    "exclude_keys": {
-      "type": "array",
-      "title": "排除 API Key ID 名单",
-      "items": { "type": "string" }
-    },
-    "target_tenants": {
-      "type": "array",
-      "title": "优先灰度租户白名单",
-      "items": { "type": "string" }
-    },
-    "target_groups": {
-      "type": "array",
-      "title": "优先灰度用户组",
-      "items": { "type": "string" }
-    },
-    "target_users": {
-      "type": "array",
-      "title": "优先灰度用户白名单",
-      "items": { "type": "string" }
-    },
-    "target_keys": {
-      "type": "array",
-      "title": "优先灰度 API Key ID 白名单",
-      "items": { "type": "string" }
-    },
-    "trusted_canary_header": {
-      "type": "string",
-      "title": "受信任灰度染色 Header",
-      "default": ""
-    },
-    "trusted_canary_header_value": {
-      "type": "string",
-      "title": "受信任染色 Header 匹配值",
-      "default": "true"
-    },
-    "trusted_canary_roles": {
-      "type": "array",
-      "title": "允许使用染色 Header 的身份角色",
-      "items": { "type": "string" },
-      "default": ["platform_admin", "tenant_admin"]
-    },
-    "sticky_by": {
-      "type": "string",
-      "title": "会话粘性分流键",
-      "enum": ["session", "user", "request"],
-      "default": "session"
-    },
-    "sticky_header": {
-      "type": "string",
-      "title": "会话粘性 Header 名称",
-      "default": "X-Session-Id"
+    "guardrail_consecutive_failures": {
+      "type": "integer",
+      "title": "触发自动回滚所需的连续越线周期数",
+      "minimum": 1,
+      "maximum": 20,
+      "default": 2,
+      "x-visible-when": {
+        "all": [
+          { "field": "strategy", "in": ["percentage", "hybrid"] },
+          { "field": "rollout_mode", "equals": "progressive" }
+        ]
+      },
+      "x-section": "4. 异常自动回滚护栏（SLA 保护）",
+      "x-order": 320
     }
   }
 }
