@@ -817,16 +817,7 @@ func buildStatusBadge(raw string, statusMap map[string]string) *ResolvedStatusBa
 }
 
 func buildSteps(raw any) []ResolvedStepItem {
-	arr, ok := raw.([]any)
-	if !ok {
-		return nil
-	}
-	var out []ResolvedStepItem
-	for _, it := range arr {
-		m, ok := it.(map[string]any)
-		if !ok {
-			continue
-		}
+	appendMap := func(out []ResolvedStepItem, m map[string]any) []ResolvedStepItem {
 		id, _ := m["id"].(string)
 		label, _ := m["label"].(string)
 		status, _ := m["status"].(string)
@@ -835,7 +826,20 @@ func buildSteps(raw any) []ResolvedStepItem {
 		} else {
 			status = strings.ToLower(status)
 		}
-		out = append(out, ResolvedStepItem{ID: id, Label: fallbackStr(label, id), Status: status})
+		return append(out, ResolvedStepItem{ID: id, Label: fallbackStr(label, id), Status: status})
+	}
+	var out []ResolvedStepItem
+	switch arr := raw.(type) {
+	case []any:
+		for _, it := range arr {
+			if m, ok := it.(map[string]any); ok {
+				out = appendMap(out, m)
+			}
+		}
+	case []map[string]any:
+		for _, m := range arr {
+			out = appendMap(out, m)
+		}
 	}
 	return out
 }

@@ -2642,10 +2642,93 @@
           bar.appendChild(el("span", "text-sm muted", "通用自描述渲染 · 只读查询不写配置、不触发 Reload"));
           tabBody.appendChild(bar);
 
+          const rolloutSlot = el("div");
           const diagSlot = el("div");
           const gridSlot = el("div");
+          tabBody.appendChild(rolloutSlot);
           tabBody.appendChild(diagSlot);
           tabBody.appendChild(gridSlot);
+
+          async function loadRolloutControls() {
+            clearEl(rolloutSlot);
+            if (!opts.instance_id) return;
+            try {
+              const rQs = buildQueryString({ pipeline_id: opts.pipeline_id, instance_id: opts.instance_id });
+              const rRes = await apiFetch("/api/v1/rollouts" + rQs);
+              const list = rRes.rollouts || [];
+              if (list.length === 0) return;
+              const ro = list[0];
+              const box = el("div", "obs-diag-banner");
+              const toneMap = { running: "warn", completed: "ok", paused: "neutral", rolled_back: "danger", draft: "neutral" };
+              box.appendChild(buildStatusTag("发布单: " + ro.status, toneMap[ro.status] || "neutral"));
+              box.appendChild(el("span", "mono num", "步进 " + (ro.current_step + 1) + "/" + ((ro.steps && ro.steps.length) || 1) + " · 权重 " + Number(ro.current_percent || 0).toFixed(2) + "%"));
+              if (ro.last_eval_summary) {
+                box.appendChild(el("span", "mono text-sm muted", ro.last_eval_summary));
+              }
+              if (ro.last_reason) {
+                box.appendChild(el("span", "text-sm muted", "(" + ro.last_reason + ")"));
+              }
+              if (isPlatformAdmin()) {
+                const actBox = el("div", "row-actions");
+                const runAction = async function (ep, extra, msg) {
+                  try {
+                    await apiFetch("/api/v1/rollouts/" + ep, { method: "POST", json: Object.assign({ id: ro.id }, extra || {}) });
+                    showToast(msg, "success");
+                    await loadDashboard();
+                    if (typeof refreshAfterComponentMutation === "function") {
+                      refreshAfterComponentMutation();
+                    }
+                  } catch (err) {
+                    showToast("灰度控制失败: " + (err.message || String(err)), "error");
+                  }
+                };
+                if (ro.status === "draft") {
+                  const b = el("button", "btn btn-primary btn-sm", "启动灰度");
+                  b.type = "button";
+                  b.addEventListener("click", function () { runAction("start", {}, "已启动灰度发布"); });
+                  actBox.appendChild(b);
+                }
+                if (ro.status === "running") {
+                  const b = el("button", "btn btn-secondary btn-sm", "暂停");
+                  b.type = "button";
+                  b.addEventListener("click", function () { runAction("pause", { reason: "UI manual pause" }, "已暂停推进（保持当前权重）"); });
+                  actBox.appendChild(b);
+                }
+                if (ro.status === "paused") {
+                  const b = el("button", "btn btn-primary btn-sm", "恢复");
+                  b.type = "button";
+                  b.addEventListener("click", function () { runAction("resume", { reason: "UI manual resume" }, "已恢复自动灰度"); });
+                  actBox.appendChild(b);
+                }
+                if (ro.status === "running" || ro.status === "paused") {
+                  const pBtn = el("button", "btn btn-secondary btn-sm", "推进下一步");
+                  pBtn.type = "button";
+                  pBtn.addEventListener("click", function () { runAction("promote", { full: false, reason: "UI promote step" }, "已推进至下一灰度阶梯"); });
+                  actBox.appendChild(pBtn);
+
+                  const fBtn = el("button", "btn btn-primary btn-sm", "全量完成");
+                  fBtn.type = "button";
+                  fBtn.addEventListener("click", async function () {
+                    const ok = await showConfirm({ title: "确认全量完成", message: "确定将灰度流量直接推至 100% 吗？", confirmText: "全量 100%" });
+                    if (ok) runAction("promote", { full: true, reason: "UI promote 100%" }, "已全量切流完成");
+                  });
+                  actBox.appendChild(fBtn);
+
+                  const rbBtn = el("button", "btn btn-danger-outline btn-sm", "回滚至 0%");
+                  rbBtn.type = "button";
+                  rbBtn.addEventListener("click", async function () {
+                    const ok = await showConfirm({ title: "确认灰度回滚", message: "确定立即将灰度权重切回 0%（全走 Baseline）吗？", confirmText: "立即回滚", danger: true });
+                    if (ok) runAction("rollback", { reason: "UI manual rollback" }, "已回滚至 0% Baseline");
+                  });
+                  actBox.appendChild(rbBtn);
+                }
+                box.appendChild(actBox);
+              }
+              rolloutSlot.appendChild(box);
+            } catch (_ignore) {
+              // Rollout controller optional
+            }
+          }
 
           async function loadDashboard() {
             selectedVersion = verSel.value;
@@ -2660,7 +2743,10 @@
               since: dashSince
             });
             try {
-              const res = await apiFetch("/api/v1/components/dashboard" + qs);
+              const [res] = await Promise.all([
+                apiFetch("/api/v1/components/dashboard" + qs),
+                loadRolloutControls()
+              ]);
               // Populate version switcher from persisted descriptors
               const versions = res.versions || [];
               if (versions.length > 0) {

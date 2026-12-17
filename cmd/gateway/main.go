@@ -25,6 +25,7 @@ import (
 	"llm-gateway/internal/quota"
 	"llm-gateway/internal/replica"
 	"llm-gateway/internal/resources"
+	"llm-gateway/internal/rollout"
 	"llm-gateway/internal/telemetry"
 	"llm-gateway/internal/transport"
 	"llm-gateway/internal/web"
@@ -277,6 +278,25 @@ func main() {
 	controlHandler.SetCredentialStore(creds)
 	controlHandler.SetV12Services(engine, bundleStore, sup, resReg, repStore, rec, *replicaID)
 	controlHandler.SetObservability(telStore, telIngester)
+
+	var roStore rollout.Store
+	if *pgDSN != "" {
+		pgR, err := rollout.NewPGStore(context.Background(), *pgDSN)
+		if err != nil {
+			log.Fatalf("init rollout pg store: %v", err)
+		}
+		defer pgR.Close()
+		roStore = pgR
+	} else {
+		roStore = rollout.NewMemoryStore()
+	}
+	rolloutCtrl := rollout.NewController(roStore, telStore, func(pctx context.Context, pid, iid string, patch map[string]any, actor, reason string) (string, error) {
+		return controlHandler.PatchComponentConfig(pctx, pid, iid, "", patch, actor, reason)
+	}, *replicaID, 2*time.Second)
+	controlHandler.SetRolloutController(rolloutCtrl)
+	rolloutCtrl.Start(repCtx)
+	defer rolloutCtrl.Stop()
+
 	webHandler := web.Handler()
 
 	mux := http.NewServeMux()

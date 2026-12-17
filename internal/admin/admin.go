@@ -20,6 +20,7 @@ import (
 	"llm-gateway/internal/kernel"
 	"llm-gateway/internal/replica"
 	"llm-gateway/internal/resources"
+	"llm-gateway/internal/rollout"
 	"llm-gateway/internal/telemetry"
 	"llm-gateway/internal/worker"
 )
@@ -59,10 +60,12 @@ type Handler struct {
 	replicaID      string
 	telemetryStore telemetry.Store
 	telemetryIng   *telemetry.Ingester
+	rolloutCtrl    *rollout.Controller
 
 	mode      string
 	startedAt time.Time
 
+	patchMu    sync.Mutex
 	mu         sync.Mutex
 	history    []ConfigVersion
 	activeCfg  kernel.GatewayConfig
@@ -316,6 +319,24 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.handleComponentDashboard(w, r, id, snap)
 	case "/api/v1/telemetry/diagnostics":
 		h.handleTelemetryDiagnostics(w, r, id)
+	case "/api/v1/components/config/patch":
+		h.handleComponentConfigPatch(w, r, id)
+	case "/api/v1/rollouts":
+		h.handleRollouts(w, r, id)
+	case "/api/v1/rollouts/detail":
+		h.handleRolloutDetail(w, r, id)
+	case "/api/v1/rollouts/start":
+		h.handleRolloutAction(w, r, id, "start")
+	case "/api/v1/rollouts/pause":
+		h.handleRolloutAction(w, r, id, "pause")
+	case "/api/v1/rollouts/resume":
+		h.handleRolloutAction(w, r, id, "resume")
+	case "/api/v1/rollouts/promote":
+		h.handleRolloutAction(w, r, id, "promote")
+	case "/api/v1/rollouts/rollback":
+		h.handleRolloutAction(w, r, id, "rollback")
+	case "/api/v1/rollouts/weight":
+		h.handleRolloutAction(w, r, id, "weight")
 	default:
 		writeJSONError(w, http.StatusNotFound, "NOT_FOUND", "endpoint not found")
 	}

@@ -5,6 +5,7 @@ entrypoint: bin/canary_router_worker
 hooks:
   - OnRequestReady
   - BeforeUpstreamAttempt
+  - OnUpstreamAttemptEnd
 services:
   - inc_metric
   - telemetry_batch
@@ -17,7 +18,7 @@ capabilities:
     version: "1"
     required: true
 schema: config.schema.json
-description: Independent model/channel canary rollout router using GroupIDs, sticky hashing, zero-body patches, Metrics/Logs/Trace, and ScopedState CAS
+description: Production model/channel canary router with basis-point monotonic sticky hash, ACL targeting, H06 upstream SLA telemetry, and throttled ScopedState sync
 
 observability:
   metrics:
@@ -31,20 +32,45 @@ observability:
         - name: cohort
           allowed_values: ["canary", "baseline"]
         - name: outcome
-          allowed_values: ["routed", "paused_fallback", "excluded"]
+          allowed_values: ["routed", "excluded", "paused_hold", "rollback_fallback"]
     - name: observed_canary_percent
       title: 实测灰度占比
       category: business
       type: gauge
       unit: "%"
       aggregation: avg
-    - name: canary_decision_latency_ms
-      title: 灰度判定耗时分布
+    - name: canary_upstream_requests_total
+      title: 上游实际执行结果对照
+      category: business
+      type: counter
+      unit: req
+      aggregation: sum
+      dimensions:
+        - name: cohort
+          allowed_values: ["canary", "baseline"]
+        - name: outcome
+          allowed_values: ["ok", "error"]
+    - name: canary_upstream_latency_ms
+      title: 上游真实响应耗时分布
       category: runtime
       type: histogram
       unit: ms
       aggregation: bucket_merge
-      buckets: [0.5, 1, 5, 10, 25, 50]
+      buckets: [10, 50, 100, 250, 500, 1000, 2500, 5000]
+      dimensions:
+        - name: cohort
+          allowed_values: ["canary", "baseline"]
+    - name: canary_tokens_total
+      title: 灰度 Token 消耗对照
+      category: business
+      type: counter
+      unit: tok
+      aggregation: sum
+      dimensions:
+        - name: cohort
+          allowed_values: ["canary", "baseline"]
+        - name: kind
+          allowed_values: ["prompt", "completion"]
 
 state_views:
   - name: release_view
@@ -62,6 +88,8 @@ state_views:
         type: number
       - name: total_hits
         type: number
+      - name: guardrail_note
+        type: string
 
 dashboard:
   version: 1
@@ -78,6 +106,7 @@ dashboard:
       type: status
       status_map:
         validating: warn
+        running: warn
         completed: ok
         paused: neutral
         rolled_back: danger
@@ -108,16 +137,16 @@ dashboard:
         kind: metric
         ref: observed_canary_percent
     - id: cohort_dist
-      title: Canary vs Baseline 分流占比
+      title: Canary vs Baseline 上游结果对照
       type: distribution
       unit: req
       source:
         kind: metric
-        ref: canary_requests_total
+        ref: canary_upstream_requests_total
     - id: decision_latency
-      title: 灰度判定耗时直方图与分位
+      title: 上游响应耗时直方图与分位 (H06)
       type: table
       unit: ms
       source:
         kind: metric
-        ref: canary_decision_latency_ms
+        ref: canary_upstream_latency_ms

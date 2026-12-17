@@ -1,7 +1,7 @@
-# LLM Gateway 灰度发布（渐进式交付）设计方案（草案 · 待复审）
+# LLM Gateway 灰度发布（渐进式交付）设计方案（定稿 · Route B 已落地验证）
 
-> **状态**：方案沉淀草案（已完成对齐，**待下一轮关联开发任务完成后重新审视与定稿**）  
-> **核心原则**：**零重构 Kernel** —— Pipeline 编排与安全基线完全由主控掌握，流量切分下沉给可独立插拔的 Component（支持标准 ZIP Worker），灰度发布节奏与自愈回滚由控制面状态机统一驱动。
+> **状态**：**已按 Route B 定稿并完成工程实现、全量 PG+Redis `-race` 测试与 Chromium E2E 实测**  
+> **核心原则**：**零重构 Kernel** —— Pipeline 编排与安全基线完全由主控掌握，流量切分下沉给可独立插拔的 Component（支持标准 ZIP Worker），轻量级控制面控制器消费 v1.4 聚合指标驱动步进、暂停、恢复与自动回滚，通用控制台复用 v1.5 自描述 7 类 Widget。
 
 ---
 
@@ -144,4 +144,19 @@ Draft ─► Running (Step i) ◄──► Paused ─► Completed (100%)
 2. **后续增量迭代（若需自动渐进推进引擎）的最小收敛边界**：
    - 如后续需要“无人值守自动按错误率/耗时 SLA 定时递增比例、自动暂停与回滚”，建议**仅新增异步控制面控制器循环**读取 `telemetry.Store` 中的组件 `MetricAggregateResult`（如 `canary_requests_total` 错误率、`canary_decision_latency_ms` P99）并调用标准 `/api/v1/config/publish`（或更新组件 Desired Config）触发标准快照 Reload；
    - **仍不修改 Kernel 数据面，不在 Web 前端硬编码“灰度专用页面”**——所有自动化步进状态继续回写 `release_view` 并由通用 7 类 Widget 自动呈现。
+
+---
+
+## Route B 定稿落地清单与实测结论
+
+1. **生产级数据面组件（[examples/components/canary_router_worker](file:///Users/lelin/antigravity/llm-gateway/examples/components/canary_router_worker/main.go)）**：
+   - `source_model` 模型级精准过滤；`exclude_*` > `target_*` > 角色门禁 `trusted_canary_header` > SHA-256 万分比单调一致性哈希（`0.01%` 精度）。
+   - 修复 `paused` 语义（保持当前权重并标记 `paused_hold`，与 `rolled_back` 强制 0% 区分）。
+   - 移除热路径同步 `CompareAndSet`：改为 `H06 (OnUpstreamAttemptEnd)` 挂载上报 `canary_upstream_requests_total`、`canary_upstream_latency_ms`、`canary_tokens_total`，非托管模式下单飞限频同步 `release_view`。
+2. **轻量控制面控制器（[internal/rollout](file:///Users/lelin/antigravity/llm-gateway/internal/rollout/controller.go) + [rollout_api.go](file:///Users/lelin/antigravity/llm-gateway/internal/admin/rollout_api.go)）**：
+   - Memory/PostgreSQL CAS 存储（`gateway_canary_rollouts`、`gateway_canary_events`）、`PatchComponentConfig`（`POST /api/v1/components/config/patch`，0 Worker 重启）、自动步进/最小样本/浸泡时长/人工审批门禁/`paused` 期持续护栏巡检及连续超限自动回滚至 `0%`。
+   - API 鉴权：`GET/POST /api/v1/rollouts`、`GET /api/v1/rollouts/detail`、`POST /api/v1/rollouts/{start,pause,resume,promote,rollback,weight}`（写操作严格限 `platform_admin`）。
+3. **无专用前端页面（复用 [app.js](file:///Users/lelin/antigravity/llm-gateway/internal/web/static/app.js) 通用组件详情抽屉）**：
+   - 在 `运营统计` Tab 顶部有发布单时按需挂载紧凑控制条（`暂停` / `恢复` / `推进下一步` / `全量完成` / `回滚至 0%`），其余全部 7 类 Widget 直接由 `manifest.yaml` 自描述与 `ScopedState` 驱动，已通过 Chromium 实机验证（[final_step_45.png](file:///Users/lelin/.gemini/antigravity/brain/d20a8e6d-b838-4963-9b83-023b55a17bc0/browser_evidence/4f30850a-685e-4ad7-ba15-82c01431fb3c/final_step_45.png)）。
+
 

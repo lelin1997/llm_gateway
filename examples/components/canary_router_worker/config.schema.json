@@ -12,6 +12,12 @@
       "enum": ["model", "channel"],
       "default": "model"
     },
+    "source_model": {
+      "type": "string",
+      "title": "匹配源逻辑模型",
+      "description": "留空或 * 匹配 Pipeline 全量请求；设置具体模型名则仅对该模型执行灰度",
+      "default": ""
+    },
     "baseline_target": {
       "type": "string",
       "title": "基线目标 (Baseline)",
@@ -25,17 +31,23 @@
       "default": "gpt-4o-canary"
     },
     "canary_percent": {
-      "type": "integer",
+      "type": "number",
       "title": "灰度流量比例 (%)",
+      "description": "支持 0.01% 万分比精度 (0 ~ 100)",
       "minimum": 0,
       "maximum": 100,
       "default": 20
     },
     "rollout_state": {
       "type": "string",
-      "title": "人工发布控制状态",
+      "title": "灰度发布控制状态",
       "enum": ["validating", "paused", "rolled_back", "completed"],
       "default": "validating"
+    },
+    "managed_by_controller": {
+      "type": "boolean",
+      "title": "由控制面 Rollout Controller 托管状态",
+      "default": false
     },
     "release_id": {
       "type": "string",
@@ -49,6 +61,38 @@
       "maximum": 1000000,
       "default": 50
     },
+    "state_sync_interval_ms": {
+      "type": "integer",
+      "title": "Worker 节流状态同步周期 (ms)",
+      "minimum": 100,
+      "maximum": 60000,
+      "default": 1000
+    },
+    "exclude_tenants": {
+      "type": "array",
+      "title": "排除租户名单 (锁定 Baseline)",
+      "items": { "type": "string" }
+    },
+    "exclude_groups": {
+      "type": "array",
+      "title": "排除用户组名单 (锁定 Baseline)",
+      "items": { "type": "string" }
+    },
+    "exclude_users": {
+      "type": "array",
+      "title": "排除用户名单 (锁定 Baseline)",
+      "items": { "type": "string" }
+    },
+    "exclude_keys": {
+      "type": "array",
+      "title": "排除 API Key ID 名单",
+      "items": { "type": "string" }
+    },
+    "target_tenants": {
+      "type": "array",
+      "title": "优先灰度租户白名单",
+      "items": { "type": "string" }
+    },
     "target_groups": {
       "type": "array",
       "title": "优先灰度用户组",
@@ -59,16 +103,37 @@
       "title": "优先灰度用户白名单",
       "items": { "type": "string" }
     },
-    "exclude_users": {
+    "target_keys": {
       "type": "array",
-      "title": "灰度排除名单",
+      "title": "优先灰度 API Key ID 白名单",
       "items": { "type": "string" }
+    },
+    "trusted_canary_header": {
+      "type": "string",
+      "title": "受信任灰度染色 Header",
+      "default": ""
+    },
+    "trusted_canary_header_value": {
+      "type": "string",
+      "title": "受信任染色 Header 匹配值",
+      "default": "true"
+    },
+    "trusted_canary_roles": {
+      "type": "array",
+      "title": "允许使用染色 Header 的身份角色",
+      "items": { "type": "string" },
+      "default": ["platform_admin", "tenant_admin"]
     },
     "sticky_by": {
       "type": "string",
       "title": "会话粘性分流键",
       "enum": ["session", "user", "request"],
       "default": "session"
+    },
+    "sticky_header": {
+      "type": "string",
+      "title": "会话粘性 Header 名称",
+      "default": "X-Session-Id"
     }
   }
 }
