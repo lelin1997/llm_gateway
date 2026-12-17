@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"strconv"
 	"strings"
@@ -112,6 +113,8 @@ type CreateRolloutInput struct {
 	PipelineID  string          `json:"pipeline_id"`
 	InstanceID  string          `json:"instance_id"`
 	ComponentID string          `json:"component_id,omitempty"`
+	RuleID      string          `json:"rule_id,omitempty"`
+	SourceModel string          `json:"source_model,omitempty"`
 	ReleaseID   string          `json:"release_id,omitempty"`
 	Steps       []RolloutStep   `json:"steps,omitempty"`
 	Guardrails  GuardrailPolicy `json:"guardrails,omitempty"`
@@ -162,6 +165,8 @@ func (c *Controller) CreateRollout(ctx context.Context, in CreateRolloutInput, a
 		PipelineID:     in.PipelineID,
 		InstanceID:     in.InstanceID,
 		ComponentID:    in.ComponentID,
+		RuleID:         in.RuleID,
+		SourceModel:    in.SourceModel,
 		ReleaseID:      in.ReleaseID,
 		Status:         StatusDraft,
 		CurrentStep:    0,
@@ -482,6 +487,26 @@ func cfgStr(m map[string]any, k, def string) string {
 	return def
 }
 
+func parseCommaPercents(raw string) ([]float64, error) {
+	parts := strings.Split(raw, ",")
+	var out []float64
+	for _, p := range parts {
+		s := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(p), "%"))
+		if s == "" {
+			continue
+		}
+		v, err := strconv.ParseFloat(s, 64)
+		if err != nil || v < 0 || v > 100 {
+			return nil, fmt.Errorf("invalid custom step percent %q", p)
+		}
+		out = append(out, math.Round(v*100)/100)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("custom_steps_percent must contain at least one percentage")
+	}
+	return out, nil
+}
+
 func parseStepPercents(speed, customRaw string) ([]float64, error) {
 	switch speed {
 	case "conservative":
@@ -491,43 +516,115 @@ func parseStepPercents(speed, customRaw string) ([]float64, error) {
 	case "fast":
 		return []float64{25, 50, 100}, nil
 	case "custom":
-		parts := strings.Split(customRaw, ",")
-		var out []float64
-		for _, p := range parts {
-			s := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(p), "%"))
-			if s == "" {
-				continue
-			}
-			v, err := strconv.ParseFloat(s, 64)
-			if err != nil || v < 0 || v > 100 {
-				return nil, fmt.Errorf("invalid custom step percent %q", p)
-			}
-			out = append(out, v)
-		}
-		if len(out) == 0 {
-			return nil, fmt.Errorf("custom_steps_percent must contain at least one percentage")
-		}
-		return out, nil
+		return parseCommaPercents(customRaw)
 	default:
 		return nil, fmt.Errorf("unknown rollout_speed %q", speed)
 	}
 }
 
-// SyncFromComponentConfig translates progressive rollout UI fields inside a Component's Config
-// into an active Route B RolloutRecord, idempotently updating only when steps or guardrails changed.
-func (c *Controller) SyncFromComponentConfig(ctx context.Context, pipelineID, instanceID, componentID string, cfg map[string]any, actor string) (*RolloutRecord, error) {
-	if c == nil || cfg == nil {
-		return nil, nil
-	}
-	mode := cfgStr(cfg, "rollout_mode", "manual")
-	if mode != "progressive" {
-		return nil, nil
-	}
-	strategy := cfgStr(cfg, "strategy", "percentage")
-	if strategy != "percentage" && strategy != "hybrid" {
-		return nil, nil
+func parsePacingSteps(cfg map[string]any) ([]RolloutStep, error) {
+	pacing := cfgStr(cfg, "pacing_mode", "")
+	minSamples := int64(cfgFloat(cfg, "min_samples_per_step", 20))
+	if minSamples < 0 {
+		minSamples = 0
 	}
 
+	switch pacing {
+	case "step_interval":
+		start := cfgFloat(cfg, "start_percent", 5)
+		if start < 0 {
+			start = 0
+		}
+		if start > 100 {
+			start = 100
+		}
+		inc := cfgFloat(cfg, "step_increment", 15)
+		if inc <= 0 {
+			inc = 15
+		}
+		soakSec := int(cfgFloat(cfg, "step_interval_seconds", 60))
+		if soakSec < 0 {
+			soakSec = 0
+		}
+		var steps []RolloutStep
+		cur := math.Round(start*100) / 100
+		for i := 0; i < 100; i++ {
+			if cur >= 100 {
+				steps = append(steps, RolloutStep{Percent: 100, SoakSeconds: 0, MinSamples: 0})
+				break
+			}
+			steps = append(steps, RolloutStep{Percent: cur, SoakSeconds: soakSec, MinSamples: minSamples})
+			next := math.Round((cur+inc)*100) / 100
+			if next <= cur {
+				next = cur + 1
+			}
+			cur = next
+		}
+		if len(steps) == 0 || steps[len(steps)-1].Percent < 100 {
+			steps = append(steps, RolloutStep{Percent: 100, SoakSeconds: 0, MinSamples: 0})
+		}
+		return steps, nil
+
+	case "custom_steps":
+		raw := cfgStr(cfg, "custom_steps_percent", "")
+		if raw == "" {
+			raw = cfgStr(cfg, "steps_percent", "5,20,50,100")
+		}
+		pcts, err := parseCommaPercents(raw)
+		if err != nil {
+			return nil, err
+		}
+		soakSec := int(cfgFloat(cfg, "step_interval_seconds", 60))
+		if soakSec < 0 {
+			soakSec = 0
+		}
+		steps := make([]RolloutStep, len(pcts))
+		for i, p := range pcts {
+			if i == len(pcts)-1 && p >= 100 {
+				steps[i] = RolloutStep{Percent: p, SoakSeconds: 0, MinSamples: 0}
+			} else {
+				steps[i] = RolloutStep{Percent: p, SoakSeconds: soakSec, MinSamples: minSamples}
+			}
+		}
+		return steps, nil
+
+	case "linear_duration":
+		start := cfgFloat(cfg, "start_percent", 5)
+		if start < 0 {
+			start = 0
+		}
+		if start > 100 {
+			start = 100
+		}
+		totalMin := cfgFloat(cfg, "total_duration_minutes", 30)
+		if totalMin <= 0 {
+			totalMin = 1
+		}
+		slices := int(cfgFloat(cfg, "linear_slices", 10))
+		if slices < 2 {
+			slices = 2
+		}
+		if slices > 100 {
+			slices = 100
+		}
+		sliceSoak := int(math.Round((totalMin * 60.0) / float64(slices-1)))
+		if sliceSoak < 1 {
+			sliceSoak = 1
+		}
+		steps := make([]RolloutStep, slices)
+		for i := 0; i < slices; i++ {
+			if i == slices-1 {
+				steps[i] = RolloutStep{Percent: 100, SoakSeconds: 0, MinSamples: 0}
+				continue
+			}
+			frac := float64(i) / float64(slices-1)
+			pct := math.Round((start+(100.0-start)*frac)*100) / 100
+			steps[i] = RolloutStep{Percent: pct, SoakSeconds: sliceSoak, MinSamples: minSamples}
+		}
+		return steps, nil
+	}
+
+	// Legacy rollout_speed fallback (conservative / standard / fast / custom)
 	speed := cfgStr(cfg, "rollout_speed", "standard")
 	pcts, err := parseStepPercents(speed, cfgStr(cfg, "custom_steps_percent", ""))
 	if err != nil {
@@ -537,12 +634,7 @@ func (c *Controller) SyncFromComponentConfig(ctx context.Context, pipelineID, in
 	if soakSec < 0 {
 		soakSec = 0
 	}
-	minSamples := int64(cfgFloat(cfg, "min_samples_per_step", 20))
-	if minSamples < 0 {
-		minSamples = 0
-	}
 	manualGate := cfgBool(cfg, "manual_approval_gate", true)
-
 	steps := make([]RolloutStep, len(pcts))
 	for i, p := range pcts {
 		isLast := i == len(pcts)-1
@@ -560,21 +652,57 @@ func (c *Controller) SyncFromComponentConfig(ctx context.Context, pipelineID, in
 			ManualGate:  gate,
 		}
 	}
+	return steps, nil
+}
 
-	maxErrPct := cfgFloat(cfg, "guardrail_max_error_percent", 5)
-	if maxErrPct < 0 {
-		maxErrPct = 0
+// SyncFromComponentConfig translates progressive rollout UI fields inside a rule (or flat legacy Component Config)
+// into an active Route B RolloutRecord, idempotently updating only when steps or guardrails changed.
+func (c *Controller) SyncFromComponentConfig(ctx context.Context, pipelineID, instanceID, componentID, ruleID, sourceModel string, cfg map[string]any, actor string) (*RolloutRecord, error) {
+	if c == nil || cfg == nil {
+		return nil, nil
 	}
-	maxP99 := cfgFloat(cfg, "guardrail_max_p99_ms", 2000)
+	managed := cfgBool(cfg, "managed_by_controller", false)
+	mode := cfgStr(cfg, "rollout_mode", "manual")
+	if !managed && mode != "progressive" {
+		return nil, nil
+	}
+	strategy := cfgStr(cfg, "strategy", "percentage")
+	if strategy != "percentage" && strategy != "hybrid" {
+		return nil, nil
+	}
+
+	steps, err := parsePacingSteps(cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	var maxErrRate float64
+	if _, ok := cfg["max_error_rate"]; ok {
+		maxErrRate = cfgFloat(cfg, "max_error_rate", 0.1)
+	} else {
+		maxErrRate = cfgFloat(cfg, "guardrail_max_error_percent", 5) / 100.0
+	}
+	if maxErrRate < 0 {
+		maxErrRate = 0
+	}
+	var maxP99 float64
+	if _, ok := cfg["max_p95_latency_ms"]; ok {
+		maxP99 = cfgFloat(cfg, "max_p95_latency_ms", 5000)
+	} else {
+		maxP99 = cfgFloat(cfg, "guardrail_max_p99_ms", 2000)
+	}
 	if maxP99 < 0 {
 		maxP99 = 0
 	}
-	consec := int(cfgFloat(cfg, "guardrail_consecutive_failures", 2))
+	consec := int(cfgFloat(cfg, "guardrail_consecutive_failures", 1))
+	if _, ok := cfg["guardrail_max_error_percent"]; ok && cfg["guardrail_consecutive_failures"] == nil {
+		consec = 2
+	}
 	if consec < 1 {
 		consec = 1
 	}
 	guardrails := GuardrailPolicy{
-		MaxErrorRate:        maxErrPct / 100.0,
+		MaxErrorRate:        maxErrRate,
 		MaxP99LatencyMs:     maxP99,
 		ConsecutiveFailures: consec,
 	}
@@ -584,6 +712,9 @@ func (c *Controller) SyncFromComponentConfig(ctx context.Context, pipelineID, in
 		return nil, err
 	}
 	for _, old := range existing {
+		if old.RuleID != ruleID {
+			continue
+		}
 		if old.Status == StatusRunning || old.Status == StatusPaused || old.Status == StatusDraft {
 			if reflect.DeepEqual(old.Steps, steps) && reflect.DeepEqual(old.Guardrails, guardrails) {
 				cp := old
@@ -600,6 +731,8 @@ func (c *Controller) SyncFromComponentConfig(ctx context.Context, pipelineID, in
 		PipelineID:  pipelineID,
 		InstanceID:  instanceID,
 		ComponentID: componentID,
+		RuleID:      ruleID,
+		SourceModel: sourceModel,
 		Steps:       steps,
 		Guardrails:  guardrails,
 		AutoStart:   true,
@@ -767,6 +900,9 @@ func (c *Controller) pushComponentPatch(ctx context.Context, rec RolloutRecord, 
 		"required_requests":     reqTarget,
 		"managed_by_controller": true,
 	}
+	if rec.RuleID != "" {
+		patch["_rule_id"] = rec.RuleID
+	}
 	_, err := c.patcher(ctx, rec.PipelineID, rec.InstanceID, patch, actor, reason)
 	return err
 }
@@ -797,6 +933,9 @@ func (c *Controller) readMetricsSince(ctx context.Context, rec RolloutRecord) (M
 		switch r.MetricName {
 		case "canary_upstream_requests_total":
 			for _, d := range r.Distribution {
+				if rec.RuleID != "" && d.Dimensions["rule"] != rec.RuleID {
+					continue
+				}
 				cohort := d.Dimensions["cohort"]
 				outcome := d.Dimensions["outcome"]
 				cnt := int64(d.Value)
@@ -818,6 +957,9 @@ func (c *Controller) readMetricsSince(ctx context.Context, rec RolloutRecord) (M
 			}
 		case "canary_tokens_total":
 			for _, d := range r.Distribution {
+				if rec.RuleID != "" && d.Dimensions["rule"] != rec.RuleID {
+					continue
+				}
 				if d.Dimensions["cohort"] == "canary" && d.Dimensions["kind"] == "completion" {
 					canaryCompTok += d.Value
 				}

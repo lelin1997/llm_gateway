@@ -18,7 +18,7 @@ capabilities:
     version: "1"
     required: true
 schema: config.schema.json
-description: Production model/channel canary router with basis-point monotonic sticky hash, ACL targeting, H06 upstream SLA telemetry, and throttled ScopedState sync
+description: Multi-model pass-through canary router with basis-point monotonic sticky hash, ACL targeting, H06 upstream SLA telemetry, and throttled ScopedState sync
 
 observability:
   metrics:
@@ -29,6 +29,7 @@ observability:
       unit: req
       aggregation: sum
       dimensions:
+        - name: rule
         - name: cohort
           allowed_values: ["canary", "baseline"]
         - name: outcome
@@ -46,6 +47,7 @@ observability:
       unit: req
       aggregation: sum
       dimensions:
+        - name: rule
         - name: cohort
           allowed_values: ["canary", "baseline"]
         - name: outcome
@@ -58,6 +60,7 @@ observability:
       aggregation: bucket_merge
       buckets: [10, 50, 100, 250, 500, 1000, 2500, 5000]
       dimensions:
+        - name: rule
         - name: cohort
           allowed_values: ["canary", "baseline"]
     - name: canary_tokens_total
@@ -67,6 +70,7 @@ observability:
       unit: tok
       aggregation: sum
       dimensions:
+        - name: rule
         - name: cohort
           allowed_values: ["canary", "baseline"]
         - name: kind

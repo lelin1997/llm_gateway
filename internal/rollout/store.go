@@ -206,6 +206,8 @@ func (p *PGStore) EnsureSchema(ctx context.Context) error {
 			pipeline_id TEXT NOT NULL,
 			instance_id TEXT NOT NULL,
 			component_id TEXT NOT NULL,
+			rule_id TEXT NOT NULL DEFAULT '',
+			source_model TEXT NOT NULL DEFAULT '',
 			release_id TEXT NOT NULL DEFAULT '',
 			status TEXT NOT NULL,
 			current_step INTEGER NOT NULL DEFAULT 0,
@@ -221,7 +223,10 @@ func (p *PGStore) EnsureSchema(ctx context.Context) error {
 			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 		)`,
+		`ALTER TABLE gateway_canary_rollouts ADD COLUMN IF NOT EXISTS rule_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE gateway_canary_rollouts ADD COLUMN IF NOT EXISTS source_model TEXT NOT NULL DEFAULT ''`,
 		`CREATE INDEX IF NOT EXISTS idx_rollouts_pipe_inst ON gateway_canary_rollouts(pipeline_id, instance_id, updated_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_rollouts_pipe_inst_rule ON gateway_canary_rollouts(pipeline_id, instance_id, rule_id, updated_at DESC)`,
 		`CREATE TABLE IF NOT EXISTS gateway_canary_events (
 			id TEXT PRIMARY KEY,
 			rollout_id TEXT NOT NULL,
@@ -262,12 +267,12 @@ func (p *PGStore) Create(ctx context.Context, rec RolloutRecord) (RolloutRecord,
 	cp.UpdatedAt = now
 	res, err := p.db.ExecContext(qctx, `
 INSERT INTO gateway_canary_rollouts(
-	id, pipeline_id, instance_id, component_id, release_id, status, current_step, current_percent,
+	id, pipeline_id, instance_id, component_id, rule_id, source_model, release_id, status, current_step, current_percent,
 	steps_json, guardrails_json, failure_streak, last_eval_summary, last_reason, revision,
 	step_started_at, created_by, created_at, updated_at
-) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,1,$14,$15,$16,$17)
+) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,1,$16,$17,$18,$19)
 ON CONFLICT(id) DO NOTHING`,
-		cp.ID, cp.PipelineID, cp.InstanceID, cp.ComponentID, cp.ReleaseID, string(cp.Status),
+		cp.ID, cp.PipelineID, cp.InstanceID, cp.ComponentID, cp.RuleID, cp.SourceModel, cp.ReleaseID, string(cp.Status),
 		cp.CurrentStep, cp.CurrentPercent, string(stepsB), string(guardB), cp.FailureStreak,
 		cp.LastEvalSummary, cp.LastReason, cp.StepStartedAt.UTC(), cp.CreatedBy, cp.CreatedAt.UTC(), cp.UpdatedAt.UTC(),
 	)
@@ -285,7 +290,7 @@ func (p *PGStore) Get(ctx context.Context, id string) (RolloutRecord, bool, erro
 	qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	row := p.db.QueryRowContext(qctx, `
-SELECT id, pipeline_id, instance_id, component_id, release_id, status, current_step, current_percent,
+SELECT id, pipeline_id, instance_id, component_id, rule_id, source_model, release_id, status, current_step, current_percent,
        steps_json, guardrails_json, failure_streak, last_eval_summary, last_reason, revision,
        step_started_at, created_by, created_at, updated_at
 FROM gateway_canary_rollouts WHERE id=$1`, id)
@@ -303,7 +308,7 @@ func (p *PGStore) List(ctx context.Context, pipelineID, instanceID string) ([]Ro
 	qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	rows, err := p.db.QueryContext(qctx, `
-SELECT id, pipeline_id, instance_id, component_id, release_id, status, current_step, current_percent,
+SELECT id, pipeline_id, instance_id, component_id, rule_id, source_model, release_id, status, current_step, current_percent,
        steps_json, guardrails_json, failure_streak, last_eval_summary, last_reason, revision,
        step_started_at, created_by, created_at, updated_at
 FROM gateway_canary_rollouts
@@ -405,7 +410,7 @@ func scanRolloutRow(s rowScanner) (RolloutRecord, error) {
 	var rec RolloutRecord
 	var stStr, stepsJSON, guardJSON string
 	err := s.Scan(
-		&rec.ID, &rec.PipelineID, &rec.InstanceID, &rec.ComponentID, &rec.ReleaseID,
+		&rec.ID, &rec.PipelineID, &rec.InstanceID, &rec.ComponentID, &rec.RuleID, &rec.SourceModel, &rec.ReleaseID,
 		&stStr, &rec.CurrentStep, &rec.CurrentPercent, &stepsJSON, &guardJSON,
 		&rec.FailureStreak, &rec.LastEvalSummary, &rec.LastReason, &rec.Revision,
 		&rec.StepStartedAt, &rec.CreatedBy, &rec.CreatedAt, &rec.UpdatedAt,

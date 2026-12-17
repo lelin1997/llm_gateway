@@ -159,4 +159,23 @@ Draft ─► Running (Step i) ◄──► Paused ─► Completed (100%)
 3. **无专用前端页面（复用 [app.js](file:///Users/lelin/antigravity/llm-gateway/internal/web/static/app.js) 通用组件详情抽屉）**：
    - 在 `运营统计` Tab 顶部有发布单时按需挂载紧凑控制条（`暂停` / `恢复` / `推进下一步` / `全量完成` / `回滚至 0%`），其余全部 7 类 Widget 直接由 `manifest.yaml` 自描述与 `ScopedState` 驱动，已通过 Chromium 实机验证（[final_step_45.png](file:///Users/lelin/.gemini/antigravity/brain/d20a8e6d-b838-4963-9b83-023b55a17bc0/browser_evidence/4f30850a-685e-4ad7-ba15-82c01431fb3c/final_step_45.png)）。
 
+---
+
+## Plan 1 多模型统一灰度与默认路由透传升级（已落地验证）
+
+为对齐 API 网关“一组件管多模型、未命中或 Baseline 直接透传 Pipeline 默认路由”的操作心智，在不改变 Kernel 职责边界与不破坏历史扁平配置的前提下完成以下增量升级：
+
+1. **单组件多模型规则 (`rules[]`) + 默认路由透传**：
+   - [canary_router_worker/main.go](file:///Users/lelin/antigravity/llm-gateway/examples/components/canary_router_worker/main.go) 将多条规则以 `source_model → canaryRule` 建立 `O(1)` 哈希表索引（1 次 IPC 即可完成分流判断）；
+   - 新规则省略 `baseline_target`：Baseline 与未匹配模型的请求**不调用 `SetLogicalModel`/`SetTarget`**，直接透传 Pipeline 既有 `router_catalog` / `router_basic` 默认路由（保留根层级 `x-hidden` 扁平配置向后兼容）；
+   - 哈希粘性种子按 `rule.ruleID + ":" + seed` 隔离，指标与 `H06` 观测统一附带 `rule` 维度标签（[manifest.yaml](file:///Users/lelin/antigravity/llm-gateway/examples/components/canary_router_worker/manifest.yaml)）。
+2. **三大推进节奏模式（`pacing_mode`）与按规则隔离控制面**：
+   - [controller.go](file:///Users/lelin/antigravity/llm-gateway/internal/rollout/controller.go) 新增 `parsePacingSteps` 支持：`step_interval`（起始比例 + 固定步长 + 每步停留）、`custom_steps`（逗号分隔比例序列 + 停留时长）、`linear_duration`（起始比例 + 总时长 + 均匀切分步数），并兼容历史 `rollout_speed`；
+   - [types.go](file:///Users/lelin/antigravity/llm-gateway/internal/rollout/types.go) 与 [store.go](file:///Users/lelin/antigravity/llm-gateway/internal/rollout/store.go) 为 `gateway_canary_rollouts` 增加 `rule_id`、`source_model` 列及幂等 `ALTER TABLE ADD COLUMN IF NOT EXISTS` 迁移；
+   - `SyncFromComponentConfig` 按 `(pipelineID, instanceID, ruleID)` 隔离发布单，`readMetricsSince` 按 `Dimensions["rule"] == rec.RuleID` 过滤指标，`PatchComponentConfig`（[rollout_api.go](file:///Users/lelin/antigravity/llm-gateway/internal/admin/rollout_api.go)）按 `_rule_id` 精确局部更新 `c.Config["rules"][i]`，实现单模型故障自动回滚或暂停不影响同实例其余模型。
+3. **通用 JSON Schema 对象数组卡片编辑器（零专用前端代码）**：
+   - [app.js](file:///Users/lelin/antigravity/llm-gateway/internal/web/static/app.js) 与 [styles.css](file:///Users/lelin/antigravity/llm-gateway/internal/web/static/styles.css) 为通用 Schema 表单新增 `x-hidden`、`items.type === "object"` 卡片编辑器（`x-default-one`、`x-add-label`、`x-item-title-fields`、折叠/展开/增删及动态 `x-visible-when`），[config.schema.json](file:///Users/lelin/antigravity/llm-gateway/examples/components/canary_router_worker/config.schema.json) 隐藏 `baseline_target`；
+   - 详情抽屉 `loadRolloutControls` 遍历渲染同一实例下全部模型规则的独立发布控制条，已通过 Chromium E2E（[final_step_24.png](file:///Users/lelin/.gemini/antigravity/brain/d20a8e6d-b838-4963-9b83-023b55a17bc0/browser_evidence/0136b390-ec13-4134-bbfd-2ae06b56e648/final_step_24.png)，0 error/CSP）与多模型 `-race` E2E（[TestCanaryMultiRulePassThroughAndIsolatedRollbackE2E](file:///Users/lelin/antigravity/llm-gateway/internal/v12test/canary_rollout_e2e_test.go)）。
+
+
 

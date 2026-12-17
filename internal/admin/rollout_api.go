@@ -19,6 +19,19 @@ func (h *Handler) SetRolloutController(ctrl *rollout.Controller) {
 	h.rolloutCtrl = ctrl
 }
 
+func isManagedRuleConfig(m map[string]any) bool {
+	if m == nil {
+		return false
+	}
+	if b, ok := m["managed_by_controller"].(bool); ok && b {
+		return true
+	}
+	if rm, _ := m["rollout_mode"].(string); rm == "progressive" {
+		return true
+	}
+	return false
+}
+
 func (h *Handler) syncRolloutsFromPublishedConfig(ctx context.Context, cfg kernel.GatewayConfig, actor string) {
 	if h.rolloutCtrl == nil {
 		return
@@ -31,14 +44,36 @@ func (h *Handler) syncRolloutsFromPublishedConfig(ctx context.Context, cfg kerne
 			if c.Config == nil {
 				continue
 			}
-			if rm, _ := c.Config["rollout_mode"].(string); rm == "progressive" {
-				_, _ = h.rolloutCtrl.SyncFromComponentConfig(ctx, p.ID, c.ID, c.Type, c.Config, actor)
+			if rawRules, ok := c.Config["rules"].([]any); ok && len(rawRules) > 0 {
+				for idx, item := range rawRules {
+					rm, ok := item.(map[string]any)
+					if !ok || !isManagedRuleConfig(rm) {
+						continue
+					}
+					srcModel, _ := rm["source_model"].(string)
+					srcModel = strings.TrimSpace(srcModel)
+					ruleID, _ := rm["id"].(string)
+					ruleID = strings.TrimSpace(ruleID)
+					if ruleID == "" {
+						if srcModel != "" && srcModel != "*" {
+							ruleID = srcModel
+						} else {
+							ruleID = fmt.Sprintf("rule-%d", idx+1)
+						}
+					}
+					_, _ = h.rolloutCtrl.SyncFromComponentConfig(ctx, p.ID, c.ID, c.Type, ruleID, srcModel, rm, actor)
+				}
+				continue
+			}
+			if isManagedRuleConfig(c.Config) {
+				_, _ = h.rolloutCtrl.SyncFromComponentConfig(ctx, p.ID, c.ID, c.Type, "", "", c.Config, actor)
 			}
 		}
 	}
 }
 
 // PatchComponentConfig atomically updates one mounted component's Config via SnapshotManager.Reload (0 Worker restarts).
+// If patch["_rule_id"] is set and c.Config["rules"] exists, only the matching rule entry is updated.
 func (h *Handler) PatchComponentConfig(
 	ctx context.Context,
 	pipelineID, instanceID, expectedCfgVer string,
@@ -70,6 +105,16 @@ func (h *Handler) PatchComponentConfig(
 		return "", err
 	}
 
+	ruleID, _ := patch["_rule_id"].(string)
+	ruleID = strings.TrimSpace(ruleID)
+	applyPatch := make(map[string]any, len(patch))
+	for k, v := range patch {
+		if k == "_rule_id" {
+			continue
+		}
+		applyPatch[k] = v
+	}
+
 	found := false
 	for pIdx := range nextCfg.Pipelines {
 		p := &nextCfg.Pipelines[pIdx]
@@ -84,11 +129,42 @@ func (h *Handler) PatchComponentConfig(
 			if c.Config == nil {
 				c.Config = make(map[string]any)
 			}
-			for k, v := range patch {
-				if v == nil {
-					delete(c.Config, k)
-				} else {
-					c.Config[k] = v
+			patchedRule := false
+			if ruleID != "" {
+				if rawRules, ok := c.Config["rules"].([]any); ok && len(rawRules) > 0 {
+					for idx, item := range rawRules {
+						rm, ok := item.(map[string]any)
+						if !ok {
+							continue
+						}
+						rID, _ := rm["id"].(string)
+						srcM, _ := rm["source_model"].(string)
+						fallbackID := fmt.Sprintf("rule-%d", idx+1)
+						if strings.TrimSpace(rID) == ruleID || (strings.TrimSpace(rID) == "" && strings.TrimSpace(srcM) == ruleID) || ruleID == fallbackID {
+							for k, v := range applyPatch {
+								if v == nil {
+									delete(rm, k)
+								} else {
+									rm[k] = v
+								}
+							}
+							rawRules[idx] = rm
+							patchedRule = true
+							break
+						}
+					}
+					if patchedRule {
+						c.Config["rules"] = rawRules
+					}
+				}
+			}
+			if !patchedRule {
+				for k, v := range applyPatch {
+					if v == nil {
+						delete(c.Config, k)
+					} else {
+						c.Config[k] = v
+					}
 				}
 			}
 			found = true

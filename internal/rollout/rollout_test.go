@@ -177,7 +177,7 @@ func TestSyncFromComponentConfigSpeedPresetsAndIdempotency(t *testing.T) {
 	}, "rep-sync", time.Second)
 
 	// 1. manual mode -> returns nil without creating rollout
-	if ro, err := ctrl.SyncFromComponentConfig(ctx, "p1", "c1", "canary_router_worker", map[string]any{
+	if ro, err := ctrl.SyncFromComponentConfig(ctx, "p1", "c1", "canary_router_worker", "", "", map[string]any{
 		"strategy": "percentage", "rollout_mode": "manual",
 	}, "padmin"); err != nil || ro != nil {
 		t.Fatalf("manual mode must not create rollout: ro=%+v err=%v", ro, err)
@@ -195,7 +195,7 @@ func TestSyncFromComponentConfigSpeedPresetsAndIdempotency(t *testing.T) {
 		"guardrail_max_p99_ms":          1500.0,
 		"guardrail_consecutive_failures": 3,
 	}
-	ro, err := ctrl.SyncFromComponentConfig(ctx, "p1", "c1", "canary_router_worker", fastCfg, "padmin")
+	ro, err := ctrl.SyncFromComponentConfig(ctx, "p1", "c1", "canary_router_worker", "", "", fastCfg, "padmin")
 	if err != nil || ro == nil {
 		t.Fatalf("SyncFromComponentConfig fast: %v", err)
 	}
@@ -208,7 +208,7 @@ func TestSyncFromComponentConfigSpeedPresetsAndIdempotency(t *testing.T) {
 
 	// 3. Repeating identical config is idempotent (no duplicate rollout or patch)
 	prevCalls := patchCalls
-	roSame, err := ctrl.SyncFromComponentConfig(ctx, "p1", "c1", "canary_router_worker", fastCfg, "padmin")
+	roSame, err := ctrl.SyncFromComponentConfig(ctx, "p1", "c1", "canary_router_worker", "", "", fastCfg, "padmin")
 	if err != nil || roSame.ID != ro.ID || patchCalls != prevCalls {
 		t.Fatalf("expected idempotent reuse, got %s vs %s, patchCalls=%d/%d", roSame.ID, ro.ID, patchCalls, prevCalls)
 	}
@@ -221,8 +221,114 @@ func TestSyncFromComponentConfigSpeedPresetsAndIdempotency(t *testing.T) {
 		"custom_steps_percent": "5, 40, 100",
 		"manual_approval_gate": false,
 	}
-	roCust, err := ctrl.SyncFromComponentConfig(ctx, "p1", "c1", "canary_router_worker", customCfg, "padmin")
+	roCust, err := ctrl.SyncFromComponentConfig(ctx, "p1", "c1", "canary_router_worker", "", "", customCfg, "padmin")
 	if err != nil || roCust.ID == ro.ID || len(roCust.Steps) != 3 || roCust.Steps[0].Percent != 5 || roCust.Steps[1].ManualGate {
 		t.Fatalf("unexpected custom rollout: %+v", roCust)
+	}
+}
+
+func TestSyncPacingModesAndPerRuleIsolation(t *testing.T) {
+	ctx := context.Background()
+	st := rollout.NewMemoryStore()
+	tStore := telemetry.NewMemoryStore()
+	var mu sync.Mutex
+	var patches []map[string]any
+	ctrl := rollout.NewController(st, tStore, func(_ context.Context, pid, iid string, patch map[string]any, _, _ string) (string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		patches = append(patches, patch)
+		return "patched", nil
+	}, "rep-pacing", time.Second)
+
+	// 1. step_interval: 10% -> 40% -> 70% -> 100%
+	roStep, err := ctrl.SyncFromComponentConfig(ctx, "p1", "c1", "canary_router_worker", "gpt-4o-mini", "gpt-4o-mini", map[string]any{
+		"strategy":              "percentage",
+		"managed_by_controller": true,
+		"pacing_mode":           "step_interval",
+		"start_percent":         10.0,
+		"step_increment":        30.0,
+		"step_interval_seconds": 30,
+		"min_samples_per_step":  5,
+		"max_error_rate":        0.10,
+	}, "padmin")
+	if err != nil || roStep == nil {
+		t.Fatalf("step_interval sync: %v", err)
+	}
+	if len(roStep.Steps) != 4 || roStep.Steps[0].Percent != 10 || roStep.Steps[1].Percent != 40 || roStep.Steps[2].Percent != 70 || roStep.Steps[3].Percent != 100 {
+		t.Fatalf("unexpected step_interval steps: %+v", roStep.Steps)
+	}
+	if roStep.RuleID != "gpt-4o-mini" || roStep.SourceModel != "gpt-4o-mini" {
+		t.Fatalf("unexpected rule metadata: %+v", roStep)
+	}
+
+	// 2. linear_duration for a SECOND rule on the SAME instance -> does not supersede rule 1!
+	roLin, err := ctrl.SyncFromComponentConfig(ctx, "p1", "c1", "canary_router_worker", "gpt-mock", "gpt-mock", map[string]any{
+		"strategy":               "hybrid",
+		"managed_by_controller":  true,
+		"pacing_mode":            "linear_duration",
+		"start_percent":          0.0,
+		"total_duration_minutes": 10,
+		"linear_slices":          5,
+		"min_samples_per_step":   4,
+	}, "padmin")
+	if err != nil || roLin == nil {
+		t.Fatalf("linear_duration sync: %v", err)
+	}
+	if len(roLin.Steps) != 5 || roLin.Steps[0].Percent != 0 || roLin.Steps[2].Percent != 50 || roLin.Steps[4].Percent != 100 || roLin.Steps[0].SoakSeconds != 150 {
+		t.Fatalf("unexpected linear_duration steps: %+v", roLin.Steps)
+	}
+	// Rule 1 must still be StatusRunning!
+	checkR1, _, _ := st.Get(ctx, roStep.ID)
+	if checkR1.Status != rollout.StatusRunning {
+		t.Fatalf("rule 1 must remain running independently, got %s", checkR1.Status)
+	}
+
+	// 3. custom_steps mode for a THIRD rule
+	roCust, err := ctrl.SyncFromComponentConfig(ctx, "p1", "c1", "canary_router_worker", "claude-3-5", "claude-3-5", map[string]any{
+		"strategy":              "percentage",
+		"managed_by_controller": true,
+		"pacing_mode":           "custom_steps",
+		"custom_steps_percent":  "2, 15, 60, 100",
+		"step_interval_seconds": 0,
+		"min_samples_per_step":  1,
+	}, "padmin")
+	if err != nil || roCust == nil || len(roCust.Steps) != 4 || roCust.Steps[1].Percent != 15 {
+		t.Fatalf("unexpected custom_steps rollout: %+v err=%v", roCust, err)
+	}
+
+	// Verify patches included _rule_id
+	mu.Lock()
+	nPatches := len(patches)
+	var lastPatch map[string]any
+	if nPatches > 0 {
+		lastPatch = patches[nPatches-1]
+	}
+	mu.Unlock()
+	if nPatches < 3 || lastPatch["_rule_id"] != "claude-3-5" {
+		t.Fatalf("expected _rule_id in controller patch, got %+v", lastPatch)
+	}
+
+	// 4. Error spike scoped to rule "gpt-4o-mini" must auto-rollback ONLY "gpt-4o-mini", NOT "gpt-mock"!
+	now := time.Now().UTC()
+	_, err = tStore.IngestBatch(ctx, telemetry.TelemetryBatch{
+		BatchID: "b-iso", ComponentID: "canary_router_worker", InstanceID: "c1", ComponentVersion: "1.0.0", ReplicaID: "rep-pacing",
+		Metrics: []telemetry.MetricPointRecord{
+			{ComponentID: "canary_router_worker", InstanceID: "c1", ComponentVersion: "1.0.0", ReplicaID: "rep-pacing", MetricName: "canary_upstream_requests_total", MetricType: "counter", Dimensions: map[string]string{"rule": "gpt-4o-mini", "cohort": "canary", "outcome": "error"}, Value: 10, Count: 10, BucketStart: now},
+			{ComponentID: "canary_router_worker", InstanceID: "c1", ComponentVersion: "1.0.0", ReplicaID: "rep-pacing", MetricName: "canary_upstream_requests_total", MetricType: "counter", Dimensions: map[string]string{"rule": "gpt-mock", "cohort": "canary", "outcome": "ok"}, Value: 2, Count: 2, BucketStart: now},
+		},
+	})
+	if err != nil {
+		t.Fatalf("IngestBatch iso: %v", err)
+	}
+	if err := ctrl.EvaluateOnce(ctx); err != nil {
+		t.Fatalf("EvaluateOnce iso: %v", err)
+	}
+	afterR1, _, _ := st.Get(ctx, roStep.ID)
+	afterLin, _, _ := st.Get(ctx, roLin.ID)
+	if afterR1.Status != rollout.StatusRolledBack {
+		t.Fatalf("expected rule gpt-4o-mini rolled back, got %s", afterR1.Status)
+	}
+	if afterLin.Status != rollout.StatusRunning {
+		t.Fatalf("expected rule gpt-mock unaffected & running, got %s", afterLin.Status)
 	}
 }

@@ -1,6 +1,6 @@
 {
   "suite_name": "auto_model_rule_baseline",
-  "generated_at": "2026-12-16T09:26:27.340802Z",
+  "generated_at": "2026-12-17T12:10:42.379829Z",
   "total": 10,
   "passed": 10,
   "failed": 0,
@@ -12,40 +12,46 @@
       "passed": true,
       "status": 200,
       "selected_model": "gpt-4o-mini",
-      "latency_ms": 2.017,
+      "latency_ms": 1.901,
       "hook_trace": [
         {
           "hook": "H02",
           "instance_id": "auto-1",
-          "action": "Continue"
+          "action": "Continue",
+          "duration_micros": 83
         },
         {
           "hook": "H02",
           "instance_id": "guard-1",
-          "action": "Continue"
+          "action": "Continue",
+          "duration_micros": 31
         },
         {
           "hook": "H03",
           "instance_id": "router-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 27
         },
         {
           "hook": "H03",
           "instance_id": "rl-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 2
         },
         {
           "hook": "H11",
           "instance_id": "guard-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 14
         },
         {
           "hook": "H08",
           "instance_id": "guard-1",
-          "action": "Continue"
+          "action": "Continue",
+          "duration_micros": 2
         },
         {
           "hook": "H09",
@@ -56,13 +62,15 @@
           "hook": "H06",
           "instance_id": "router-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 2
         },
         {
           "hook": "H06",
           "instance_id": "cm-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 5
         },
         {
           "hook": "H10",
@@ -77,40 +85,46 @@
       "passed": true,
       "status": 200,
       "selected_model": "gpt-4o-mini",
-      "latency_ms": 0.764,
+      "latency_ms": 0.755,
       "hook_trace": [
         {
           "hook": "H02",
           "instance_id": "auto-1",
-          "action": "Continue"
+          "action": "Continue",
+          "duration_micros": 64
         },
         {
           "hook": "H02",
           "instance_id": "guard-1",
-          "action": "Continue"
+          "action": "Continue",
+          "duration_micros": 34
         },
         {
           "hook": "H03",
           "instance_id": "router-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 28
         },
         {
           "hook": "H03",
           "instance_id": "rl-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 2
         },
         {
           "hook": "H11",
           "instance_id": "guard-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 15
         },
         {
           "hook": "H08",
           "instance_id": "guard-1",
-          "action": "Continue"
+          "action": "Continue",
+          "duration_micros": 2
         },
         {
           "hook": "H09",
@@ -121,13 +135,15 @@
           "hook": "H06",
           "instance_id": "router-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 1
         },
         {
           "hook": "H06",
           "instance_id": "cm-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 6
         },
         {
           "hook": "H10",
@@ -142,40 +158,46 @@
       "passed": true,
       "status": 200,
       "selected_model": "claude-3-5-sonnet",
-      "latency_ms": 0.672,
+      "latency_ms": 0.979,
       "hook_trace": [
         {
           "hook": "H02",
           "instance_id": "auto-1",
-          "action": "Continue"
+          "action": "Continue",
+          "duration_micros": 121
         },
         {
           "hook": "H02",
           "instance_id": "guard-1",
-          "action": "Continue"
+          "action": "Continue",
+          "duration_micros": 75
         },
         {
           "hook": "H03",
           "instance_id": "router-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 36
         },
         {
           "hook": "H03",
           "instance_id": "rl-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 3
         },
         {
           "hook": "H11",
           "instance_id": "guard-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 15
         },
         {
           "hook": "H08",
           "instance_id": "guard-1",
-          "action": "Continue"
+          "action": "Continue",
+          "duration_micros": 2
         },
         {
           "hook": "H09",
@@ -186,13 +208,15 @@
           "hook": "H06",
           "instance_id": "router-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 2
         },
         {
           "hook": "H06",
           "instance_id": "cm-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 10
         },
         {
           "hook": "H10",
@@ -207,40 +231,46 @@
       "passed": true,
       "status": 200,
       "selected_model": "claude-3-5-sonnet",
-      "latency_ms": 0.621,
+      "latency_ms": 0.723,
       "hook_trace": [
         {
           "hook": "H02",
           "instance_id": "auto-1",
-          "action": "Continue"
+          "action": "Continue",
+          "duration_micros": 66
         },
         {
           "hook": "H02",
           "instance_id": "guard-1",
-          "action": "Continue"
+          "action": "Continue",
+          "duration_micros": 35
         },
         {
           "hook": "H03",
           "instance_id": "router-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 33
         },
         {
           "hook": "H03",
           "instance_id": "rl-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 2
         },
         {
           "hook": "H11",
           "instance_id": "guard-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 15
         },
         {
           "hook": "H08",
           "instance_id": "guard-1",
-          "action": "Continue"
+          "action": "Continue",
+          "duration_micros": 2
         },
         {
           "hook": "H09",
@@ -251,13 +281,15 @@
           "hook": "H06",
           "instance_id": "router-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 1
         },
         {
           "hook": "H06",
           "instance_id": "cm-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 3
         },
         {
           "hook": "H10",
@@ -272,40 +304,46 @@
       "passed": true,
       "status": 200,
       "selected_model": "claude-3-5-sonnet",
-      "latency_ms": 0.708,
+      "latency_ms": 0.827,
       "hook_trace": [
         {
           "hook": "H02",
           "instance_id": "auto-1",
-          "action": "Continue"
+          "action": "Continue",
+          "duration_micros": 89
         },
         {
           "hook": "H02",
           "instance_id": "guard-1",
-          "action": "Continue"
+          "action": "Continue",
+          "duration_micros": 45
         },
         {
           "hook": "H03",
           "instance_id": "router-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 40
         },
         {
           "hook": "H03",
           "instance_id": "rl-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 2
         },
         {
           "hook": "H11",
           "instance_id": "guard-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 19
         },
         {
           "hook": "H08",
           "instance_id": "guard-1",
-          "action": "Continue"
+          "action": "Continue",
+          "duration_micros": 1
         },
         {
           "hook": "H09",
@@ -316,13 +354,15 @@
           "hook": "H06",
           "instance_id": "router-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 1
         },
         {
           "hook": "H06",
           "instance_id": "cm-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 4
         },
         {
           "hook": "H10",
@@ -337,40 +377,46 @@
       "passed": true,
       "status": 200,
       "selected_model": "gpt-4o",
-      "latency_ms": 0.749,
+      "latency_ms": 0.753,
       "hook_trace": [
         {
           "hook": "H02",
           "instance_id": "auto-1",
-          "action": "Continue"
+          "action": "Continue",
+          "duration_micros": 89
         },
         {
           "hook": "H02",
           "instance_id": "guard-1",
-          "action": "Continue"
+          "action": "Continue",
+          "duration_micros": 42
         },
         {
           "hook": "H03",
           "instance_id": "router-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 34
         },
         {
           "hook": "H03",
           "instance_id": "rl-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 1
         },
         {
           "hook": "H11",
           "instance_id": "guard-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 12
         },
         {
           "hook": "H08",
           "instance_id": "guard-1",
-          "action": "Continue"
+          "action": "Continue",
+          "duration_micros": 2
         },
         {
           "hook": "H09",
@@ -381,13 +427,15 @@
           "hook": "H06",
           "instance_id": "router-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 1
         },
         {
           "hook": "H06",
           "instance_id": "cm-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 5
         },
         {
           "hook": "H10",
@@ -402,40 +450,46 @@
       "passed": true,
       "status": 200,
       "selected_model": "gpt-4o",
-      "latency_ms": 0.725,
+      "latency_ms": 0.763,
       "hook_trace": [
         {
           "hook": "H02",
           "instance_id": "auto-1",
-          "action": "Continue"
+          "action": "Continue",
+          "duration_micros": 102
         },
         {
           "hook": "H02",
           "instance_id": "guard-1",
-          "action": "Continue"
+          "action": "Continue",
+          "duration_micros": 48
         },
         {
           "hook": "H03",
           "instance_id": "router-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 42
         },
         {
           "hook": "H03",
           "instance_id": "rl-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 2
         },
         {
           "hook": "H11",
           "instance_id": "guard-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 13
         },
         {
           "hook": "H08",
           "instance_id": "guard-1",
-          "action": "Continue"
+          "action": "Continue",
+          "duration_micros": 1
         },
         {
           "hook": "H09",
@@ -446,13 +500,15 @@
           "hook": "H06",
           "instance_id": "router-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 1
         },
         {
           "hook": "H06",
           "instance_id": "cm-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 4
         },
         {
           "hook": "H10",
@@ -467,40 +523,46 @@
       "passed": true,
       "status": 200,
       "selected_model": "gpt-4o-mini",
-      "latency_ms": 0.644,
+      "latency_ms": 0.647,
       "hook_trace": [
         {
           "hook": "H02",
           "instance_id": "auto-1",
-          "action": "Continue"
+          "action": "Continue",
+          "duration_micros": 93
         },
         {
           "hook": "H02",
           "instance_id": "guard-1",
-          "action": "Continue"
+          "action": "Continue",
+          "duration_micros": 33
         },
         {
           "hook": "H03",
           "instance_id": "router-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 25
         },
         {
           "hook": "H03",
           "instance_id": "rl-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 2
         },
         {
           "hook": "H11",
           "instance_id": "guard-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 11
         },
         {
           "hook": "H08",
           "instance_id": "guard-1",
-          "action": "Continue"
+          "action": "Continue",
+          "duration_micros": 1
         },
         {
           "hook": "H09",
@@ -511,13 +573,15 @@
           "hook": "H06",
           "instance_id": "router-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 1
         },
         {
           "hook": "H06",
           "instance_id": "cm-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 4
         },
         {
           "hook": "H10",
@@ -532,40 +596,46 @@
       "passed": true,
       "status": 200,
       "selected_model": "gpt-4o-mini",
-      "latency_ms": 0.761,
+      "latency_ms": 0.763,
       "hook_trace": [
         {
           "hook": "H02",
           "instance_id": "auto-1",
-          "action": "Continue"
+          "action": "Continue",
+          "duration_micros": 99
         },
         {
           "hook": "H02",
           "instance_id": "guard-1",
-          "action": "Continue"
+          "action": "Continue",
+          "duration_micros": 50
         },
         {
           "hook": "H03",
           "instance_id": "router-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 68
         },
         {
           "hook": "H03",
           "instance_id": "rl-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 2
         },
         {
           "hook": "H11",
           "instance_id": "guard-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 13
         },
         {
           "hook": "H08",
           "instance_id": "guard-1",
-          "action": "Continue"
+          "action": "Continue",
+          "duration_micros": 2
         },
         {
           "hook": "H09",
@@ -576,13 +646,15 @@
           "hook": "H06",
           "instance_id": "router-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 1
         },
         {
           "hook": "H06",
           "instance_id": "cm-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 4
         },
         {
           "hook": "H10",
@@ -597,40 +669,46 @@
       "passed": true,
       "status": 200,
       "selected_model": "gpt-4o",
-      "latency_ms": 0.547,
+      "latency_ms": 0.555,
       "hook_trace": [
         {
           "hook": "H02",
           "instance_id": "auto-1",
-          "action": "Continue"
+          "action": "Continue",
+          "duration_micros": 17
         },
         {
           "hook": "H02",
           "instance_id": "guard-1",
-          "action": "Continue"
+          "action": "Continue",
+          "duration_micros": 31
         },
         {
           "hook": "H03",
           "instance_id": "router-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 23
         },
         {
           "hook": "H03",
           "instance_id": "rl-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 2
         },
         {
           "hook": "H11",
           "instance_id": "guard-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 14
         },
         {
           "hook": "H08",
           "instance_id": "guard-1",
-          "action": "Continue"
+          "action": "Continue",
+          "duration_micros": 1
         },
         {
           "hook": "H09",
@@ -641,13 +719,15 @@
           "hook": "H06",
           "instance_id": "router-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 1
         },
         {
           "hook": "H06",
           "instance_id": "cm-1",
           "action": "Continue",
-          "attempt_index": 1
+          "attempt_index": 1,
+          "duration_micros": 3
         },
         {
           "hook": "H10",

@@ -2657,74 +2657,78 @@
               const rRes = await apiFetch("/api/v1/rollouts" + rQs);
               const list = rRes.rollouts || [];
               if (list.length === 0) return;
-              const ro = list[0];
-              const box = el("div", "obs-diag-banner");
               const toneMap = { running: "warn", completed: "ok", paused: "neutral", rolled_back: "danger", draft: "neutral" };
-              box.appendChild(buildStatusTag("发布单: " + ro.status, toneMap[ro.status] || "neutral"));
-              box.appendChild(el("span", "mono num", "步进 " + (ro.current_step + 1) + "/" + ((ro.steps && ro.steps.length) || 1) + " · 权重 " + Number(ro.current_percent || 0).toFixed(2) + "%"));
-              if (ro.last_eval_summary) {
-                box.appendChild(el("span", "mono text-sm muted", ro.last_eval_summary));
-              }
-              if (ro.last_reason) {
-                box.appendChild(el("span", "text-sm muted", "(" + ro.last_reason + ")"));
-              }
-              if (isPlatformAdmin()) {
-                const actBox = el("div", "row-actions");
-                const runAction = async function (ep, extra, msg) {
-                  try {
-                    await apiFetch("/api/v1/rollouts/" + ep, { method: "POST", json: Object.assign({ id: ro.id }, extra || {}) });
-                    showToast(msg, "success");
-                    await loadDashboard();
-                    if (typeof refreshAfterComponentMutation === "function") {
-                      refreshAfterComponentMutation();
+              list.forEach(function (ro) {
+                const box = el("div", "obs-diag-banner");
+                if (ro.source_model || ro.rule_id) {
+                  box.appendChild(el("strong", "mono", "模型: " + (ro.source_model || ro.rule_id)));
+                }
+                box.appendChild(buildStatusTag("发布单: " + ro.status, toneMap[ro.status] || "neutral"));
+                box.appendChild(el("span", "mono num", "步进 " + (ro.current_step + 1) + "/" + ((ro.steps && ro.steps.length) || 1) + " · 权重 " + Number(ro.current_percent || 0).toFixed(2) + "%"));
+                if (ro.last_eval_summary) {
+                  box.appendChild(el("span", "mono text-sm muted", ro.last_eval_summary));
+                }
+                if (ro.last_reason) {
+                  box.appendChild(el("span", "text-sm muted", "(" + ro.last_reason + ")"));
+                }
+                if (isPlatformAdmin()) {
+                  const actBox = el("div", "row-actions");
+                  const runAction = async function (ep, extra, msg) {
+                    try {
+                      await apiFetch("/api/v1/rollouts/" + ep, { method: "POST", json: Object.assign({ id: ro.id }, extra || {}) });
+                      showToast(msg, "success");
+                      await loadDashboard();
+                      if (typeof refreshAfterComponentMutation === "function") {
+                        refreshAfterComponentMutation();
+                      }
+                    } catch (err) {
+                      showToast("灰度控制失败: " + (err.message || String(err)), "error");
                     }
-                  } catch (err) {
-                    showToast("灰度控制失败: " + (err.message || String(err)), "error");
+                  };
+                  if (ro.status === "draft") {
+                    const b = el("button", "btn btn-primary btn-sm", "启动灰度");
+                    b.type = "button";
+                    b.addEventListener("click", function () { runAction("start", {}, "已启动灰度发布"); });
+                    actBox.appendChild(b);
                   }
-                };
-                if (ro.status === "draft") {
-                  const b = el("button", "btn btn-primary btn-sm", "启动灰度");
-                  b.type = "button";
-                  b.addEventListener("click", function () { runAction("start", {}, "已启动灰度发布"); });
-                  actBox.appendChild(b);
-                }
-                if (ro.status === "running") {
-                  const b = el("button", "btn btn-secondary btn-sm", "暂停");
-                  b.type = "button";
-                  b.addEventListener("click", function () { runAction("pause", { reason: "UI manual pause" }, "已暂停推进（保持当前权重）"); });
-                  actBox.appendChild(b);
-                }
-                if (ro.status === "paused") {
-                  const b = el("button", "btn btn-primary btn-sm", "恢复");
-                  b.type = "button";
-                  b.addEventListener("click", function () { runAction("resume", { reason: "UI manual resume" }, "已恢复自动灰度"); });
-                  actBox.appendChild(b);
-                }
-                if (ro.status === "running" || ro.status === "paused") {
-                  const pBtn = el("button", "btn btn-secondary btn-sm", "推进下一步");
-                  pBtn.type = "button";
-                  pBtn.addEventListener("click", function () { runAction("promote", { full: false, reason: "UI promote step" }, "已推进至下一灰度阶梯"); });
-                  actBox.appendChild(pBtn);
+                  if (ro.status === "running") {
+                    const b = el("button", "btn btn-secondary btn-sm", "暂停");
+                    b.type = "button";
+                    b.addEventListener("click", function () { runAction("pause", { reason: "UI manual pause" }, "已暂停推进（保持当前权重）"); });
+                    actBox.appendChild(b);
+                  }
+                  if (ro.status === "paused") {
+                    const b = el("button", "btn btn-primary btn-sm", "恢复");
+                    b.type = "button";
+                    b.addEventListener("click", function () { runAction("resume", { reason: "UI manual resume" }, "已恢复自动灰度"); });
+                    actBox.appendChild(b);
+                  }
+                  if (ro.status === "running" || ro.status === "paused") {
+                    const pBtn = el("button", "btn btn-secondary btn-sm", "推进下一步");
+                    pBtn.type = "button";
+                    pBtn.addEventListener("click", function () { runAction("promote", { full: false, reason: "UI promote step" }, "已推进至下一灰度阶梯"); });
+                    actBox.appendChild(pBtn);
 
-                  const fBtn = el("button", "btn btn-primary btn-sm", "全量完成");
-                  fBtn.type = "button";
-                  fBtn.addEventListener("click", async function () {
-                    const ok = await showConfirm({ title: "确认全量完成", message: "确定将灰度流量直接推至 100% 吗？", confirmText: "全量 100%" });
-                    if (ok) runAction("promote", { full: true, reason: "UI promote 100%" }, "已全量切流完成");
-                  });
-                  actBox.appendChild(fBtn);
+                    const fBtn = el("button", "btn btn-primary btn-sm", "全量完成");
+                    fBtn.type = "button";
+                    fBtn.addEventListener("click", async function () {
+                      const ok = await showConfirm({ title: "确认全量完成", message: "确定将灰度流量直接推至 100% 吗？", confirmText: "全量 100%" });
+                      if (ok) runAction("promote", { full: true, reason: "UI promote 100%" }, "已全量切流完成");
+                    });
+                    actBox.appendChild(fBtn);
 
-                  const rbBtn = el("button", "btn btn-danger-outline btn-sm", "回滚至 0%");
-                  rbBtn.type = "button";
-                  rbBtn.addEventListener("click", async function () {
-                    const ok = await showConfirm({ title: "确认灰度回滚", message: "确定立即将灰度权重切回 0%（全走 Baseline）吗？", confirmText: "立即回滚", danger: true });
-                    if (ok) runAction("rollback", { reason: "UI manual rollback" }, "已回滚至 0% Baseline");
-                  });
-                  actBox.appendChild(rbBtn);
+                    const rbBtn = el("button", "btn btn-danger-outline btn-sm", "回滚至 0%");
+                    rbBtn.type = "button";
+                    rbBtn.addEventListener("click", async function () {
+                      const ok = await showConfirm({ title: "确认灰度回滚", message: "确定立即将灰度权重切回 0%（恢复默认路由）吗？", confirmText: "立即回滚", danger: true });
+                      if (ok) runAction("rollback", { reason: "UI manual rollback" }, "已回滚至 0%（默认路由）");
+                    });
+                    actBox.appendChild(rbBtn);
+                  }
+                  box.appendChild(actBox);
                 }
-                box.appendChild(actBox);
-              }
-              rolloutSlot.appendChild(box);
+                rolloutSlot.appendChild(box);
+              });
             } catch (_ignore) {
               // Rollout controller optional
             }
@@ -3008,10 +3012,26 @@
 
     function notifyChange() {
       changeListeners.forEach(function (fn) { fn(); });
+      if (opts && typeof opts.onChange === "function") {
+        opts.onChange();
+      }
     }
 
     keys.forEach(function (name) {
       const p = props[name] || {};
+      if (p["x-hidden"]) {
+        let hiddenVal = cur[name];
+        readers[name] = function (out) {
+          if (hiddenVal !== undefined && hiddenVal !== null && hiddenVal !== "") {
+            out[name] = hiddenVal;
+          }
+        };
+        writers[name] = function (obj) {
+          hiddenVal = obj && obj[name] !== undefined ? obj[name] : undefined;
+        };
+        valueGetters[name] = function () { return hiddenVal !== undefined && hiddenVal !== null ? hiddenVal : ""; };
+        return;
+      }
       const title = p.title || name;
       const isReq = reqSet.has(name);
       const label = title === name ? name : (title + " (" + name + ")");
@@ -3144,9 +3164,141 @@
         return;
       }
 
-      // 6. array (supports clickable x-lookup chips for string[])
+      // 6. array (supports visual card list for object[], clickable x-lookup chips for string[])
       if (p.type === "array") {
         const itemType = p.items && p.items.type;
+        if (itemType === "object" && p.items && p.items.properties) {
+          const itemSchema = p.items;
+          const wrap = el("div", "schema-array-wrap");
+          const headBar = el("div", "schema-array-head");
+          const headInfo = el("span", "text-sm muted", hint || ("配置" + title + "列表"));
+          const addBtnLabel = p["x-add-label"] || ("+ 新增" + title);
+          const addBtn = el("button", "btn btn-secondary btn-sm", addBtnLabel);
+          addBtn.type = "button";
+          headBar.appendChild(headInfo);
+          headBar.appendChild(addBtn);
+          wrap.appendChild(headBar);
+
+          const cardsBox = el("div", "schema-array-list");
+          wrap.appendChild(cardsBox);
+
+          let cardEntries = [];
+          const titleFields = Array.isArray(p["x-item-title-fields"]) ? p["x-item-title-fields"] : [];
+
+          function formatCardTitle(idx, subEd) {
+            const snap = subEd.readPartial ? subEd.readPartial() : {};
+            const parts = titleFields.map(function (f) { return snap[f]; }).filter(function (v) {
+              return v !== undefined && v !== null && String(v).trim() !== "";
+            });
+            return title + " #" + (idx + 1) + (parts.length > 0 ? " · " + parts.join(" → ") : "");
+          }
+
+          function refreshCardHeaders() {
+            cardEntries.forEach(function (entry, idx) {
+              entry.titleEl.textContent = formatCardTitle(idx, entry.editor);
+            });
+          }
+
+          function addCard(itemVal, startCollapsed) {
+            const card = el("div", "schema-array-card");
+            const cardHead = el("div", "schema-array-card-head");
+            const titleEl = el("span", "schema-array-card-title", title + " #" + (cardEntries.length + 1));
+            const acts = el("div", "row-actions");
+            let collapsed = Boolean(startCollapsed);
+            const toggleBtn = el("button", "btn btn-secondary btn-sm", collapsed ? "展开" : "收起");
+            toggleBtn.type = "button";
+            const delBtn = el("button", "btn btn-danger-outline btn-sm", "删除");
+            delBtn.type = "button";
+            acts.appendChild(toggleBtn);
+            acts.appendChild(delBtn);
+            cardHead.appendChild(titleEl);
+            cardHead.appendChild(acts);
+            card.appendChild(cardHead);
+
+            const bodyWrap = el("div", "schema-array-card-body");
+            if (collapsed) setHidden(bodyWrap, true);
+
+            const entryRef = { card: card, titleEl: titleEl, editor: null };
+            const subEd = buildJSONSchemaObjectEditor(itemSchema, itemVal || {}, {
+              nested: false,
+              inArrayItem: true,
+              onChange: function () {
+                refreshCardHeaders();
+                notifyChange();
+              }
+            });
+            entryRef.editor = subEd;
+            bodyWrap.appendChild(subEd.node);
+            card.appendChild(bodyWrap);
+
+            toggleBtn.addEventListener("click", function () {
+              collapsed = !collapsed;
+              setHidden(bodyWrap, collapsed);
+              toggleBtn.textContent = collapsed ? "展开" : "收起";
+            });
+            delBtn.addEventListener("click", function () {
+              const idx = cardEntries.indexOf(entryRef);
+              if (idx >= 0) {
+                cardEntries.splice(idx, 1);
+                card.remove();
+                refreshEmptyHint();
+                refreshCardHeaders();
+                notifyChange();
+              }
+            });
+
+            cardEntries.push(entryRef);
+            cardsBox.appendChild(card);
+            refreshEmptyHint();
+            refreshCardHeaders();
+          }
+
+          const emptyHint = el("div", "schema-array-empty", "暂无规则，点击右上角「" + addBtnLabel + "」添加。");
+          cardsBox.appendChild(emptyHint);
+          function refreshEmptyHint() {
+            setHidden(emptyHint, cardEntries.length > 0);
+          }
+
+          function loadItems(arr) {
+            cardEntries.forEach(function (e) { e.card.remove(); });
+            cardEntries = [];
+            let list = Array.isArray(arr) ? arr : [];
+            if (list.length === 0 && p["x-default-one"]) {
+              list = [{}];
+            }
+            if (list.length === 0) {
+              refreshEmptyHint();
+              return;
+            }
+            list.forEach(function (it, idx) {
+              addCard(it, list.length > 2 && idx > 0);
+            });
+          }
+
+          addBtn.addEventListener("click", function () {
+            addCard({}, false);
+            notifyChange();
+          });
+
+          loadItems(initial);
+
+          const grp = buildFormField(fullLabel, wrap, "");
+          nodesByKey[name] = grp;
+          parentBox.appendChild(grp);
+          readers[name] = function (out) {
+            const arr = cardEntries.map(function (e) { return e.editor.read(); });
+            if (isReq && arr.length === 0) throw new Error("字段 " + title + " 至少需要一项");
+            out[name] = arr;
+          };
+          writers[name] = function (obj) {
+            const v = obj && obj[name] !== undefined ? obj[name] : p.default;
+            loadItems(v);
+          };
+          valueGetters[name] = function () {
+            return cardEntries.map(function (e) { return e.editor.readPartial ? e.editor.readPartial() : {}; });
+          };
+          return;
+        }
         const wrap = el("div");
         const ta = el("textarea");
         ta.rows = 3;
@@ -3339,6 +3491,23 @@
 
     return {
       node: container,
+      readPartial: function () {
+        const out = {};
+        keys.forEach(function (k) {
+          if (nodesByKey[k] && nodesByKey[k].classList.contains("hidden")) {
+            return;
+          }
+          try {
+            if (readers[k]) readers[k](out);
+          } catch (_ignore) {
+            if (valueGetters[k]) {
+              const rawV = valueGetters[k]();
+              if (rawV !== "" && rawV !== undefined && rawV !== null) out[k] = rawV;
+            }
+          }
+        });
+        return out;
+      },
       read: function () {
         const out = {};
         keys.forEach(function (k) {

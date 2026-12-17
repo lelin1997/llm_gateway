@@ -48,6 +48,8 @@ type RolloutRecord struct {
 	PipelineID      string          `json:"pipeline_id"`
 	InstanceID      string          `json:"instance_id"`
 	ComponentID     string          `json:"component_id"`
+	RuleID          string          `json:"rule_id,omitempty"`
+	SourceModel     string          `json:"source_model,omitempty"`
 	ReleaseID       string          `json:"release_id,omitempty"`
 	Status          RolloutStatus   `json:"status"`
 	CurrentStep     int             `json:"current_step"`
