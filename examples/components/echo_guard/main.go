@@ -23,7 +23,7 @@ type echoGuardComp struct {
 }
 
 func (e *echoGuardComp) Register(r sdk.Registrar) {
-	r.OnRequestHeaders(func(ctx *sdk.HookContext) sdk.Action {
+	r.OnRequestHeadersWith(func(ctx *sdk.HookContext) sdk.Action {
 		hdrs := ctx.RequestHeaders()
 		if hdrs.Get("x-test-illegal-patch") == "1" {
 			// Intentionally attempt both a legal header and an immutable Authorization header to test zero partial patch.
@@ -38,9 +38,9 @@ func (e *echoGuardComp) Register(r sdk.Registrar) {
 		ctx.SetRequestState("seen_h01", true)
 		ctx.IncMetric("echo_guard_h01_total", map[string]string{"version": componentVersion}, 1)
 		return sdk.Continue()
-	})
+	}, sdk.WithFields(sdk.FieldRequestHeaders))
 
-	r.OnRequestReady(func(ctx *sdk.HookContext) sdk.Action {
+	r.OnRequestReadyWith(func(ctx *sdk.HookContext) sdk.Action {
 		if e.sleepMS > 0 {
 			select {
 			case <-time.After(time.Duration(e.sleepMS) * time.Millisecond):
@@ -82,18 +82,18 @@ func (e *echoGuardComp) Register(r sdk.Registrar) {
 			}
 		}
 		return sdk.Continue()
-	})
+	}, sdk.WithFields(sdk.FieldLogicalRequestBody))
 
-	r.OnResponseData(func(ctx *sdk.HookContext, ev sdk.StreamEvent) ([]sdk.StreamEvent, sdk.Action) {
+	r.OnResponseDataWith(func(ctx *sdk.HookContext, ev sdk.StreamEvent) ([]sdk.StreamEvent, sdk.Action) {
 		ev.Content = strings.ReplaceAll(ev.Content, "\r", "")
 		return []sdk.StreamEvent{ev}, sdk.Continue()
-	})
+	}, sdk.WithFields(sdk.FieldResponseEventMeta))
 
-	r.OnResponseEnd(func(ctx *sdk.HookContext) ([]sdk.StreamEvent, sdk.Action) {
+	r.OnResponseEndWith(func(ctx *sdk.HookContext) ([]sdk.StreamEvent, sdk.Action) {
 		return nil, sdk.Continue()
 	})
 
-	r.OnRequestComplete(func(ctx *sdk.HookContext) sdk.Action {
+	r.OnRequestCompleteWith(func(ctx *sdk.HookContext) sdk.Action {
 		ctx.IncMetric("echo_guard_completed_total", map[string]string{"instance": e.instanceID, "version": componentVersion}, 1)
 		return sdk.Continue()
 	})

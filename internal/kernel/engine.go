@@ -166,6 +166,7 @@ func (e *Engine) HandleChatCompletion(ctx context.Context, reqHeaders http.Heade
 	}
 
 	rctx := newRequestContext(ctx, reqID, snap.Version, pipeline.ID, identity, reqHeaders)
+	rctx.setSnapshot(snap)
 	e.trackActive(rctx)
 	defer e.untrackActive(rctx)
 	// Guarantee H10 OnRequestComplete runs once for every request entering runtime, without skipping handlers on error/panic.
@@ -908,6 +909,7 @@ func (e *Engine) runH07(sctx *StreamContext, pipeline *CompiledPipeline) Action 
 
 // runH10Complete executes ALL H10 handlers once without skipping on error or panic.
 func (e *Engine) runH10Complete(rctx *RequestContext, pipeline *CompiledPipeline) {
+	defer rctx.ClearEncodeCache()
 	for _, inst := range pipeline.HookChains[core.H10OnRequestComplete] {
 		rctx.setCurrentHook(core.H10OnRequestComplete)
 		for _, fn := range inst.h10 {

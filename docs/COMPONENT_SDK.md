@@ -1,62 +1,64 @@
-# LLM Gateway v1.2 Component SDK & Packaging Guide
+# LLM Gateway v1.3 Component SDK & Packaging Guide
 
 ## 1. Overview
 
-`pkg/componentsdk` is the sole public Go SDK dependency for external Worker components in LLM Gateway v1.2. Component authors implement `componentsdk.Component` without importing any `internal/...` gateway packages, package their binary and metadata into a signed/digested `.zip` archive via `cmd/compctl`, and upload/approve/install it via Web Console or Admin API.
+`pkg/componentsdk` is the sole public Go SDK dependency for external Worker components in LLM Gateway v1.2/v1.3. Component authors implement `componentsdk.Component` without importing any `internal/...` gateway packages, package binaries and multi-architecture assets into an immutable `.zip` bundle via `cmd/compctl`, and distribute/sync bundles across replicas via Control Plane & Admin API.
 
-## 2. Implementing a Worker Component
+## 2. Implementing a Worker Component (`WithFields` & v2 Framing)
 
 1. Define a `componentsdk.ComponentSpec`:
    - `ID`, `Version`, `Description`
    - `Services`: subset of `approved_detector_call`, `inc_metric`, `record_audit`
    - `Schema`: default/probed JSON Schema map (matching `config.schema.json`)
    - `Factory`: `func(instanceID string, cfg map[string]any) (componentsdk.Component, error)`
-2. Implement `Register(r componentsdk.Registrar)` on your component type using any of the 11 Lifecycle Hooks (`OnRequestHeaders` .. `OnRequestComplete`).
-3. Inside Hook callbacks, use `*componentsdk.HookContext`:
-   - **Read Projection**: `RequestHeaders()`, `LogicalRequest()`, `Target()`, `NativeRequest()`, `UpstreamHeaders()`, `AttemptOutcome()`, `ResponseStatus()`, `ResponseHeaders()`, `Identity()`.
-   - **Typed Patch Mutations**: `SetRequestHeader`, `DelRequestHeader`, `SetLogicalRequest`, `ApproveContent`, `SetTarget`, `SetNativeBody`, `SetNativeHeader`, `SetResponseStatus`, `SetResponseHeader`.
-   - **Local State**: `GetRequestState`/`SetRequestState`, `GetStreamState`/`SetStreamState`.
-   - **Core Services**: `CallApprovedDetector(resourceID, body)`, `IncMetric(name, labels, value)`, `RecordAudit(eventType, outcome, meta)`.
-4. Call `componentsdk.Run(spec)` in `main()`.
+2. Implement `Register(r componentsdk.Registrar)` using typed Hook methods and `WithFields(...)` / `WithOptionalFields(...)` (`D70`):
+   - Example metadata-only handler (never pays request body serialization cost):
+     `r.OnRequestReadyWith(fn, sdk.WithFields(sdk.FieldLogicalModel, sdk.FieldElapsedTime))`
+   - Example body inspection handler:
+     `r.OnRequestReadyWith(fn, sdk.WithFields(sdk.FieldLogicalRequestBody))`
+   - Available `FieldID` constants (`pkg/componentsdk/fields.go`): `FieldRequestHeaders`, `FieldLogicalModel`, `FieldLogicalMetadata`, `FieldLogicalRequestBody`, `FieldTarget`, `FieldNativeHeaders`, `FieldNativeRequestBody`, `FieldUpstreamHeaders`, `FieldUpstreamEventMeta`, `FieldUpstreamEventRaw`, `FieldAttemptOutcome`, `FieldAttemptUsage`, `FieldResponseHeaders`, `FieldResponseEventMeta`, `FieldResponseEventRaw`, `FieldElapsedTime`.
+   - Declaring a required field illegal for that Hook (e.g. `FieldAttemptOutcome` on `H02`) or excluded by manifest `allowed_fields` fails closed at `Install` / `ProbeBinary`.
+3. Inside Hook callbacks, use `*componentsdk.HookContext` (`LogicalModel()`, `LogicalRequest()`, `ElapsedMillis()`, `Target()`, `NativeRequest()`, typed `Set*` mutations, local state, and `CallApprovedDetector` / `IncMetric` / `RecordAudit`).
+4. Call `componentsdk.Serve(spec)` (accepts `--socket` and `--protocol 1|2`, negotiating `"2"` by default).
 
-## 3. Package Layout (`manifest.yaml` & `config.schema.json`)
+## 3. Package Layout, Multi-Arch Manifest & Default Config (`D72`)
 
-A valid `.zip` package contains:
+A `.zip` bundle supports single-platform or multi-platform distribution:
 
 - `manifest.yaml`:
-  - `id`, `version`, `sdk_protocol: "1"`, `entrypoint` (relative regular executable, e.g. `bin/echo_guard`), `platform`, `hooks`, `services`, `schema`, `description`, `sha256` checksum manifest (`checksums.sha256` / entrypoint digest).
-- `config.schema.json`:
-  - Standard JSON Schema (`type: object`, `properties`, `required`, `minimum`/`maximum`, `enum`, nested `object`/`array`, `additionalProperties`).
-  - Supported UI & validation extensions:
-    - `"x-resource-type": "detector"`: renders Web dropdown bound to authorized resources in `ApprovedResource` catalog (`/api/v1/resources`).
-    - `"x-secret-ref": true`: renders Web dropdown bound to `EncryptedCredentialStore` references (`/api/v1/credentials`).
-    - `"x-visible-when"`: declarative conditional visibility in Web JSON Schema forms.
-- Compiled binary at `manifest.entrypoint` (built cleanly with `CGO_ENABLED=0` or platform-native Go build).
+  - `id`, `version`, `sdk_protocol`: `"2"` (or `"1"` for legacy)
+  - `platforms`: list or map of target architectures (`linux/amd64`, `linux/arm64`, `darwin/arm64`, ...) each with `entrypoint` & `sha256` (single-platform `platform` + `entrypoint` also remains supported)
+  - `default_config` (optional, e.g. `default_config.yaml`): validated against `config.schema.json` on upload and synced to all replicas via `gateway_bundle_artifacts.default_config_json`
+  - `allowed_fields` (optional): per-Hook field allowlist (`map[HookID][]FieldID`) enforcing least privilege alongside `WithFields`
+  - `hooks`, `services`, `schema`, `description`
+- `checksums.sha256`: deterministic SHA-256 manifest verified across all packaged files on `UploadZIP` and `compctl verify -cross`.
+- Deterministic config merge precedence (`bundle.ResolveEffectiveConfig`):
+  `Schema Defaults -> Bundle default_config -> Pipeline explicit instance.config`.
 
 ## 4. Packaging & Verification CLI (`cmd/compctl`)
 
 ```bash
-# Build compctl CLI
 go build -o ./bin/compctl ./cmd/compctl
 
-# Compile Worker binary and generate verifiable ZIP bundle
-./bin/compctl pack -src ./examples/components/echo_guard -out ./echo_guard-1.0.0.zip
+# Multi-platform compile, checksum generation & ZIP packing
+./bin/compctl pack -src ./examples/components/echo_guard -out ./bin/component-multiarch.zip \
+  -platforms linux/amd64,linux/arm64,darwin/arm64 -protocol 2
 
-# Verify ZIP archive security gates, manifest, schema, and SHA-256 digests locally
-./bin/compctl verify -zip ./echo_guard-1.0.0.zip
+# Cross-verify all declared platforms, checksums, schemas & allowed_fields
+./bin/compctl verify -zip ./bin/component-multiarch.zip -cross
 ```
 
-### ZIP Security Gates (`internal/bundle/store.go`)
+CI automation helper: [build-component-multiarch.sh](file:///Users/lelin/antigravity/llm-gateway/scripts/build-component-multiarch.sh).
 
-- Rejects path traversal (`..`, non-canonical segments, backslashes, leading `/`).
-- Rejects symlinks and non-regular files.
-- Rejects zip bombs (enforces size limits).
-- Rejects invalid `sdk_protocol != "1"`, invalid hook/service names, invalid JSON Schema, or mismatched SHA-256 checksums.
-- Requires two-step governance (`UploadZIP` -> `Approve` by `platform_admin` -> `Install` with UDS Handshake verification).
+### Immutability & Security Gates (`internal/bundle/store.go`, `internal/replica/store.go`)
+
+- Rejects path traversal (`..`, non-canonical segments, backslashes, leading `/`), symlinks, non-regular files, and zip bombs.
+- Enforces immutable `(package_id, version) -> package_digest` (`ErrImmutableArtifactConflict`) and CAS desired-revision checks (`ErrRevisionConflict`).
+- Requires two-step governance (`UploadZIP` -> `Approve` -> host-platform binary extraction + SHA-256 check + `Install` UDS Handshake).
 
 ## 5. Reference Examples (`examples/components/`)
 
-1. `examples/components/echo_guard`: Multi-hook (`H01`, `H02`, `H08`, `H09`, `H10`) reference Worker showcasing full `config.schema.json` UI rendering, `x-resource-type` & `x-secret-ref`, blocking tags, and SSE chunk filtering.
-2. `examples/components/secret_guard_worker`: Standalone Worker implementation of SecretGuard running over UDS IPC (`sdk_protocol: "1"`).
-3. `examples/components/sse_buf_worker`: SSE buffering/transforming Worker validating multi-stage `OnResponseData` / `OnResponseEnd` cascades.
-4. `examples/components/noop_bench_worker`: Minimal 5-hook pass-through Worker used by `cmd/bench-v12` to isolate UDS IPC overhead.
+1. [echo_guard](file:///Users/lelin/antigravity/llm-gateway/examples/components/echo_guard/main.go): Multi-hook Worker (`sdk_protocol: "2"`, explicit `WithFields`).
+2. [secret_guard_worker](file:///Users/lelin/antigravity/llm-gateway/examples/components/secret_guard_worker/main.go): Fail-closed SecretGuard Worker (`sdk_protocol: "2"`, `H02` `FieldLogicalRequestBody` + `H11` `FieldNativeRequestBody`).
+3. [sse_buf_worker](file:///Users/lelin/antigravity/llm-gateway/examples/components/sse_buf_worker/main.go): Cascading `H08`/`H09` SSE filter Worker declaring `FieldResponseEventMeta` + `FieldResponseEventRaw`.
+4. [noop_bench_worker](file:///Users/lelin/antigravity/llm-gateway/examples/components/noop_bench_worker/main.go): Multi-mode ablation benchmark Worker (`meta` / `body` / `legacy` controlled via `-ldflags "-X main.noopFieldMode=..."`).

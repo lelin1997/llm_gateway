@@ -118,6 +118,19 @@ func (m *MuxConn) Call(ctx context.Context, reqType FrameType, reqPayload any) (
 
 // CallWithID behaves like Call and also notifies onAssignedID(id) right before dispatching so callers can send CancelCallMsg.
 func (m *MuxConn) CallWithID(ctx context.Context, reqType FrameType, buildPayload func(callID uint64) ([]byte, error), onAssignedID func(callID uint64)) (Frame, uint64, error) {
+	return m.CallWithIDVersion(ctx, reqType, WireVersion1, buildPayload, onAssignedID)
+}
+
+// CallRaw sends raw pre-encoded payload under an explicit wire version (WireVersion1 or WireVersion2).
+func (m *MuxConn) CallRaw(ctx context.Context, reqType FrameType, ver uint8, payload []byte) (Frame, error) {
+	f, _, err := m.CallWithIDVersion(ctx, reqType, ver, func(uint64) ([]byte, error) {
+		return payload, nil
+	}, nil)
+	return f, err
+}
+
+// CallWithIDVersion behaves like CallWithID with an explicit wire version byte in the frame header.
+func (m *MuxConn) CallWithIDVersion(ctx context.Context, reqType FrameType, ver uint8, buildPayload func(callID uint64) ([]byte, error), onAssignedID func(callID uint64)) (Frame, uint64, error) {
 	select {
 	case <-m.closeCh:
 		return Frame{}, 0, errors.New("ipc connection closed")
@@ -144,7 +157,7 @@ func (m *MuxConn) CallWithID(ctx context.Context, reqType FrameType, buildPayloa
 		onAssignedID(id)
 	}
 
-	if err := m.writeFrame(Frame{Type: reqType, CallID: id, Payload: raw}); err != nil {
+	if err := m.writeFrame(Frame{Type: reqType, Version: ver, CallID: id, Payload: raw}); err != nil {
 		m.pendMu.Lock()
 		delete(m.pending, id)
 		m.pendMu.Unlock()
@@ -154,6 +167,9 @@ func (m *MuxConn) CallWithID(ctx context.Context, reqType FrameType, buildPayloa
 	select {
 	case resp, ok := <-ch:
 		if !ok {
+			if v := m.closeErr.Load(); v != nil {
+				return Frame{}, id, fmt.Errorf("ipc closed during call: %v", v)
+			}
 			return Frame{}, id, errors.New("ipc connection closed during call")
 		}
 		return resp, id, nil

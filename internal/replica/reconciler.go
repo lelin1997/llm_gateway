@@ -192,6 +192,13 @@ func (r *Reconciler) ensurePackages(ctx context.Context, cfg kernel.GatewayConfi
 				}
 			}
 		} else if existing, ok := r.bundles.Get(inst.Type, inst.Version); ok && existing.Status == bundle.StatusInstalled {
+			// Also sync latest approved DefaultConfigJSON if present in shared store without re-extracting ZIP.
+			if art, found, aerr := r.store.GetArtifact(ctx, inst.Type, inst.Version); aerr == nil && found && art.DefaultConfigJSON != "" {
+				var defCfg map[string]any
+				if json.Unmarshal([]byte(art.DefaultConfigJSON), &defCfg) == nil {
+					_, _ = r.bundles.SetDefaultConfig(recIDOrType(existing.ID, inst.Type), inst.Version, defCfg)
+				}
+			}
 			continue
 		}
 
@@ -214,6 +221,15 @@ func (r *Reconciler) ensurePackages(ctx context.Context, cfg kernel.GatewayConfi
 		if err != nil {
 			return err
 		}
+		if art.DefaultConfigJSON != "" {
+			var defCfg map[string]any
+			if err := json.Unmarshal([]byte(art.DefaultConfigJSON), &defCfg); err != nil {
+				return fmt.Errorf("invalid synced default_config for %s@%s: %w", rec.ID, rec.Version, err)
+			}
+			if _, err := r.bundles.SetDefaultConfig(rec.ID, rec.Version, defCfg); err != nil {
+				return err
+			}
+		}
 		if _, err := r.bundles.Approve(rec.ID, rec.Version, art.ApprovedBy); err != nil {
 			return err
 		}
@@ -222,6 +238,13 @@ func (r *Reconciler) ensurePackages(ctx context.Context, cfg kernel.GatewayConfi
 		}
 	}
 	return nil
+}
+
+func recIDOrType(id, typ string) string {
+	if id != "" {
+		return id
+	}
+	return typ
 }
 
 func (r *Reconciler) recordErr(msg string) {

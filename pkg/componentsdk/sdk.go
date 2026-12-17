@@ -40,7 +40,7 @@ type (
 	ResponseEndFunc      func(ctx *HookContext) ([]StreamEvent, Action)
 )
 
-// Registrar lets a Component declare its Hook handlers at startup.
+// Registrar lets a Component declare its Hook handlers and optional Handler-level field requirements at startup.
 type Registrar interface {
 	OnRequestHeaders(fn RequestHookFunc)
 	OnRequestReady(fn RequestHookFunc)
@@ -53,16 +53,29 @@ type Registrar interface {
 	OnResponseData(fn ResponseDataFunc)
 	OnResponseEnd(fn ResponseEndFunc)
 	OnRequestComplete(fn RequestHookFunc)
+
+	OnRequestHeadersWith(fn RequestHookFunc, opts ...HandlerOption)
+	OnRequestReadyWith(fn RequestHookFunc, opts ...HandlerOption)
+	BeforeUpstreamAttemptWith(fn AttemptHookFunc, opts ...HandlerOption)
+	OnUpstreamRequestReadyWith(fn AttemptHookFunc, opts ...HandlerOption)
+	OnUpstreamHeadersWith(fn AttemptHookFunc, opts ...HandlerOption)
+	OnUpstreamDataWith(fn UpstreamDataFunc, opts ...HandlerOption)
+	OnUpstreamAttemptEndWith(fn AttemptHookFunc, opts ...HandlerOption)
+	OnResponseHeadersWith(fn ResponseHeadersFunc, opts ...HandlerOption)
+	OnResponseDataWith(fn ResponseDataFunc, opts ...HandlerOption)
+	OnResponseEndWith(fn ResponseEndFunc, opts ...HandlerOption)
+	OnRequestCompleteWith(fn RequestHookFunc, opts ...HandlerOption)
 }
 
 // HookContext gives a Worker handler bounded access to Hook-scoped projection, typed patches, local state, and Core Services.
 type HookContext struct {
-	ctx    context.Context
-	req    *InvokeHookReq
-	patch  HookPatch
-	mux    *MuxConn
-	state  *stateBucket
-	stream *stateBucket
+	ctx     context.Context
+	req     *InvokeHookReq
+	patch   HookPatch
+	mux     *MuxConn
+	wireVer uint8
+	state   *stateBucket
+	stream  *stateBucket
 }
 
 func (h *HookContext) Context() context.Context { return h.ctx }
@@ -79,6 +92,16 @@ func (h *HookContext) RequestHeaders() http.Header {
 	}
 	return h.req.RequestHeaders.Clone()
 }
+func (h *HookContext) LogicalModel() string {
+	if h.req.LogicalModel != "" {
+		return h.req.LogicalModel
+	}
+	if h.req.LogicalRequest != nil {
+		return h.req.LogicalRequest.Model
+	}
+	return ""
+}
+func (h *HookContext) ElapsedMillis() int64               { return h.req.ElapsedMillis }
 func (h *HookContext) LogicalRequest() *LogicalRequest       { return h.req.LogicalRequest }
 func (h *HookContext) Target() (*Target, bool)               { return h.req.Target, h.req.Target != nil }
 func (h *HookContext) NativeRequest() (*NativeRequestView, bool) { return h.req.NativeRequest, h.req.NativeRequest != nil }
@@ -130,10 +153,18 @@ func (h *HookContext) GetStreamState(key string) (any, bool)  { return h.stream.
 func (h *HookContext) SetStreamState(key string, v any)       { h.stream.set(key, v) }
 
 // CallApprovedDetector invokes an authorized detector/external service through Master's SafeTransport.
+func (h *HookContext) serviceWireVersion() uint8 {
+	if h.wireVer == WireVersion2 {
+		return WireVersion2
+	}
+	return WireVersion1
+}
+
 func (h *HookContext) CallApprovedDetector(resourceID string, body []byte) (int, []byte, error) {
 	if h.mux == nil {
 		return 0, nil, fmt.Errorf("ipc mux unavailable")
 	}
+	ver := h.serviceWireVersion()
 	req := ServiceCallReq{
 		Service:           "approved_detector_call",
 		InstanceID:        h.req.InstanceID,
@@ -143,12 +174,16 @@ func (h *HookContext) CallApprovedDetector(resourceID string, body []byte) (int,
 		ResourceID:        resourceID,
 		Body:              body,
 	}
-	frame, err := h.mux.Call(h.ctx, FrameServiceReq, req)
+	raw, err := EncodeServiceCallReq(ver, req)
 	if err != nil {
 		return 0, nil, err
 	}
-	var resp ServiceCallResp
-	if err := UnmarshalPayload(frame.Payload, &resp); err != nil {
+	frame, err := h.mux.CallRaw(h.ctx, FrameServiceReq, ver, raw)
+	if err != nil {
+		return 0, nil, err
+	}
+	resp, err := DecodeServiceCallResp(frame.Version, frame.Payload)
+	if err != nil {
 		return 0, nil, err
 	}
 	if !resp.OK {
@@ -162,7 +197,8 @@ func (h *HookContext) IncMetric(name string, labels map[string]string, value flo
 	if h.mux == nil {
 		return
 	}
-	_, _ = h.mux.Call(h.ctx, FrameServiceReq, ServiceCallReq{
+	ver := h.serviceWireVersion()
+	raw, err := EncodeServiceCallReq(ver, ServiceCallReq{
 		Service:           "inc_metric",
 		InstanceID:        h.req.InstanceID,
 		RequestID:         h.req.RequestID,
@@ -171,6 +207,10 @@ func (h *HookContext) IncMetric(name string, labels map[string]string, value flo
 		Labels:            labels,
 		Value:             value,
 	})
+	if err != nil {
+		return
+	}
+	_, _ = h.mux.CallRaw(h.ctx, FrameServiceReq, ver, raw)
 }
 
 // RecordAudit writes a structured event into Master's Audit sink.
@@ -178,7 +218,8 @@ func (h *HookContext) RecordAudit(eventType, outcome string, meta map[string]str
 	if h.mux == nil {
 		return
 	}
-	_, _ = h.mux.Call(h.ctx, FrameServiceReq, ServiceCallReq{
+	ver := h.serviceWireVersion()
+	raw, err := EncodeServiceCallReq(ver, ServiceCallReq{
 		Service:           "record_audit",
 		InstanceID:        h.req.InstanceID,
 		RequestID:         h.req.RequestID,
@@ -187,6 +228,10 @@ func (h *HookContext) RecordAudit(eventType, outcome string, meta map[string]str
 		Outcome:           outcome,
 		Metadata:          meta,
 	})
+	if err != nil {
+		return
+	}
+	_, _ = h.mux.CallRaw(h.ctx, FrameServiceReq, ver, raw)
 }
 
 func Continue() Action { return Action{Kind: ActionContinue} }
@@ -235,21 +280,137 @@ type registrarImpl struct {
 	h08 []ResponseDataFunc
 	h09 []ResponseEndFunc
 	h10 []RequestHookFunc
+
+	decls map[HookID]*HandlerFieldDecl
 }
 
-func (r *registrarImpl) OnRequestHeaders(fn RequestHookFunc)      { r.h01 = append(r.h01, fn) }
-func (r *registrarImpl) OnRequestReady(fn RequestHookFunc)        { r.h02 = append(r.h02, fn) }
-func (r *registrarImpl) BeforeUpstreamAttempt(fn AttemptHookFunc) { r.h03 = append(r.h03, fn) }
+func (r *registrarImpl) recordDecl(hook HookID, legacy bool, opts ...HandlerOption) {
+	if r.decls == nil {
+		r.decls = make(map[HookID]*HandlerFieldDecl)
+	}
+	d, ok := r.decls[hook]
+	if !ok {
+		d = &HandlerFieldDecl{Hook: hook, Legacy: legacy}
+		r.decls[hook] = d
+	}
+	if !legacy {
+		d.Legacy = false
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(d)
+		}
+	}
+}
+
+func (r *registrarImpl) OnRequestHeaders(fn RequestHookFunc) {
+	r.h01 = append(r.h01, fn)
+	r.recordDecl(H01OnRequestHeaders, true)
+}
+func (r *registrarImpl) OnRequestReady(fn RequestHookFunc) {
+	r.h02 = append(r.h02, fn)
+	r.recordDecl(H02OnRequestReady, true)
+}
+func (r *registrarImpl) BeforeUpstreamAttempt(fn AttemptHookFunc) {
+	r.h03 = append(r.h03, fn)
+	r.recordDecl(H03BeforeUpstreamAttempt, true)
+}
 func (r *registrarImpl) OnUpstreamRequestReady(fn AttemptHookFunc) {
 	r.h11 = append(r.h11, fn)
+	r.recordDecl(H11OnUpstreamRequestReady, true)
 }
-func (r *registrarImpl) OnUpstreamHeaders(fn AttemptHookFunc)      { r.h04 = append(r.h04, fn) }
-func (r *registrarImpl) OnUpstreamData(fn UpstreamDataFunc)        { r.h05 = append(r.h05, fn) }
-func (r *registrarImpl) OnUpstreamAttemptEnd(fn AttemptHookFunc)   { r.h06 = append(r.h06, fn) }
-func (r *registrarImpl) OnResponseHeaders(fn ResponseHeadersFunc)  { r.h07 = append(r.h07, fn) }
-func (r *registrarImpl) OnResponseData(fn ResponseDataFunc)        { r.h08 = append(r.h08, fn) }
-func (r *registrarImpl) OnResponseEnd(fn ResponseEndFunc)          { r.h09 = append(r.h09, fn) }
-func (r *registrarImpl) OnRequestComplete(fn RequestHookFunc)      { r.h10 = append(r.h10, fn) }
+func (r *registrarImpl) OnUpstreamHeaders(fn AttemptHookFunc) {
+	r.h04 = append(r.h04, fn)
+	r.recordDecl(H04OnUpstreamHeaders, true)
+}
+func (r *registrarImpl) OnUpstreamData(fn UpstreamDataFunc) {
+	r.h05 = append(r.h05, fn)
+	r.recordDecl(H05OnUpstreamData, true)
+}
+func (r *registrarImpl) OnUpstreamAttemptEnd(fn AttemptHookFunc) {
+	r.h06 = append(r.h06, fn)
+	r.recordDecl(H06OnUpstreamAttemptEnd, true)
+}
+func (r *registrarImpl) OnResponseHeaders(fn ResponseHeadersFunc) {
+	r.h07 = append(r.h07, fn)
+	r.recordDecl(H07OnResponseHeaders, true)
+}
+func (r *registrarImpl) OnResponseData(fn ResponseDataFunc) {
+	r.h08 = append(r.h08, fn)
+	r.recordDecl(H08OnResponseData, true)
+}
+func (r *registrarImpl) OnResponseEnd(fn ResponseEndFunc) {
+	r.h09 = append(r.h09, fn)
+	r.recordDecl(H09OnResponseEnd, true)
+}
+func (r *registrarImpl) OnRequestComplete(fn RequestHookFunc) {
+	r.h10 = append(r.h10, fn)
+	r.recordDecl(H10OnRequestComplete, true)
+}
+
+func (r *registrarImpl) OnRequestHeadersWith(fn RequestHookFunc, opts ...HandlerOption) {
+	r.h01 = append(r.h01, fn)
+	r.recordDecl(H01OnRequestHeaders, false, opts...)
+}
+func (r *registrarImpl) OnRequestReadyWith(fn RequestHookFunc, opts ...HandlerOption) {
+	r.h02 = append(r.h02, fn)
+	r.recordDecl(H02OnRequestReady, false, opts...)
+}
+func (r *registrarImpl) BeforeUpstreamAttemptWith(fn AttemptHookFunc, opts ...HandlerOption) {
+	r.h03 = append(r.h03, fn)
+	r.recordDecl(H03BeforeUpstreamAttempt, false, opts...)
+}
+func (r *registrarImpl) OnUpstreamRequestReadyWith(fn AttemptHookFunc, opts ...HandlerOption) {
+	r.h11 = append(r.h11, fn)
+	r.recordDecl(H11OnUpstreamRequestReady, false, opts...)
+}
+func (r *registrarImpl) OnUpstreamHeadersWith(fn AttemptHookFunc, opts ...HandlerOption) {
+	r.h04 = append(r.h04, fn)
+	r.recordDecl(H04OnUpstreamHeaders, false, opts...)
+}
+func (r *registrarImpl) OnUpstreamDataWith(fn UpstreamDataFunc, opts ...HandlerOption) {
+	r.h05 = append(r.h05, fn)
+	r.recordDecl(H05OnUpstreamData, false, opts...)
+}
+func (r *registrarImpl) OnUpstreamAttemptEndWith(fn AttemptHookFunc, opts ...HandlerOption) {
+	r.h06 = append(r.h06, fn)
+	r.recordDecl(H06OnUpstreamAttemptEnd, false, opts...)
+}
+func (r *registrarImpl) OnResponseHeadersWith(fn ResponseHeadersFunc, opts ...HandlerOption) {
+	r.h07 = append(r.h07, fn)
+	r.recordDecl(H07OnResponseHeaders, false, opts...)
+}
+func (r *registrarImpl) OnResponseDataWith(fn ResponseDataFunc, opts ...HandlerOption) {
+	r.h08 = append(r.h08, fn)
+	r.recordDecl(H08OnResponseData, false, opts...)
+}
+func (r *registrarImpl) OnResponseEndWith(fn ResponseEndFunc, opts ...HandlerOption) {
+	r.h09 = append(r.h09, fn)
+	r.recordDecl(H09OnResponseEnd, false, opts...)
+}
+func (r *registrarImpl) OnRequestCompleteWith(fn RequestHookFunc, opts ...HandlerOption) {
+	r.h10 = append(r.h10, fn)
+	r.recordDecl(H10OnRequestComplete, false, opts...)
+}
+
+func (r *registrarImpl) handlerSpecs() []HandlerFieldDecl {
+	hooks := r.hooks()
+	out := make([]HandlerFieldDecl, 0, len(hooks))
+	for _, h := range hooks {
+		if d, ok := r.decls[h]; ok {
+			cp := HandlerFieldDecl{
+				Hook:           d.Hook,
+				RequiredFields: append([]FieldID(nil), d.RequiredFields...),
+				OptionalFields: append([]FieldID(nil), d.OptionalFields...),
+				Legacy:         d.Legacy,
+			}
+			out = append(out, cp)
+		} else {
+			out = append(out, HandlerFieldDecl{Hook: h, Legacy: true})
+		}
+	}
+	return out
+}
 
 func (r *registrarImpl) hooks() []HookID {
 	var out []HookID
@@ -297,8 +458,11 @@ type workerInstance struct {
 }
 
 type workerServer struct {
-	spec       ComponentSpec
-	probeHooks []HookID
+	spec         ComponentSpec
+	probeHooks   []HookID
+	handlerSpecs []HandlerFieldDecl
+	forcedProto  string
+	wireVer      atomic.Uint32
 
 	mu         sync.RWMutex
 	instances  map[string]*workerInstance
@@ -312,16 +476,45 @@ type workerServer struct {
 	once       sync.Once
 }
 
-func newWorkerServer(spec ComponentSpec, probeHooks []HookID) *workerServer {
-	return &workerServer{
-		spec:       spec,
-		probeHooks: probeHooks,
-		instances:  make(map[string]*workerInstance),
-		reqStates:  make(map[string]*stateBucket),
-		strStates:  make(map[string]*stateBucket),
-		activeCall: make(map[uint64]context.CancelFunc),
-		shutdownCh: make(chan struct{}),
+func newWorkerServer(spec ComponentSpec, probeHooks []HookID, specs []HandlerFieldDecl, forcedProto string) *workerServer {
+	ws := &workerServer{
+		spec:         spec,
+		probeHooks:   probeHooks,
+		handlerSpecs: specs,
+		forcedProto:  forcedProto,
+		instances:    make(map[string]*workerInstance),
+		reqStates:    make(map[string]*stateBucket),
+		strStates:    make(map[string]*stateBucket),
+		activeCall:   make(map[uint64]context.CancelFunc),
+		shutdownCh:   make(chan struct{}),
 	}
+	ws.wireVer.Store(uint32(WireVersion1))
+	return ws
+}
+
+func (ws *workerServer) negotiateProtocol(req HandshakeReq) (string, error) {
+	masterSet := make(map[string]bool)
+	for _, p := range req.SupportedProtocols {
+		if p != "" {
+			masterSet[p] = true
+		}
+	}
+	if req.ProtocolVersion != "" {
+		masterSet[req.ProtocolVersion] = true
+	}
+
+	var workerOrder []string
+	if ws.forcedProto == SDKProtocolVersion {
+		workerOrder = []string{SDKProtocolVersion}
+	} else {
+		workerOrder = []string{SDKProtocolV2, SDKProtocolVersion}
+	}
+	for _, p := range workerOrder {
+		if masterSet[p] {
+			return p, nil
+		}
+	}
+	return "", fmt.Errorf("protocol mismatch: master=%v (primary=%s) forced_worker=%q", req.SupportedProtocols, req.ProtocolVersion, ws.forcedProto)
 }
 
 func (ws *workerServer) instanceKey(id string, gen uint64) string {
@@ -384,15 +577,18 @@ func (ws *workerServer) handleFrame(_ context.Context, frame Frame) (Frame, bool
 	case FrameHandshakeReq:
 		var req HandshakeReq
 		_ = UnmarshalPayload(frame.Payload, &req)
-		if req.ProtocolVersion != SDKProtocolVersion {
-			return Frame{}, false, fmt.Errorf("protocol mismatch: master=%s worker=%s", req.ProtocolVersion, SDKProtocolVersion)
+		negotiated, nerr := ws.negotiateProtocol(req)
+		if nerr != nil {
+			return Frame{}, false, nerr
 		}
+		ws.wireVer.Store(uint32(WireVersionForProtocol(negotiated)))
 		resp := HandshakeResp{
 			ComponentID:     ws.spec.ID,
 			Version:         ws.spec.Version,
-			ProtocolVersion: SDKProtocolVersion,
+			ProtocolVersion: negotiated,
 			Description:     ws.spec.Description,
 			Hooks:           ws.probeHooks,
+			HandlerSpecs:    append([]HandlerFieldDecl(nil), ws.handlerSpecs...),
 			Services:        append([]string(nil), ws.spec.Services...),
 			RequiresBefore:  append([]string(nil), ws.spec.RequiresBefore...),
 			Schema:          ws.spec.Schema,
@@ -465,11 +661,15 @@ func (ws *workerServer) handleFrame(_ context.Context, frame Frame) (Frame, bool
 		ws.inflight.Add(1)
 		defer ws.inflight.Add(-1)
 
-		var req InvokeHookReq
-		if err := UnmarshalPayload(frame.Payload, &req); err != nil {
-			resp := InvokeHookResp{Action: Reject("INVALID_IPC_PAYLOAD", err.Error(), false)}
-			b, _ := MarshalPayload(resp)
-			return Frame{Type: FrameHookResp, Payload: b}, true, nil
+		wireVer := uint8(ws.wireVer.Load())
+		if frame.Version != 0 {
+			wireVer = frame.Version
+		}
+		req, decErr := DecodeInvokeHookReq(frame.Version, frame.Payload)
+		if decErr != nil {
+			resp := InvokeHookResp{Action: Reject("INVALID_IPC_PAYLOAD", decErr.Error(), false)}
+			b, _ := EncodeInvokeHookResp(wireVer, resp)
+			return Frame{Type: FrameHookResp, Version: wireVer, Payload: b}, true, nil
 		}
 
 		ikey := ws.instanceKey(req.InstanceID, req.Generation)
@@ -478,8 +678,8 @@ func (ws *workerServer) handleFrame(_ context.Context, frame Frame) (Frame, bool
 		ws.mu.RUnlock()
 		if inst == nil {
 			resp := InvokeHookResp{Action: Reject("INSTANCE_NOT_FOUND", fmt.Sprintf("instance %q gen %d not configured", req.InstanceID, req.Generation), false)}
-			b, _ := MarshalPayload(resp)
-			return Frame{Type: FrameHookResp, Payload: b}, true, nil
+			b, _ := EncodeInvokeHookResp(wireVer, resp)
+			return Frame{Type: FrameHookResp, Version: wireVer, Payload: b}, true, nil
 		}
 
 		cctx := context.Background()
@@ -501,11 +701,12 @@ func (ws *workerServer) handleFrame(_ context.Context, frame Frame) (Frame, bool
 		}()
 
 		hctx := &HookContext{
-			ctx:    cctx,
-			req:    &req,
-			mux:    ws.mux,
-			state:  ws.getOrCreateReqState(ikey, req.RequestID),
-			stream: ws.getOrCreateStreamState(ikey, req.StreamID),
+			ctx:     cctx,
+			req:     &req,
+			mux:     ws.mux,
+			wireVer: uint8(ws.wireVer.Load()),
+			state:   ws.getOrCreateReqState(ikey, req.RequestID),
+			stream:  ws.getOrCreateStreamState(ikey, req.StreamID),
 		}
 		act := ws.dispatchHook(inst, hctx, &req)
 		if req.Hook == H10OnRequestComplete {
@@ -514,9 +715,14 @@ func (ws *workerServer) handleFrame(_ context.Context, frame Frame) (Frame, bool
 			ws.cleanupStates(ikey, "", req.StreamID)
 		}
 
+		outVer := uint8(ws.wireVer.Load())
 		resp := InvokeHookResp{Action: act, Patch: &hctx.patch}
-		b, _ := MarshalPayload(resp)
-		return Frame{Type: FrameHookResp, Payload: b}, true, nil
+		b, encErr := EncodeInvokeHookResp(outVer, resp)
+		if encErr != nil {
+			errResp := InvokeHookResp{Action: Reject("IPC_ENCODE_ERROR", encErr.Error(), false)}
+			b, _ = EncodeInvokeHookResp(outVer, errResp)
+		}
+		return Frame{Type: FrameHookResp, Version: outVer, Payload: b}, true, nil
 
 	default:
 		return Frame{}, false, fmt.Errorf("unknown frame type %d", frame.Type)
@@ -629,14 +835,14 @@ func (ws *workerServer) dispatchHook(inst *workerInstance, hctx *HookContext, re
 // Serve runs the standalone Worker process connecting over UDS to Gateway Master.
 func Serve(spec ComponentSpec) {
 	socketPath := flag.String("socket", "", "Unix domain socket path managed by Gateway Master")
-	protocol := flag.String("protocol", SDKProtocolVersion, "Expected SDK IPC protocol version")
+	protocol := flag.String("protocol", SDKProtocolV2, "Expected SDK IPC protocol version")
 	flag.Parse()
 
 	if *socketPath == "" {
 		log.Fatalf("componentsdk: --socket flag is required")
 	}
-	if *protocol != SDKProtocolVersion {
-		log.Fatalf("componentsdk: unsupported protocol version %q (supported %q)", *protocol, SDKProtocolVersion)
+	if *protocol != SDKProtocolVersion && *protocol != SDKProtocolV2 {
+		log.Fatalf("componentsdk: unsupported protocol version %q (supported %q, %q)", *protocol, SDKProtocolVersion, SDKProtocolV2)
 	}
 	if spec.Factory == nil {
 		log.Fatalf("componentsdk: ComponentSpec.Factory is required")
@@ -650,12 +856,13 @@ func Serve(spec ComponentSpec) {
 	probeReg := &registrarImpl{}
 	probeComp.Register(probeReg)
 	probeHooks := probeReg.hooks()
+	probeSpecs := probeReg.handlerSpecs()
 
 	conn, err := net.DialTimeout("unix", *socketPath, 5*time.Second)
 	if err != nil {
 		log.Fatalf("componentsdk: dial unix socket %s: %v", *socketPath, err)
 	}
-	ws := newWorkerServer(spec, probeHooks)
+	ws := newWorkerServer(spec, probeHooks, probeSpecs, *protocol)
 	mux := NewMuxConn(conn, ws.handleFrame)
 	ws.mux = mux
 

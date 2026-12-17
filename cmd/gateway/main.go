@@ -199,13 +199,20 @@ func main() {
 		repStore = replica.NewMemoryStateStore()
 	}
 	bundleStore.SetArtifactSyncHook(func(ctx context.Context, rec bundle.PackageRecord, rawZip []byte) error {
+		var defJSON string
+		if len(rec.DefaultConfig) > 0 {
+			if b, err := json.Marshal(rec.DefaultConfig); err == nil {
+				defJSON = string(b)
+			}
+		}
 		return repStore.PutArtifact(ctx, replica.ArtifactBlob{
-			PackageID:     rec.ID,
-			Version:       rec.Version,
-			PackageDigest: rec.PackageDigest,
-			Status:        string(rec.Status),
-			ZipBytes:      rawZip,
-			ApprovedBy:    rec.ApprovedBy,
+			PackageID:         rec.ID,
+			Version:           rec.Version,
+			PackageDigest:     rec.PackageDigest,
+			Status:            string(rec.Status),
+			ZipBytes:          rawZip,
+			DefaultConfigJSON: defJSON,
+			ApprovedBy:        rec.ApprovedBy,
 		})
 	})
 

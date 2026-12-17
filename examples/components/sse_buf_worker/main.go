@@ -16,7 +16,7 @@ type sseBufWorker struct {
 }
 
 func (s *sseBufWorker) Register(r sdk.Registrar) {
-	r.OnResponseData(func(ctx *sdk.HookContext, ev sdk.StreamEvent) ([]sdk.StreamEvent, sdk.Action) {
+	r.OnResponseDataWith(func(ctx *sdk.HookContext, ev sdk.StreamEvent) ([]sdk.StreamEvent, sdk.Action) {
 		if ev.EventType == "done" {
 			return []sdk.StreamEvent{ev}, sdk.Continue()
 		}
@@ -39,9 +39,9 @@ func (s *sseBufWorker) Register(r sdk.Registrar) {
 		outEv := ev
 		outEv.Content = bufStr
 		return []sdk.StreamEvent{outEv}, sdk.Continue()
-	})
+	}, sdk.WithFields(sdk.FieldResponseEventMeta, sdk.FieldResponseEventRaw))
 
-	r.OnResponseEnd(func(ctx *sdk.HookContext) ([]sdk.StreamEvent, sdk.Action) {
+	r.OnResponseEndWith(func(ctx *sdk.HookContext) ([]sdk.StreamEvent, sdk.Action) {
 		bufStr := ""
 		if v, ok := ctx.GetStreamState("buf"); ok {
 			bufStr, _ = v.(string)

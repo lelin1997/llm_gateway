@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"llm-gateway/internal/core"
@@ -40,6 +41,7 @@ type IPCClient struct {
 	scopesMu  sync.RWMutex
 	scopes    map[string]ActiveCallScope // keyed by instanceID + "|" + requestID
 	allowedSv map[string]bool            // static manifest/handshake service allowlist for this worker
+	wireVer   atomic.Uint32
 }
 
 type ServiceDeps struct {
@@ -63,8 +65,30 @@ func NewIPCClient(conn net.Conn, allowedServices []string, deps ServiceDeps, max
 		scopes:    make(map[string]ActiveCallScope),
 		allowedSv: svMap,
 	}
+	c.wireVer.Store(uint32(sdk.WireVersion1))
 	c.mux = sdk.NewMuxConn(conn, c.handleReverseFrame)
 	return c
+}
+
+func (c *IPCClient) WireVersion() uint8 {
+	if c == nil {
+		return sdk.WireVersion1
+	}
+	if v := uint8(c.wireVer.Load()); v == sdk.WireVersion2 {
+		return sdk.WireVersion2
+	}
+	return sdk.WireVersion1
+}
+
+func (c *IPCClient) SetWireVersion(ver uint8) {
+	if c == nil {
+		return
+	}
+	if ver == sdk.WireVersion2 {
+		c.wireVer.Store(uint32(sdk.WireVersion2))
+	} else {
+		c.wireVer.Store(uint32(sdk.WireVersion1))
+	}
 }
 
 func (c *IPCClient) Close() error {
@@ -90,10 +114,19 @@ func (c *IPCClient) unregisterScope(instanceID, requestID string) {
 	c.scopesMu.Unlock()
 }
 
-func (c *IPCClient) Handshake(ctx context.Context, generation uint64) (sdk.HandshakeResp, error) {
+func (c *IPCClient) Handshake(ctx context.Context, generation uint64, preferredProto ...string) (sdk.HandshakeResp, error) {
+	pref := sdk.SDKProtocolV2
+	if len(preferredProto) > 0 && preferredProto[0] != "" {
+		pref = preferredProto[0]
+	}
+	supported := []string{sdk.SDKProtocolV2, sdk.SDKProtocolVersion}
+	if pref == sdk.SDKProtocolVersion {
+		supported = []string{sdk.SDKProtocolVersion}
+	}
 	frame, err := c.mux.Call(ctx, sdk.FrameHandshakeReq, sdk.HandshakeReq{
-		ProtocolVersion: sdk.SDKProtocolVersion,
-		Generation:      generation,
+		ProtocolVersion:    pref,
+		SupportedProtocols: supported,
+		Generation:         generation,
 	})
 	if err != nil {
 		return sdk.HandshakeResp{}, err
@@ -102,6 +135,7 @@ func (c *IPCClient) Handshake(ctx context.Context, generation uint64) (sdk.Hands
 	if err := sdk.UnmarshalPayload(frame.Payload, &resp); err != nil {
 		return sdk.HandshakeResp{}, err
 	}
+	c.SetWireVersion(sdk.WireVersionForProtocol(resp.ProtocolVersion))
 	return resp, nil
 }
 
@@ -168,10 +202,11 @@ func (c *IPCClient) InvokeHook(ctx context.Context, scope ActiveCallScope, req s
 	c.registerScope(scope)
 	defer c.unregisterScope(scope.InstanceID, req.RequestID)
 
+	ver := c.WireVersion()
 	var assignedID uint64
-	frame, callID, err := c.mux.CallWithID(ctx, sdk.FrameHookReq, func(id uint64) ([]byte, error) {
+	frame, callID, err := c.mux.CallWithIDVersion(ctx, sdk.FrameHookReq, ver, func(id uint64) ([]byte, error) {
 		req.CallID = id
-		return sdk.MarshalPayload(req)
+		return sdk.EncodeInvokeHookReq(ver, req)
 	}, func(id uint64) {
 		assignedID = id
 	})
@@ -186,8 +221,8 @@ func (c *IPCClient) InvokeHook(ctx context.Context, scope ActiveCallScope, req s
 		return sdk.InvokeHookResp{}, err
 	}
 
-	var resp sdk.InvokeHookResp
-	if err := sdk.UnmarshalPayload(frame.Payload, &resp); err != nil {
+	resp, err := sdk.DecodeInvokeHookResp(frame.Version, frame.Payload)
+	if err != nil {
 		return sdk.InvokeHookResp{}, fmt.Errorf("decode worker hook response: %w", err)
 	}
 	return resp, nil
@@ -197,15 +232,19 @@ func (c *IPCClient) handleReverseFrame(ctx context.Context, frame sdk.Frame) (sd
 	if frame.Type != sdk.FrameServiceReq {
 		return sdk.Frame{}, false, nil
 	}
-	var req sdk.ServiceCallReq
-	if err := sdk.UnmarshalPayload(frame.Payload, &req); err != nil {
-		return makeServiceErr(string(core.CodeInvalidRequest), "invalid service RPC payload"), true, nil
+	respVer := frame.Version
+	if respVer == 0 {
+		respVer = c.WireVersion()
+	}
+	req, derr := sdk.DecodeServiceCallReq(frame.Version, frame.Payload)
+	if derr != nil {
+		return makeServiceErr(respVer, string(core.CodeInvalidRequest), "invalid service RPC payload"), true, nil
 	}
 	if !c.allowedSv[req.Service] {
-		return makeServiceErr("FORBIDDEN_SERVICE", fmt.Sprintf("component is not authorized for service %q", req.Service)), true, nil
+		return makeServiceErr(respVer, "FORBIDDEN_SERVICE", fmt.Sprintf("component is not authorized for service %q", req.Service)), true, nil
 	}
 	if req.RecursionDepth > maxRecursionDepth {
-		return makeServiceErr("RECURSION_LIMIT", "auxiliary call recursion limit exceeded"), true, nil
+		return makeServiceErr(respVer, "RECURSION_LIMIT", "auxiliary call recursion limit exceeded"), true, nil
 	}
 
 	// Verify active request scope (unless pure instance telemetry)
@@ -213,7 +252,7 @@ func (c *IPCClient) handleReverseFrame(ctx context.Context, frame sdk.Frame) (sd
 	scope, hasScope := c.scopes[req.InstanceID+"|"+req.RequestID]
 	c.scopesMu.RUnlock()
 	if !hasScope && req.Service == "approved_detector_call" {
-		return makeServiceErr("INVALID_CALL_SCOPE", "reverse detector call requires active request scope"), true, nil
+		return makeServiceErr(respVer, "INVALID_CALL_SCOPE", "reverse detector call requires active request scope"), true, nil
 	}
 
 	switch req.Service {
@@ -225,8 +264,8 @@ func (c *IPCClient) handleReverseFrame(ctx context.Context, frame sdk.Frame) (sd
 			}
 			c.deps.Metrics.IncCounter(req.MetricName, req.Labels, val)
 		}
-		b, _ := sdk.MarshalPayload(sdk.ServiceCallResp{OK: true})
-		return sdk.Frame{Type: sdk.FrameServiceResp, Payload: b}, true, nil
+		b, _ := sdk.EncodeServiceCallResp(respVer, sdk.ServiceCallResp{OK: true})
+		return sdk.Frame{Type: sdk.FrameServiceResp, Version: respVer, Payload: b}, true, nil
 
 	case "record_audit":
 		if c.deps.Audit != nil && req.EventType != "" {
@@ -240,16 +279,16 @@ func (c *IPCClient) handleReverseFrame(ctx context.Context, frame sdk.Frame) (sd
 				Metadata:  req.Metadata,
 			})
 		}
-		b, _ := sdk.MarshalPayload(sdk.ServiceCallResp{OK: true})
-		return sdk.Frame{Type: sdk.FrameServiceResp, Payload: b}, true, nil
+		b, _ := sdk.EncodeServiceCallResp(respVer, sdk.ServiceCallResp{OK: true})
+		return sdk.Frame{Type: sdk.FrameServiceResp, Version: respVer, Payload: b}, true, nil
 
 	case "approved_detector_call":
 		if c.deps.Resources == nil || c.deps.AuxClient == nil {
-			return makeServiceErr(string(core.CodeServiceUnavailable), "approved detector transport or resource catalog unavailable"), true, nil
+			return makeServiceErr(respVer, string(core.CodeServiceUnavailable), "approved detector transport or resource catalog unavailable"), true, nil
 		}
 		res, err := c.deps.Resources.GetAuthorized(scope.TenantID, req.ResourceID, "")
 		if err != nil {
-			return makeServiceErr(string(core.CodePolicyViolation), err.Error()), true, nil
+			return makeServiceErr(respVer, string(core.CodePolicyViolation), err.Error()), true, nil
 		}
 		callCtx := ctx
 		var cancel context.CancelFunc
@@ -288,7 +327,7 @@ func (c *IPCClient) handleReverseFrame(ctx context.Context, frame sdk.Frame) (sd
 			AllowPrivateAuthorized: res.AllowPrivate,
 		})
 		if derr != nil {
-			return makeServiceErr(string(core.CodeServiceUnavailable), core.RedactSecrets(derr.Error())), true, nil
+			return makeServiceErr(respVer, string(core.CodeServiceUnavailable), core.RedactSecrets(derr.Error())), true, nil
 		}
 		if res.Protocol == "openai_compatible" && status >= 200 && status < 300 {
 			var oaResp struct {
@@ -307,15 +346,15 @@ func (c *IPCClient) handleReverseFrame(ctx context.Context, frame sdk.Frame) (sd
 				}
 			}
 		}
-		b, _ := sdk.MarshalPayload(sdk.ServiceCallResp{
+		b, _ := sdk.EncodeServiceCallResp(respVer, sdk.ServiceCallResp{
 			OK:         true,
 			StatusCode: status,
 			Body:       body,
 		})
-		return sdk.Frame{Type: sdk.FrameServiceResp, Payload: b}, true, nil
+		return sdk.Frame{Type: sdk.FrameServiceResp, Version: respVer, Payload: b}, true, nil
 
 	default:
-		return makeServiceErr("UNKNOWN_SERVICE", fmt.Sprintf("unsupported service %q", req.Service)), true, nil
+		return makeServiceErr(respVer, "UNKNOWN_SERVICE", fmt.Sprintf("unsupported service %q", req.Service)), true, nil
 	}
 }
 
@@ -326,13 +365,13 @@ func deadlineOrDefault(ms int64) time.Time {
 	return time.Now().Add(2 * time.Second)
 }
 
-func makeServiceErr(code, msg string) sdk.Frame {
-	b, _ := sdk.MarshalPayload(sdk.ServiceCallResp{
+func makeServiceErr(ver uint8, code, msg string) sdk.Frame {
+	b, _ := sdk.EncodeServiceCallResp(ver, sdk.ServiceCallResp{
 		OK:        false,
 		ErrorCode: code,
 		Error:     msg,
 	})
-	return sdk.Frame{Type: sdk.FrameServiceResp, Payload: b}
+	return sdk.Frame{Type: sdk.FrameServiceResp, Version: ver, Payload: b}
 }
 
 func FileSHA256(path string) (string, error) {

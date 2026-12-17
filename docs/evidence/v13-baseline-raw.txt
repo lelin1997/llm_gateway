@@ -1,0 +1,27 @@
+BASELINE_COMMIT=5cffae79f8292b81ce76c8404642c88f47d027a3
+DATE=2026-12-17T04:58:04Z
+go version go1.24.3 darwin/arm64
+Apple M4 Pro
+14
+51539607552
+ENV: go=go1.24.3 os=darwin/arm64 cpus=14 GOMAXPROCS=14
+
+=== PART A: 1KiB JSON Scaling Across Worker Component Counts ===
+workers=00 reqs=1000 conc=32 rps=15721.2 p50=1.628958ms p95=4.625875ms p99=6.35725ms extra_p99=0s errs=0 alloc_per_req=90.3KiB gc=50 go_sys=26.0MiB
+workers=05 reqs=1000 conc=32 rps=4010.6 p50=7.910125ms p95=9.634709ms p99=10.352167ms extra_p99=3.994917ms errs=0 alloc_per_req=214.5KiB gc=94 go_sys=42.0MiB
+workers=10 reqs=1000 conc=32 rps=2214.1 p50=14.364ms p95=15.928208ms p99=16.876ms extra_p99=10.51875ms errs=0 alloc_per_req=326.8KiB gc=81 go_sys=42.0MiB
+workers=20 reqs=1000 conc=32 rps=1199.9 p50=26.536417ms p95=29.226666ms p99=30.207875ms extra_p99=23.850625ms errs=0 alloc_per_req=565.2KiB gc=102 go_sys=58.0MiB
+
+=== PART B: Concurrent SSE Streaming (200 Streams x 10 ev/s) ===
+with_workers=false streams=200 events_per_stream=30 elapsed=3.055834542s p50=3.029776458s p99=3.047951625s errs=0 goroutines=609 go_sys=74.3MiB
+with_workers=true streams=200 events_per_stream=30 elapsed=3.047880917s p50=3.024123209s p99=3.04123725s errs=0 goroutines=617 go_sys=94.4MiB
+
+=== PART C: Single-Hop UDS IPC Payload Sweep ===
+payload=metadata_0B iters=100 p50=447µs p99=809.417µs alloc_per_req=67.8KiB
+payload=1KiB iters=100 p50=433.5µs p99=664.584µs alloc_per_req=95.8KiB
+payload=10KiB iters=100 p50=801.833µs p99=1.651667ms alloc_per_req=420.6KiB
+payload=100KiB iters=30 p50=4.135834ms p99=4.690834ms alloc_per_req=3866.8KiB
+payload=1MiB iters=30 p50=34.286875ms p99=36.150083ms alloc_per_req=38736.9KiB
+
+=== PART D: Dual-Generation Reload Overhead (v1 <-> v2 under load) ===
+reloads=5 durations=[253.962875ms 12.850959ms 12.430167ms 13.322042ms 12.01425ms] concurrent_reqs=8799 errs=0

@@ -1,44 +1,48 @@
-# LLM Gateway v1.2 UDS IPC Protocol (`sdk_protocol: "1"`)
+# LLM Gateway v1.3 UDS IPC Protocol (`sdk_protocol: "1"` & `"2"`)
 
 ## 1. Design Scope & Transport Model
 
-- **Process Topology**: Master Kernel process + per-(package_id, version, digest, generation) local Worker OS processes managed by `internal/worker.Supervisor`.
+- **Process Topology**: Master Kernel process + shared per-`(package_id, version, digest, generation)` local Worker OS processes managed by `internal/worker.Supervisor`. Unchanged pipeline reloads reuse running Workers via atomic refcounts (`mountedInstance.refs`) with 0 restarts.
 - **IPC Channel**: Persistent multiplexed Unix Domain Socket (`net.Listen("unix", sockPath)`), socket file permissions hardened to `0600`.
 - **macOS `sun_path` Constraint**: `Supervisor` resolves its bundle/work root via `filepath.Abs` and maps sockets to compact `/tmp/lgw-<pid>-<hash>` paths when the parent socket path length exceeds `60` bytes to satisfy macOS `104`-byte `sun_path` limits.
 - **No Shared Memory / No Independent Microservices**: All data payloads, configuration, state patches, SSE stream events, and reverse service calls travel exclusively over the persistent multiplexed UDS link.
 
 ## 2. Wire Framing Codec (`pkg/componentsdk/protocol.go`)
 
-Each frame is written atomically via `WriteFrame` in a single coalesced `Write()` syscall of `16 + len(Payload)` bytes:
+Both protocol `"1"` and `"2"` share the 16-byte fixed frame header written via `WriteFrame` (using `sync.Pool` frame buffers up to `256 KiB`):
 
 | Offset | Size (Bytes) | Field | Value / Notes |
 | --- | --- | --- | --- |
 | `0` | `2` | Magic | `'L'`, `'G'` (`0x4c 0x47`) |
-| `2` | `1` | Wire Version | `1` (`wireVersion1`) |
+| `2` | `1` | Wire Version | `1` (`WireVersion1`, v1 JSON+Base64) or `2` (`WireVersion2`, hybrid JSON+raw binary) |
 | `3` | `1` | Frame Type | `FrameType` (`1..15`) |
 | `4` | `8` | Call ID | Big-endian `uint64` request correlation ID (`MuxConn` inflight map) |
 | `12` | `4` | Payload Length | Big-endian `uint32`, strictly bounded by `MaxFramePayloadBytes = 4 MiB` |
-| `16` | `N` | Payload | JSON-encoded control/hook/service message |
+| `16` | `N` | Payload | Wire v1: JSON payload · Wire v2: `[4B metadataLen][JSON metadata][raw binary segments]` |
 
-### Frame Types
+### Protocol v2 Hybrid Binary Payload Layout (`D71`)
 
-- `1 / 2` (`FrameHandshakeReq` / `FrameHandshakeResp`): Verifies `protocol_version == "1"`, component ID/version, declared Hooks, Services, and Schema probe.
-- `3 / 4` (`FrameHealthReq` / `FrameHealthResp`): Worker liveness probe.
-- `5 / 6` (`FrameConfigureReq` / `FrameConfigureResp`): Creates/updates Worker component instance configuration and schema defaults.
-- `7 / 8` (`FrameReleaseReq` / `FrameReleaseResp`): Releases old-generation instances during Worker drain/shutdown.
-- `9 / 10` (`FrameHookReq` / `FrameHookResp`): Dispatches any of the 11 Gateway Hooks (`H01`..`H11`) with Hook-scoped read projection and returns Action + `HookPatch` + SSE output events.
-- `11` (`FrameCancel`): Propagates request/context cancellation (`CallID`) to cancel active Worker handler `ctx.Done()`.
-- `12 / 13` (`FrameServiceReq` / `FrameServiceResp`): Worker-to-Master reverse RPC over the same multiplexed connection.
-- `14 / 15` (`FrameShutdownReq` / `FrameShutdownResp`): Graceful Worker drain and process exit.
+For `WireVersion2` frames carrying large or binary payloads (`FrameHookReq`, `FrameHookResp`, `FrameServiceReq`, `FrameServiceResp`):
 
-## 3. Lifecycle, Hooks, Patches & Security Invariants
+1. **4-Byte Big-Endian `metadataLen`**: strictly validated (`1 <= metadataLen`, `4 + metadataLen <= len(Payload)`).
+2. **UTF-8 JSON Metadata**: lightweight envelope excluding bulk bytes (`LogicalRequest`, `NativeRequest.Body`, `StreamEvent.RawData`, `HookPatch.LogicalRequest`, `HookPatch.NativeBody`, `ServiceCall*.Body`) plus an ordered descriptor list `Segments []BinarySegmentDesc` (`{"kind": "...", "length": N}`).
+3. **Raw Binary Segments** (zero Base64 inflation):
+   - `logical_body` — serialized `sdk.LogicalRequest` (supplied directly via per-request `EncodeCache` `PreEncodedLogical` when multiple body-reading Workers run on the same content revision)
+   - `native_body` — raw upstream request bytes (`H11OnUpstreamRequestReady`)
+   - `stream_raw` — raw SSE chunk bytes (`H05OnUpstreamData`, `H08OnResponseData`)
+   - `patch_logical_body` / `patch_native_body` — typed mutations returned from Worker in `HookPatch`
+   - `service_body` — Worker reverse RPC request/response bodies (`approved_detector_call`)
+4. **Strict Decoding Guards (`DecodeV2Payload` / `SliceV2Segments`)**:
+   - Rejects truncated `< 4B` headers, `metadataLen == 0`, `4 + metadataLen > payloadLen`, `payloadLen > 4 MiB`, unknown/duplicate segment `kind`, `uint64` offset overflow, segment overflow past tail, and any trailing garbage bytes (`sum != len(rawTail)`).
 
-1. **Handshake Verification Gate**: On `Install` and on every Worker startup, `Supervisor` probes the Worker via `FrameHandshakeReq`. Mismatches on `protocol_version`, component `id`, `version`, or declared `hooks` vs manifest fail closed and reject installation/startup.
-2. **Zero-Partial Hook Patch Matrix**: Master (`internal/worker.Adapter` & `internal/kernel`) validates every `HookPatch` returned in `FrameHookResp` against the Hook's write permission matrix before mutating any state. An illegal field mutation (for example modifying `LogicalRequest` during a forbidden Hook) rejects the entire patch cleanly with zero partial mutation.
-3. **Request / Stream Isolation & Bounded Local State**: Each `(instance, request)` and `(instance, stream)` maintains isolated local state buckets in `pkg/componentsdk.HookContext`, cleaned up cleanly on cancel or `OnRequestComplete` (`H10`).
-4. **Reverse Core Services (Capability-Gated & Bounded)**:
-   - `approved_detector_call`: Invokes a tenant-authorized external detector resource from `internal/resources.Registry` via Master's SSRF-protected `transport.SafeTransport`, enforcing tenant ownership checks, `DeadlineUnixMilli` propagation, and `RecursionDepth` guard.
-   - `inc_metric`: Reports component-scoped counters to Master's `core.Metrics`.
-   - `record_audit`: Emits structured events into Master's `core.AuditLogger`.
-5. **Streaming SSE Buffering & Cascading EOF**: `OnResponseData` (`H08`) and `OnResponseEnd` (`H09`) support multi-component buffering/rewriting over UDS IPC without holding locks across I/O; client cancel discards buffered chunks and skips `H09` EOF flushing cleanly.
-6. **Crash Isolation & Fail-Closed / Fail-Open Execution**: Worker process exit or UDS pipe closure immediately fails all pending inflight calls; `Supervisor` recovers the Worker asynchronously with backoff while non-mandatory components obey policy fail-open/fail-closed rules and mandatory components fail closed.
+### Handshake Negotiation (`v1` / `v2` Compatibility)
+
+- Control frames (`Handshake`, `Health`, `Configure`, `Release`, `Cancel`, `Shutdown`) remain clean JSON across versions.
+- `HandshakeReq` advertises `ProtocolVersion` and `SupportedProtocols` (default `["2", "1"]`; pinned to `["1"]` when manifest `sdk_protocol: "1"`).
+- `workerServer.negotiateProtocol` selects the highest mutually supported protocol (`"2"` over `"1"`), pins `wireVer` per Worker generation, and returns it in `HandshakeResp.ProtocolVersion`. Master and Worker can run mixed `"1"` + `"2"` Workers simultaneously and reload `"1" <-> "2"` smoothly.
+
+## 3. Handler Field Projection, Patches & Security Invariants
+
+1. **Handshake & Handler Field Mask Compilation (`D70`)**: Workers declare required/optional fields via `WithFields` / `WithOptionalFields`. On install and startup, Master compiles `EffectiveMask = Declared ∩ ManifestAllowed ∩ HookLegalMask` (`uint32` O(1) bitset). Missing required fields or wrong-Hook fields fail closed; unannotated legacy handlers fall back to `LegacyHookMask` and expose `legacy_projection: true` in Worker status.
+2. **Runtime Projection & Request-Scoped Encoding Reuse**: Metadata-only handlers (`FieldLogicalModel` / `FieldLogicalMetadata`) use `RequestContext.LogicalModel()` / `LogicalMetadata()` without cloning or transmitting `Messages`; body-reading v2 handlers share immutable encoded `logical_body` slices via bounded `RequestContext.EncodeCache` (16 entries / 8 MiB max, keyed by `(Kind, Mask, ContentRevision, WireVer)`, cleared on `H10` / `Cancel`).
+3. **Zero-Partial Hook Patch Matrix & Reverse Services**: All `HookPatch` rules, `Request/Stream` state cleanup (`H09`/`H10`), reverse core services (`approved_detector_call`, `inc_metric`, `record_audit`), SSE cascading EOF, and fail-closed mandatory guards remain strictly enforced.

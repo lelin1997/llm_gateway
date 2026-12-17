@@ -24,7 +24,7 @@ type guardCache struct {
 }
 
 func (s *secretGuardWorker) Register(r sdk.Registrar) {
-	r.OnRequestReady(func(ctx *sdk.HookContext) sdk.Action {
+	r.OnRequestReadyWith(func(ctx *sdk.HookContext) sdk.Action {
 		req := ctx.LogicalRequest()
 		if req == nil {
 			return sdk.Continue()
@@ -43,9 +43,9 @@ func (s *secretGuardWorker) Register(r sdk.Registrar) {
 			LogicalRev: lRev, NativeRev: nRev, PolicyVersion: s.policyVersion, Allowed: true,
 		})
 		return sdk.Continue()
-	})
+	}, sdk.WithFields(sdk.FieldLogicalRequestBody))
 
-	r.OnUpstreamRequestReady(func(ctx *sdk.HookContext) sdk.Action {
+	r.OnUpstreamRequestReadyWith(func(ctx *sdk.HookContext) sdk.Action {
 		lRev, nRev := ctx.ContentRevisions()
 		if v, ok := ctx.GetRequestState("sg_cache"); ok {
 			if gc, ok2 := v.(guardCache); ok2 && gc.Allowed && gc.LogicalRev == lRev && gc.NativeRev == nRev && gc.PolicyVersion == s.policyVersion {
@@ -64,7 +64,7 @@ func (s *secretGuardWorker) Register(r sdk.Registrar) {
 			LogicalRev: lRev, NativeRev: nRev, PolicyVersion: s.policyVersion, Allowed: true,
 		})
 		return sdk.Continue()
-	})
+	}, sdk.WithFields(sdk.FieldNativeRequestBody))
 }
 
 func (s *secretGuardWorker) inspect(ctx *sdk.HookContext, content string) sdk.Action {

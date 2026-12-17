@@ -3,12 +3,18 @@ package replica
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
 	"time"
 
 	_ "github.com/lib/pq"
+)
+
+var (
+	ErrImmutableArtifactConflict = errors.New("immutable artifact conflict: same id@version with different package_digest")
+	ErrRevisionConflict          = errors.New("desired revision conflict: baseline revision changed")
 )
 
 type DesiredRevision struct {
@@ -20,13 +26,14 @@ type DesiredRevision struct {
 }
 
 type ArtifactBlob struct {
-	PackageID     string    `json:"package_id"`
-	Version       string    `json:"version"`
-	PackageDigest string    `json:"package_digest"`
-	Status        string    `json:"status"`
-	ZipBytes      []byte    `json:"-"`
-	ApprovedBy    string    `json:"approved_by,omitempty"`
-	UpdatedAt     time.Time `json:"updated_at"`
+	PackageID         string    `json:"package_id"`
+	Version           string    `json:"version"`
+	PackageDigest     string    `json:"package_digest"`
+	Status            string    `json:"status"`
+	ZipBytes          []byte    `json:"-"`
+	DefaultConfigJSON string    `json:"default_config_json,omitempty"`
+	ApprovedBy        string    `json:"approved_by,omitempty"`
+	UpdatedAt         time.Time `json:"updated_at"`
 }
 
 type ReplicaStatus struct {
@@ -43,6 +50,7 @@ type ReplicaStatus struct {
 // StateStore abstracts shared Control Plane revisions, approved ZIP artifacts, and Replica statuses.
 type StateStore interface {
 	PublishDesiredRevision(ctx context.Context, version, configJSON, actor string) (DesiredRevision, error)
+	PublishDesiredRevisionCAS(ctx context.Context, expectedRev int64, version, configJSON, actor string) (DesiredRevision, error)
 	GetDesiredRevision(ctx context.Context) (DesiredRevision, bool, error)
 	PutArtifact(ctx context.Context, a ArtifactBlob) error
 	GetArtifact(ctx context.Context, pkgID, version string) (ArtifactBlob, bool, error)
@@ -82,6 +90,28 @@ func (m *MemoryStateStore) PublishDesiredRevision(_ context.Context, version, co
 	return dr, nil
 }
 
+func (m *MemoryStateStore) PublishDesiredRevisionCAS(_ context.Context, expectedRev int64, version, configJSON, actor string) (DesiredRevision, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var curRev int64
+	if m.desired != nil {
+		curRev = m.desired.Revision
+	}
+	if curRev != expectedRev {
+		return DesiredRevision{}, fmt.Errorf("%w: expected=%d current=%d", ErrRevisionConflict, expectedRev, curRev)
+	}
+	m.revSeq++
+	dr := DesiredRevision{
+		Revision:   m.revSeq,
+		Version:    version,
+		ConfigJSON: configJSON,
+		UpdatedAt:  time.Now().UTC(),
+		UpdatedBy:  actor,
+	}
+	m.desired = &dr
+	return dr, nil
+}
+
 func (m *MemoryStateStore) GetDesiredRevision(_ context.Context) (DesiredRevision, bool, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -94,9 +124,18 @@ func (m *MemoryStateStore) GetDesiredRevision(_ context.Context) (DesiredRevisio
 func (m *MemoryStateStore) PutArtifact(_ context.Context, a ArtifactBlob) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	key := a.PackageID + "@" + a.Version
+	if prev, exists := m.artifacts[key]; exists {
+		if prev.PackageDigest != "" && a.PackageDigest != "" && prev.PackageDigest != a.PackageDigest {
+			return fmt.Errorf("%w: %s stored=%s incoming=%s", ErrImmutableArtifactConflict, key, prev.PackageDigest, a.PackageDigest)
+		}
+		if len(a.ZipBytes) == 0 {
+			a.ZipBytes = prev.ZipBytes
+		}
+	}
 	a.ZipBytes = append([]byte(nil), a.ZipBytes...)
 	a.UpdatedAt = time.Now().UTC()
-	m.artifacts[a.PackageID+"@"+a.Version] = a
+	m.artifacts[key] = a
 	return nil
 }
 
@@ -192,10 +231,12 @@ func (p *PGStateStore) EnsureSchema(ctx context.Context) error {
 			package_digest TEXT NOT NULL,
 			status TEXT NOT NULL,
 			zip_bytes BYTEA NOT NULL,
+			default_config_json TEXT NOT NULL DEFAULT '',
 			approved_by TEXT NOT NULL DEFAULT '',
 			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 			PRIMARY KEY (package_id, version)
 		)`,
+		`ALTER TABLE gateway_bundle_artifacts ADD COLUMN IF NOT EXISTS default_config_json TEXT NOT NULL DEFAULT ''`,
 		`CREATE TABLE IF NOT EXISTS gateway_replica_status (
 			replica_id TEXT PRIMARY KEY,
 			desired_revision BIGINT NOT NULL,
@@ -225,6 +266,36 @@ func (p *PGStateStore) PublishDesiredRevision(ctx context.Context, version, conf
 	return dr, err
 }
 
+func (p *PGStateStore) PublishDesiredRevisionCAS(ctx context.Context, expectedRev int64, version, configJSON, actor string) (DesiredRevision, error) {
+	conn, err := p.db.Conn(ctx)
+	if err != nil {
+		return DesiredRevision{}, err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock(784123)`); err != nil {
+		return DesiredRevision{}, err
+	}
+	defer func() {
+		_, _ = conn.ExecContext(context.Background(), `SELECT pg_advisory_unlock(784123)`)
+	}()
+
+	var curRev int64
+	err = conn.QueryRowContext(ctx, `SELECT COALESCE(MAX(revision), 0) FROM gateway_desired_revisions`).Scan(&curRev)
+	if err != nil {
+		return DesiredRevision{}, err
+	}
+	if curRev != expectedRev {
+		return DesiredRevision{}, fmt.Errorf("%w: expected=%d current=%d", ErrRevisionConflict, expectedRev, curRev)
+	}
+	var dr DesiredRevision
+	err = conn.QueryRowContext(ctx, `
+		INSERT INTO gateway_desired_revisions (version, config_json, updated_by, updated_at)
+		VALUES ($1, $2, $3, NOW())
+		RETURNING revision, version, config_json, updated_at, updated_by
+	`, version, configJSON, actor).Scan(&dr.Revision, &dr.Version, &dr.ConfigJSON, &dr.UpdatedAt, &dr.UpdatedBy)
+	return dr, err
+}
+
 func (p *PGStateStore) GetDesiredRevision(ctx context.Context) (DesiredRevision, bool, error) {
 	var dr DesiredRevision
 	err := p.db.QueryRowContext(ctx, `
@@ -243,26 +314,45 @@ func (p *PGStateStore) GetDesiredRevision(ctx context.Context) (DesiredRevision,
 }
 
 func (p *PGStateStore) PutArtifact(ctx context.Context, a ArtifactBlob) error {
-	_, err := p.db.ExecContext(ctx, `
-		INSERT INTO gateway_bundle_artifacts (package_id, version, package_digest, status, zip_bytes, approved_by, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, NOW())
+	tx, err := p.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var existingDigest string
+	qerr := tx.QueryRowContext(ctx, `
+		SELECT package_digest FROM gateway_bundle_artifacts
+		WHERE package_id = $1 AND version = $2 FOR UPDATE
+	`, a.PackageID, a.Version).Scan(&existingDigest)
+	if qerr != nil && qerr != sql.ErrNoRows {
+		return qerr
+	}
+	if qerr == nil && existingDigest != "" && a.PackageDigest != "" && existingDigest != a.PackageDigest {
+		return fmt.Errorf("%w: %s@%s stored=%s incoming=%s", ErrImmutableArtifactConflict, a.PackageID, a.Version, existingDigest, a.PackageDigest)
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO gateway_bundle_artifacts (package_id, version, package_digest, status, zip_bytes, default_config_json, approved_by, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
 		ON CONFLICT (package_id, version) DO UPDATE SET
-			package_digest = EXCLUDED.package_digest,
 			status = EXCLUDED.status,
-			zip_bytes = EXCLUDED.zip_bytes,
+			default_config_json = EXCLUDED.default_config_json,
 			approved_by = EXCLUDED.approved_by,
 			updated_at = NOW()
-	`, a.PackageID, a.Version, a.PackageDigest, a.Status, a.ZipBytes, a.ApprovedBy)
-	return err
+	`, a.PackageID, a.Version, a.PackageDigest, a.Status, a.ZipBytes, a.DefaultConfigJSON, a.ApprovedBy); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (p *PGStateStore) GetArtifact(ctx context.Context, pkgID, version string) (ArtifactBlob, bool, error) {
 	var a ArtifactBlob
 	err := p.db.QueryRowContext(ctx, `
-		SELECT package_id, version, package_digest, status, zip_bytes, approved_by, updated_at
+		SELECT package_id, version, package_digest, status, zip_bytes, default_config_json, approved_by, updated_at
 		FROM gateway_bundle_artifacts
 		WHERE package_id = $1 AND version = $2
-	`, pkgID, version).Scan(&a.PackageID, &a.Version, &a.PackageDigest, &a.Status, &a.ZipBytes, &a.ApprovedBy, &a.UpdatedAt)
+	`, pkgID, version).Scan(&a.PackageID, &a.Version, &a.PackageDigest, &a.Status, &a.ZipBytes, &a.DefaultConfigJSON, &a.ApprovedBy, &a.UpdatedAt)
 	if err == sql.ErrNoRows {
 		return ArtifactBlob{}, false, nil
 	}

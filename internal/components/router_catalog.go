@@ -31,12 +31,12 @@ type CatalogCandidate struct {
 
 // RouterCatalog implements multi-model, multi-channel routing with priority, round_robin, weighted, lowest_cost, and CircuitBreaker health tracking.
 type RouterCatalog struct {
-	id         string
-	strategy   string
-	routes     map[string][]CatalogCandidate
-	rrCounter  atomic.Uint64
-	weightTick atomic.Uint64
-	breaker    *health.CircuitBreaker
+	id          string
+	strategy    string
+	localRoutes map[string][]CatalogCandidate
+	rrCounter   atomic.Uint64
+	weightTick  atomic.Uint64
+	breaker     *health.CircuitBreaker
 }
 
 func RouterCatalogDescriptor() core.ComponentDescriptor {
@@ -104,8 +104,62 @@ func NewRouterCatalog(id string, cfg map[string]any, deps kernel.ComponentDeps) 
 		halfOpenProbes = 1
 	}
 
-	routes := make(map[string][]CatalogCandidate)
-	for _, entry := range deps.ModelCatalog {
+	localRoutes := make(map[string][]CatalogCandidate)
+	if rawRoutes, ok := cfg["routes"].(map[string]any); ok && len(rawRoutes) > 0 {
+		routesBytes, err := json.Marshal(rawRoutes)
+		if err != nil {
+			return nil, fmt.Errorf("marshal routes: %w", err)
+		}
+		var parsed map[string][]CatalogCandidate
+		if err := json.Unmarshal(routesBytes, &parsed); err != nil {
+			return nil, fmt.Errorf("parse routes: %w", err)
+		}
+		for lm, list := range parsed {
+			if len(list) == 0 {
+				return nil, fmt.Errorf("route %q has no candidates", lm)
+			}
+			for i := range list {
+				if list[i].Provider == "" {
+					list[i].Provider = "openai"
+				}
+				if list[i].Weight <= 0 {
+					list[i].Weight = 1
+				}
+				if list[i].EndpointURL == "" || list[i].Model == "" || list[i].Channel == "" {
+					return nil, fmt.Errorf("route %q candidate requires model, channel, and endpoint_url", lm)
+				}
+			}
+			localRoutes[lm] = list
+		}
+	}
+
+	if len(localRoutes) == 0 && len(deps.ModelCatalog) == 0 {
+		return nil, fmt.Errorf("router_catalog requires global model_catalog entries or local routes")
+	}
+
+	return &RouterCatalog{
+		id:          id,
+		strategy:    strategy,
+		localRoutes: localRoutes,
+		breaker:     health.NewCircuitBreaker(failThresh, time.Duration(cooldownSec)*time.Second, halfOpenProbes),
+	}, nil
+}
+
+func (rc *RouterCatalog) Descriptor() core.ComponentDescriptor {
+	return RouterCatalogDescriptor()
+}
+
+func (rc *RouterCatalog) Register(r kernel.Registrar) {
+	r.BeforeUpstreamAttempt(rc.beforeAttempt)
+	r.OnUpstreamAttemptEnd(rc.onAttemptEnd)
+}
+
+func (rc *RouterCatalog) candidatesForModel(actx *kernel.AttemptContext, logicalModel string) []CatalogCandidate {
+	var merged []CatalogCandidate
+	for _, entry := range actx.ModelCatalog() {
+		if entry.LogicalModel != logicalModel {
+			continue
+		}
 		cand := CatalogCandidate{
 			Model:           entry.Model,
 			Channel:         entry.Channel,
@@ -125,68 +179,22 @@ func NewRouterCatalog(id string, cfg map[string]any, deps kernel.ComponentDeps) 
 		if cand.Weight <= 0 {
 			cand.Weight = 1
 		}
-		routes[entry.LogicalModel] = append(routes[entry.LogicalModel], cand)
+		merged = append(merged, cand)
 	}
-
-	if rawRoutes, ok := cfg["routes"].(map[string]any); ok && len(rawRoutes) > 0 {
-		routesBytes, err := json.Marshal(rawRoutes)
-		if err != nil {
-			return nil, fmt.Errorf("marshal routes: %w", err)
-		}
-		var localRoutes map[string][]CatalogCandidate
-		if err := json.Unmarshal(routesBytes, &localRoutes); err != nil {
-			return nil, fmt.Errorf("parse routes: %w", err)
-		}
-		for lm, list := range localRoutes {
-			if len(list) == 0 {
-				return nil, fmt.Errorf("route %q has no candidates", lm)
-			}
-			for _, cand := range list {
-				if cand.Provider == "" {
-					cand.Provider = "openai"
-				}
-				if cand.Weight <= 0 {
-					cand.Weight = 1
-				}
-				if cand.EndpointURL == "" || cand.Model == "" || cand.Channel == "" {
-					return nil, fmt.Errorf("route %q candidate requires model, channel, and endpoint_url", lm)
-				}
-				merged := routes[lm]
-				replaced := false
-				for i := range merged {
-					if merged[i].Model == cand.Model && merged[i].Channel == cand.Channel {
-						merged[i] = cand
-						replaced = true
-						break
-					}
-				}
-				if !replaced {
-					merged = append(merged, cand)
-				}
-				routes[lm] = merged
+	for _, cand := range rc.localRoutes[logicalModel] {
+		replaced := false
+		for i := range merged {
+			if merged[i].Model == cand.Model && merged[i].Channel == cand.Channel {
+				merged[i] = cand
+				replaced = true
+				break
 			}
 		}
+		if !replaced {
+			merged = append(merged, cand)
+		}
 	}
-
-	if len(routes) == 0 {
-		return nil, fmt.Errorf("router_catalog requires global model_catalog entries or local routes")
-	}
-
-	return &RouterCatalog{
-		id:       id,
-		strategy: strategy,
-		routes:   routes,
-		breaker:  health.NewCircuitBreaker(failThresh, time.Duration(cooldownSec)*time.Second, halfOpenProbes),
-	}, nil
-}
-
-func (rc *RouterCatalog) Descriptor() core.ComponentDescriptor {
-	return RouterCatalogDescriptor()
-}
-
-func (rc *RouterCatalog) Register(r kernel.Registrar) {
-	r.BeforeUpstreamAttempt(rc.beforeAttempt)
-	r.OnUpstreamAttemptEnd(rc.onAttemptEnd)
+	return merged
 }
 
 func (rc *RouterCatalog) beforeAttempt(actx *kernel.AttemptContext) kernel.Action {
@@ -195,11 +203,11 @@ func (rc *RouterCatalog) beforeAttempt(actx *kernel.AttemptContext) kernel.Actio
 		return kernel.Reject(core.NewError(core.CodeInvalidRequest, core.SourceComponent, "missing logical request", false))
 	}
 
-	candidates, ok := rc.routes[req.Model]
-	if !ok {
-		candidates, ok = rc.routes["*"]
+	candidates := rc.candidatesForModel(actx, req.Model)
+	if len(candidates) == 0 && req.Model != "*" {
+		candidates = rc.candidatesForModel(actx, "*")
 	}
-	if !ok || len(candidates) == 0 {
+	if len(candidates) == 0 {
 		return kernel.Reject(core.NewError(core.CodeTargetMissing, core.SourceComponent, fmt.Sprintf("no route found for logical model %q", req.Model), false))
 	}
 

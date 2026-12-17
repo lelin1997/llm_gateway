@@ -206,6 +206,7 @@ func (w *WorkerComponent) invokeReq(rctx *kernel.RequestContext, hook core.HookI
 	defer cancel()
 
 	id := rctx.Identity()
+	mask := h.HookMask(hook)
 	lRev, nRev := rctx.ContentRevisions()
 	req := sdk.InvokeHookReq{
 		Hook:              sdk.HookID(hook),
@@ -215,17 +216,27 @@ func (w *WorkerComponent) invokeReq(rctx *kernel.RequestContext, hook core.HookI
 		ContentRevision:   lRev,
 		NativeRevision:    nRev,
 	}
-	if hook == core.H01OnRequestHeaders {
+	if mask.Has(sdk.FieldElapsedTime) {
+		req.ElapsedMillis = rctx.ElapsedMillis()
+	}
+	if (hook == core.H01OnRequestHeaders || hook == core.H02OnRequestReady) && mask.Has(sdk.FieldRequestHeaders) {
 		req.RequestHeaders = rctx.RequestHeaders()
 	}
 	if hook == core.H02OnRequestReady {
-		req.LogicalRequest = toSDKLogicalReq(rctx.LogicalRequest())
+		applyLogicalProjectionFromContext(&req, rctx, mask, lRev, h.WireVersion())
 	}
 	if hook == core.H10OnRequestComplete {
-		u := rctx.Usage()
-		req.AttemptUsage = toSDKUsage(&u)
-		if fe := rctx.FinalError(); fe != nil {
-			req.AttemptErrorCode = string(fe.Code)
+		if mask.Has(sdk.FieldLogicalModel) {
+			req.LogicalModel = rctx.LogicalModel()
+		}
+		if mask.Has(sdk.FieldAttemptUsage) {
+			u := rctx.Usage()
+			req.AttemptUsage = toSDKUsage(&u)
+		}
+		if mask.Has(sdk.FieldAttemptOutcome) {
+			if fe := rctx.FinalError(); fe != nil {
+				req.AttemptErrorCode = string(fe.Code)
+			}
 		}
 	}
 
@@ -248,6 +259,7 @@ func (w *WorkerComponent) invokeAttempt(actx *kernel.AttemptContext, hook core.H
 	cctx, cancel, dlMs := w.callContext(rctx.Context())
 	defer cancel()
 
+	mask := h.HookMask(hook)
 	lRev, nRev := rctx.ContentRevisions()
 	req := sdk.InvokeHookReq{
 		Hook:              sdk.HookID(hook),
@@ -258,37 +270,67 @@ func (w *WorkerComponent) invokeAttempt(actx *kernel.AttemptContext, hook core.H
 		ContentRevision:   lRev,
 		NativeRevision:    nRev,
 	}
-	if t, ok := actx.Target(); ok {
-		req.Target = &sdk.Target{
-			LogicalModel: t.LogicalModel, Model: t.Model, Channel: t.Channel, Provider: t.Provider,
-		}
+	if mask.Has(sdk.FieldElapsedTime) {
+		req.ElapsedMillis = rctx.ElapsedMillis()
 	}
-	if hook == core.H03BeforeUpstreamAttempt {
-		req.LogicalRequest = toSDKLogicalReq(rctx.LogicalRequest())
+	if mask.Has(sdk.FieldLogicalModel) {
+		req.LogicalModel = rctx.LogicalModel()
 	}
-	if hook == core.H11OnUpstreamRequestReady {
-		if nr, gerr := actx.NativeRequest(); gerr == nil && nr != nil {
-			req.NativeRequest = &sdk.NativeRequestView{
-				Method:  nr.Method,
-				URL:     nr.URL,
-				Headers: core.RedactHeaders(nr.Headers),
-				Body:    nr.Body,
+	if mask.Has(sdk.FieldTarget) {
+		if t, ok := actx.Target(); ok {
+			req.Target = &sdk.Target{
+				LogicalModel: t.LogicalModel, Model: t.Model, Channel: t.Channel, Provider: t.Provider,
 			}
 		}
 	}
-	if hook == core.H04OnUpstreamHeaders {
+	if hook == core.H03BeforeUpstreamAttempt {
+		applyLogicalProjectionFromContext(&req, rctx, mask, lRev, h.WireVersion())
+	}
+	if hook == core.H11OnUpstreamRequestReady && (mask.Has(sdk.FieldNativeHeaders) || mask.Has(sdk.FieldNativeRequestBody)) {
+		needHeaders := mask.Has(sdk.FieldNativeHeaders)
+		needBody := mask.Has(sdk.FieldNativeRequestBody)
+		if gerr := actx.ReadNativeRequest(func(nr *core.UpstreamRequest) {
+			if nr == nil {
+				return
+			}
+			nv := &sdk.NativeRequestView{
+				Method: nr.Method,
+				URL:    nr.URL,
+			}
+			if needHeaders {
+				nv.Headers = core.RedactHeaders(nr.Headers)
+			}
+			if needBody && len(nr.Body) > 0 {
+				if h.WireVersion() == sdk.WireVersion2 {
+					nv.Body = nr.Body // immutable view; v2 encoder copies directly into wire frame without extra clone
+				} else {
+					nv.Body = append([]byte(nil), nr.Body...)
+				}
+			}
+			req.NativeRequest = nv
+		}); gerr != nil {
+			// Skip if unavailable outside H11
+		}
+	}
+	if hook == core.H04OnUpstreamHeaders && mask.Has(sdk.FieldUpstreamHeaders) {
 		req.UpstreamHeaders = actx.UpstreamHeaders()
 	}
 	if hook == core.H05OnUpstreamData && upEv != nil {
-		req.UpstreamEvent = toSDKStreamEvent(*upEv)
+		if mask.Has(sdk.FieldUpstreamEventMeta) || mask.Has(sdk.FieldUpstreamEventRaw) {
+			req.UpstreamEvent = toSDKStreamEventProjected(*upEv, mask.Has(sdk.FieldUpstreamEventMeta), mask.Has(sdk.FieldUpstreamEventRaw))
+		}
 	}
 	if hook == core.H06OnUpstreamAttemptEnd {
-		req.AttemptOutcome = string(actx.Outcome())
-		if ae := actx.Error(); ae != nil {
-			req.AttemptErrorCode = string(ae.Code)
+		if mask.Has(sdk.FieldAttemptOutcome) {
+			req.AttemptOutcome = string(actx.Outcome())
+			if ae := actx.Error(); ae != nil {
+				req.AttemptErrorCode = string(ae.Code)
+			}
 		}
-		u := actx.AttemptUsage()
-		req.AttemptUsage = toSDKUsage(&u)
+		if mask.Has(sdk.FieldAttemptUsage) {
+			u := actx.AttemptUsage()
+			req.AttemptUsage = toSDKUsage(&u)
+		}
 	}
 
 	resp, err := h.InvokeHook(cctx, w.makeScope(rctx), req)
@@ -310,6 +352,7 @@ func (w *WorkerComponent) invokeStreamHeaders(sctx *kernel.StreamContext) kernel
 	cctx, cancel, dlMs := w.callContext(rctx.Context())
 	defer cancel()
 
+	mask := h.HookMask(core.H07OnResponseHeaders)
 	req := sdk.InvokeHookReq{
 		Hook:              sdk.H07OnResponseHeaders,
 		RequestID:         rctx.RequestID(),
@@ -317,8 +360,13 @@ func (w *WorkerComponent) invokeStreamHeaders(sctx *kernel.StreamContext) kernel
 		DeadlineUnixMilli: dlMs,
 		Identity:          toSDKIdentity(rctx.Identity()),
 		ResponseStatus:    sctx.ResponseStatus(),
-		ResponseHeaders:   sctx.ResponseHeaders(),
 		Committed:         sctx.Committed(),
+	}
+	if mask.Has(sdk.FieldResponseHeaders) {
+		req.ResponseHeaders = sctx.ResponseHeaders()
+	}
+	if mask.Has(sdk.FieldElapsedTime) {
+		req.ElapsedMillis = rctx.ElapsedMillis()
 	}
 	resp, err := h.InvokeHook(cctx, w.makeScope(rctx), req)
 	if err != nil {
@@ -339,6 +387,7 @@ func (w *WorkerComponent) invokeStreamData(sctx *kernel.StreamContext, hook core
 	cctx, cancel, dlMs := w.callContext(rctx.Context())
 	defer cancel()
 
+	mask := h.HookMask(hook)
 	req := sdk.InvokeHookReq{
 		Hook:              sdk.HookID(hook),
 		RequestID:         rctx.RequestID(),
@@ -349,8 +398,11 @@ func (w *WorkerComponent) invokeStreamData(sctx *kernel.StreamContext, hook core
 		MaxBufferEvents:   sctx.MaxBufferEvents(),
 		MaxBufferBytes:    sctx.MaxBufferBytes(),
 	}
-	if ev != nil {
-		req.StreamEvent = toSDKStreamEvent(*ev)
+	if mask.Has(sdk.FieldElapsedTime) {
+		req.ElapsedMillis = rctx.ElapsedMillis()
+	}
+	if ev != nil && (mask.Has(sdk.FieldResponseEventMeta) || mask.Has(sdk.FieldResponseEventRaw)) {
+		req.StreamEvent = toSDKStreamEventProjected(*ev, mask.Has(sdk.FieldResponseEventMeta), mask.Has(sdk.FieldResponseEventRaw))
 	}
 
 	resp, err := h.InvokeHook(cctx, w.makeScope(rctx), req)
@@ -582,6 +634,77 @@ func toSDKIdentity(id core.Identity) sdk.Identity {
 	}
 }
 
+func applyLogicalProjectionFromContext(req *sdk.InvokeHookReq, rctx *kernel.RequestContext, mask sdk.FieldMask, logicalRev int64, wireVer uint8) {
+	if rctx == nil || req == nil {
+		return
+	}
+	needModel := mask.Has(sdk.FieldLogicalModel)
+	needMeta := mask.Has(sdk.FieldLogicalMetadata)
+	needBody := mask.Has(sdk.FieldLogicalRequestBody)
+	if !needModel && !needMeta && !needBody {
+		return
+	}
+	if !needBody {
+		if !needMeta {
+			req.LogicalModel = rctx.LogicalModel()
+			return
+		}
+		if model, stream, maxTokens, temp, vext, extra, ok := rctx.LogicalMetadata(); ok {
+			req.LogicalModel = model
+			req.LogicalRequest = &sdk.LogicalRequest{
+				Model: model, Stream: stream, MaxTokens: maxTokens,
+				Temperature: temp, VendorExtensions: vext, Extra: extra,
+			}
+		}
+		return
+	}
+	if wireVer == sdk.WireVersion2 {
+		req.LogicalModel = rctx.LogicalModel()
+		cached, _, err := rctx.GetOrEncode(kernel.EncodeCacheKey{
+			Kind:       "sdk_logical_body",
+			Mask:       mask.CanonicalKey(),
+			ContentRev: logicalRev,
+			WireVer:    wireVer,
+		}, func() ([]byte, error) {
+			var out []byte
+			var merr error
+			rctx.ReadLogicalRequest(func(lr *core.LogicalRequest) {
+				if lr == nil {
+					return
+				}
+				out, merr = sdk.MarshalPayload(toSDKLogicalReq(lr))
+			})
+			return out, merr
+		})
+		if err == nil && len(cached) > 0 {
+			req.PreEncodedLogical = cached
+			return
+		}
+	}
+	rctx.ReadLogicalRequest(func(lr *core.LogicalRequest) {
+		applyLogicalProjection(req, lr, mask)
+	})
+}
+
+func applyLogicalProjection(req *sdk.InvokeHookReq, lr *core.LogicalRequest, mask sdk.FieldMask) {
+	if lr == nil || req == nil {
+		return
+	}
+	if mask.Has(sdk.FieldLogicalModel) || mask.Has(sdk.FieldLogicalMetadata) || mask.Has(sdk.FieldLogicalRequestBody) {
+		req.LogicalModel = lr.Model
+	}
+	if mask.Has(sdk.FieldLogicalRequestBody) {
+		req.LogicalRequest = toSDKLogicalReq(lr)
+		return
+	}
+	if mask.Has(sdk.FieldLogicalMetadata) {
+		req.LogicalRequest = &sdk.LogicalRequest{
+			Model: lr.Model, Stream: lr.Stream, MaxTokens: lr.MaxTokens,
+			Temperature: lr.Temperature, VendorExtensions: lr.VendorExtensions, Extra: lr.Extra,
+		}
+	}
+}
+
 func toSDKLogicalReq(lr *core.LogicalRequest) *sdk.LogicalRequest {
 	if lr == nil {
 		return nil
@@ -622,11 +745,24 @@ func toSDKUsage(u *core.Usage) *sdk.Usage {
 }
 
 func toSDKStreamEvent(ev core.StreamEvent) *sdk.StreamEvent {
-	return &sdk.StreamEvent{
-		EventType: ev.EventType, ID: ev.ID, Model: ev.Model, Content: ev.Content,
-		Reasoning: ev.Reasoning, FinishReason: ev.FinishReason,
-		Usage: toSDKUsage(ev.Usage), RawData: append([]byte(nil), ev.RawData...), Meta: ev.Meta,
+	return toSDKStreamEventProjected(ev, true, true)
+}
+
+func toSDKStreamEventProjected(ev core.StreamEvent, includeMeta, includeRaw bool) *sdk.StreamEvent {
+	out := &sdk.StreamEvent{EventType: ev.EventType}
+	if includeMeta {
+		out.ID = ev.ID
+		out.Model = ev.Model
+		out.Content = ev.Content
+		out.Reasoning = ev.Reasoning
+		out.FinishReason = ev.FinishReason
+		out.Usage = toSDKUsage(ev.Usage)
+		out.Meta = ev.Meta
 	}
+	if includeRaw && len(ev.RawData) > 0 {
+		out.RawData = append([]byte(nil), ev.RawData...)
+	}
+	return out
 }
 
 func fromSDKStreamEvent(ev sdk.StreamEvent) core.StreamEvent {

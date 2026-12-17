@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ import (
 	"llm-gateway/internal/core"
 	"llm-gateway/internal/kernel"
 	"llm-gateway/internal/worker"
+	sdk "llm-gateway/pkg/componentsdk"
 )
 
 const (
@@ -41,25 +43,28 @@ const (
 
 // PackageRecord represents an immutable component ZIP package tracked across Upload -> Approve -> Install -> Uninstall.
 type PackageRecord struct {
-	ID               string         `json:"id"`
-	Version          string         `json:"version"`
-	PackageDigest    string         `json:"package_digest"`
-	EntrypointDigest string         `json:"entrypoint_digest,omitempty"`
-	Status           PackageStatus  `json:"status"`
-	Manifest         Manifest       `json:"manifest"`
-	JSONSchema       map[string]any `json:"json_schema"`
-	ZipPath          string         `json:"zip_path"`
-	InstallDir       string         `json:"install_dir,omitempty"`
-	EntrypointPath   string         `json:"entrypoint_path,omitempty"`
-	UploadedAt       time.Time      `json:"uploaded_at"`
-	UploadedBy       string         `json:"uploaded_by"`
-	ApprovedAt       *time.Time     `json:"approved_at,omitempty"`
-	ApprovedBy       string         `json:"approved_by,omitempty"`
-	InstalledAt      *time.Time     `json:"installed_at,omitempty"`
-	InstalledBy      string         `json:"installed_by,omitempty"`
-	LastError        string         `json:"last_error,omitempty"`
-	// DefaultConfig is an optional instance config template validated against JSONSchema; used as the
-	// starting point when mounting new instances. It never contains secrets (only x-secret-ref names).
+	ID               string            `json:"id"`
+	Version          string            `json:"version"`
+	PackageDigest    string            `json:"package_digest"`
+	EntrypointDigest string            `json:"entrypoint_digest,omitempty"`
+	PlatformDigests  map[string]string `json:"platform_digests,omitempty"`
+	Status           PackageStatus     `json:"status"`
+	Manifest         Manifest          `json:"manifest"`
+	JSONSchema       map[string]any    `json:"json_schema"`
+	ZipPath          string            `json:"zip_path"`
+	InstallDir       string            `json:"install_dir,omitempty"`
+	EntrypointPath   string            `json:"entrypoint_path,omitempty"`
+	UploadedAt       time.Time         `json:"uploaded_at"`
+	UploadedBy       string            `json:"uploaded_by"`
+	ApprovedAt       *time.Time        `json:"approved_at,omitempty"`
+	ApprovedBy       string            `json:"approved_by,omitempty"`
+	InstalledAt      *time.Time        `json:"installed_at,omitempty"`
+	InstalledBy      string            `json:"installed_by,omitempty"`
+	LastError        string            `json:"last_error,omitempty"`
+	// BundledDefaultConfig comes from optional default_config inside the immutable ZIP.
+	BundledDefaultConfig map[string]any `json:"bundled_default_config,omitempty"`
+	// DefaultConfig is the active cluster-synced mounting template validated against JSONSchema.
+	// It never contains plaintext secrets (only x-secret-ref names).
 	DefaultConfig map[string]any `json:"default_config,omitempty"`
 }
 
@@ -202,11 +207,18 @@ func (s *Store) SetDefaultConfig(id, version string, cfg map[string]any) (Packag
 		if _, err := core.ValidateAndApplyJSONSchema(rec.JSONSchema, cfg); err != nil {
 			return PackageRecord{}, fmt.Errorf("default config invalid: %w", err)
 		}
-		rec.DefaultConfig = cfg
+		rec.DefaultConfig = cloneConfigMap(cfg)
 	}
 	s.packages[key] = rec
 	if err := s.saveIndexLocked(); err != nil {
 		return PackageRecord{}, err
+	}
+	hook := s.syncHook
+	zipPath := rec.ZipPath
+	if hook != nil && zipPath != "" {
+		if raw, err := os.ReadFile(zipPath); err == nil {
+			_ = hook(context.Background(), rec, raw)
+		}
 	}
 	return rec, nil
 }
@@ -226,9 +238,14 @@ func (s *Store) ReadZipBytes(id, version string) ([]byte, error) {
 	return os.ReadFile(r.ZipPath)
 }
 
-// UploadZIP strictly validates the untrusted ZIP archive (traversal, symlink, zip-bomb, duplicates, manifest,
-// platform/protocol, JSON Schema) WITHOUT executing anything inside it, and stores it in uploaded state.
 func (s *Store) UploadZIP(rawZip []byte, actor string) (PackageRecord, error) {
+	return s.UploadZIPWithOptions(rawZip, actor, false)
+}
+
+// UploadZIPWithOptions validates the untrusted ZIP archive (traversal, symlink, zip-bomb, duplicates,
+// checksums.sha256, manifest, platform/protocol, JSON Schema, bundled default_config) WITHOUT executing
+// anything inside it. Set crossVerify=true in offline packaging verification when validating foreign arch ZIPs.
+func (s *Store) UploadZIPWithOptions(rawZip []byte, actor string, crossVerify bool) (PackageRecord, error) {
 	if int64(len(rawZip)) == 0 {
 		return PackageRecord{}, fmt.Errorf("empty zip payload")
 	}
@@ -300,8 +317,14 @@ func (s *Store) UploadZIP(rawZip []byte, actor string) (PackageRecord, error) {
 	if err := yaml.Unmarshal(manifestBytes, &manifest); err != nil {
 		return PackageRecord{}, fmt.Errorf("parse manifest.yaml: %w", err)
 	}
-	if err := manifest.Validate(); err != nil {
-		return PackageRecord{}, err
+	if crossVerify {
+		if err := manifest.ValidateSyntax(); err != nil {
+			return PackageRecord{}, err
+		}
+	} else {
+		if err := manifest.Validate(); err != nil {
+			return PackageRecord{}, err
+		}
 	}
 
 	schemaBytes, ok := files[manifest.SchemaFile]
@@ -316,12 +339,54 @@ func (s *Store) UploadZIP(rawZip []byte, actor string) (PackageRecord, error) {
 		return PackageRecord{}, fmt.Errorf("invalid component schema: %w", err)
 	}
 
-	epBytes, ok := files[manifest.Entrypoint]
-	if !ok || len(epBytes) == 0 {
-		return PackageRecord{}, fmt.Errorf("declared entrypoint binary %q missing or empty in zip", manifest.Entrypoint)
+	// Verify optional bundled default_config file inside ZIP against component JSON Schema.
+	var bundledDefault map[string]any
+	if manifest.DefaultConfigFile != "" {
+		defRaw, ok := files[manifest.DefaultConfigFile]
+		if !ok {
+			return PackageRecord{}, fmt.Errorf("declared default_config file %q not found in zip", manifest.DefaultConfigFile)
+		}
+		var rawMap map[string]any
+		if err := yaml.Unmarshal(defRaw, &rawMap); err != nil {
+			return PackageRecord{}, fmt.Errorf("parse %s: %w", manifest.DefaultConfigFile, err)
+		}
+		normalizedDef, err := core.ValidateAndApplyJSONSchema(jsonSchema, rawMap)
+		if err != nil {
+			return PackageRecord{}, fmt.Errorf("bundled default_config invalid: %w", err)
+		}
+		bundledDefault = normalizedDef
 	}
-	epSum := sha256.Sum256(epBytes)
-	epDigest := hex.EncodeToString(epSum[:])
+
+	// Validate optional manifest allowed_fields against SDK Hook legal matrices.
+	if _, err := parseManifestAllowedFields(manifest.AllowedFields); err != nil {
+		return PackageRecord{}, err
+	}
+
+	// Verify optional checksums.sha256 entries against ZIP contents.
+	if csRaw, hasCS := files["checksums.sha256"]; hasCS {
+		if err := verifyChecksumsManifest(csRaw, files); err != nil {
+			return PackageRecord{}, err
+		}
+	}
+
+	// Verify every declared platform entrypoint binary is present, non-empty, and record SHA-256 digests.
+	plats, err := manifest.NormalizedPlatforms()
+	if err != nil {
+		return PackageRecord{}, err
+	}
+	platDigests := make(map[string]string, len(plats))
+	for _, pe := range plats {
+		epBytes, ok := files[pe.Entrypoint]
+		if !ok || len(epBytes) == 0 {
+			return PackageRecord{}, fmt.Errorf("declared entrypoint binary %q (%s) missing or empty in zip", pe.Entrypoint, pe.Key())
+		}
+		epSum := sha256.Sum256(epBytes)
+		platDigests[pe.Key()] = hex.EncodeToString(epSum[:])
+	}
+	epDigest := platDigests[runtime.GOOS+"/"+runtime.GOARCH]
+	if epDigest == "" && len(plats) > 0 {
+		epDigest = platDigests[plats[0].Key()]
+	}
 
 	// Protect built-in components from being shadowed/replaced by uploaded ZIP packages.
 	if s.reg != nil {
@@ -349,16 +414,19 @@ func (s *Store) UploadZIP(rawZip []byte, actor string) (PackageRecord, error) {
 	}
 
 	rec := PackageRecord{
-		ID:               manifest.ID,
-		Version:          manifest.Version,
-		PackageDigest:    pkgDigest,
-		EntrypointDigest: epDigest,
-		Status:           StatusUploaded,
-		Manifest:         manifest,
-		JSONSchema:       jsonSchema,
-		ZipPath:          zipDest,
-		UploadedAt:       time.Now().UTC(),
-		UploadedBy:       actor,
+		ID:                   manifest.ID,
+		Version:              manifest.Version,
+		PackageDigest:        pkgDigest,
+		EntrypointDigest:     epDigest,
+		PlatformDigests:      platDigests,
+		Status:               StatusUploaded,
+		Manifest:             manifest,
+		JSONSchema:           jsonSchema,
+		ZipPath:              zipDest,
+		UploadedAt:           time.Now().UTC(),
+		UploadedBy:           actor,
+		BundledDefaultConfig: bundledDefault,
+		DefaultConfig:        cloneConfigMap(bundledDefault),
 	}
 	s.packages[key] = rec
 	if err := s.saveIndexLocked(); err != nil {
@@ -425,30 +493,55 @@ func (s *Store) Install(ctx context.Context, id, version, actor string) (Package
 		return PackageRecord{}, fmt.Errorf("stored zip integrity mismatch for %s", key)
 	}
 
-	installDir := filepath.Join(s.baseDir, "installed", rec.ID, rec.Version+"-"+rec.PackageDigest[:12])
-	if err := extractVerifiedZip(rawZip, installDir, rec.Manifest.Entrypoint); err != nil {
+	hostEP, err := rec.Manifest.ResolveEntrypoint(runtime.GOOS, runtime.GOARCH)
+	if err != nil {
 		return PackageRecord{}, err
 	}
-	entrypointPath := filepath.Join(installDir, filepath.FromSlash(rec.Manifest.Entrypoint))
-	actualEPDigest, err := worker.FileSHA256(entrypointPath)
-	if err != nil || actualEPDigest != rec.EntrypointDigest {
-		return PackageRecord{}, fmt.Errorf("extracted entrypoint digest mismatch for %s: got=%s want=%s err=%v", key, actualEPDigest, rec.EntrypointDigest, err)
+	allEPs, err := rec.Manifest.AllEntrypoints()
+	if err != nil {
+		return PackageRecord{}, err
 	}
+	epSet := make(map[string]bool, len(allEPs))
+	for _, ep := range allEPs {
+		epSet[ep] = true
+	}
+
+	installDir := filepath.Join(s.baseDir, "installed", rec.ID, rec.Version+"-"+rec.PackageDigest[:12])
+	if err := extractVerifiedZip(rawZip, installDir, epSet); err != nil {
+		return PackageRecord{}, err
+	}
+	entrypointPath := filepath.Join(installDir, filepath.FromSlash(hostEP))
+	wantEPDigest := rec.PlatformDigests[runtime.GOOS+"/"+runtime.GOARCH]
+	if wantEPDigest == "" {
+		wantEPDigest = rec.EntrypointDigest
+	}
+	actualEPDigest, err := worker.FileSHA256(entrypointPath)
+	if err != nil || actualEPDigest != wantEPDigest {
+		return PackageRecord{}, fmt.Errorf("extracted entrypoint digest mismatch for %s (%s/%s): got=%s want=%s err=%v", key, runtime.GOOS, runtime.GOARCH, actualEPDigest, wantEPDigest, err)
+	}
+	rec.EntrypointDigest = actualEPDigest
 
 	hooks, err := rec.Manifest.NormalizedHooks()
 	if err != nil {
 		return PackageRecord{}, err
 	}
 
+	allowedFields, err := parseManifestAllowedFields(rec.Manifest.AllowedFields)
+	if err != nil {
+		return PackageRecord{}, err
+	}
+
 	wSpec := worker.WorkerSpec{
-		ComponentID:      rec.ID,
-		Version:          rec.Version,
-		Digest:           rec.EntrypointDigest,
-		BinaryPath:       entrypointPath,
-		DeclaredHooks:    hooks,
-		DeclaredServices: append([]string(nil), rec.Manifest.Services...),
-		RequiresBefore:   append([]string(nil), rec.Manifest.RequiresBefore...),
-		Schema:           rec.JSONSchema,
+		ComponentID:       rec.ID,
+		Version:           rec.Version,
+		Digest:            rec.EntrypointDigest,
+		BinaryPath:        entrypointPath,
+		PreferredProtocol: rec.Manifest.SDKProtocol,
+		DeclaredHooks:     hooks,
+		DeclaredServices:  append([]string(nil), rec.Manifest.Services...),
+		RequiresBefore:    append([]string(nil), rec.Manifest.RequiresBefore...),
+		AllowedFields:     allowedFields,
+		Schema:            rec.JSONSchema,
 	}
 
 	if s.sup != nil {
@@ -563,7 +656,7 @@ func validateZipEntryMeta(zf *zip.File) error {
 	return nil
 }
 
-func extractVerifiedZip(rawZip []byte, destDir, entrypoint string) error {
+func extractVerifiedZip(rawZip []byte, destDir string, entrypoints map[string]bool) error {
 	_ = makeTreeWritable(destDir)
 	_ = os.RemoveAll(destDir)
 	if err := os.MkdirAll(destDir, 0o700); err != nil {
@@ -601,11 +694,112 @@ func extractVerifiedZip(rawZip []byte, destDir, entrypoint string) error {
 			return rerr
 		}
 		perm := os.FileMode(0o400)
-		if clean == entrypoint {
+		if entrypoints[clean] {
 			perm = 0o500
 		}
 		if err := os.WriteFile(target, data, perm); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// ResolveEffectiveConfig deterministically merges explicit > defaultCfg > schema defaults and validates
+// the final object against the package JSON Schema. Explicit values (including false/0/empty slice/nil overrides)
+// take precedence over default template fields; nested maps merge deterministically key-by-key.
+func ResolveEffectiveConfig(schema, defaultCfg, explicitCfg map[string]any) (map[string]any, error) {
+	merged := mergeConfigOverlay(defaultCfg, explicitCfg)
+	return core.ValidateAndApplyJSONSchema(schema, merged)
+}
+
+func mergeConfigOverlay(base, override map[string]any) map[string]any {
+	out := make(map[string]any, len(base)+len(override))
+	for k, v := range base {
+		out[k] = cloneJSONValue(v)
+	}
+	for k, v := range override {
+		if ovMap, ok := v.(map[string]any); ok {
+			if baseMap, bOK := out[k].(map[string]any); bOK {
+				out[k] = mergeConfigOverlay(baseMap, ovMap)
+				continue
+			}
+		}
+		out[k] = cloneJSONValue(v)
+	}
+	return out
+}
+
+func cloneConfigMap(in map[string]any) map[string]any {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		out[k] = cloneJSONValue(v)
+	}
+	return out
+}
+
+func cloneJSONValue(v any) any {
+	switch tv := v.(type) {
+	case map[string]any:
+		return cloneConfigMap(tv)
+	case []any:
+		cp := make([]any, len(tv))
+		for i, item := range tv {
+			cp[i] = cloneJSONValue(item)
+		}
+		return cp
+	default:
+		return v
+	}
+}
+
+func parseManifestAllowedFields(raw map[string][]string) (map[core.HookID][]sdk.FieldID, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make(map[core.HookID][]sdk.FieldID, len(raw))
+	for rawHook, rawFields := range raw {
+		hk, ok := sdk.NormalizeHook(strings.TrimSpace(rawHook))
+		if !ok {
+			return nil, fmt.Errorf("unknown hook %q in manifest allowed_fields", rawHook)
+		}
+		fids, err := sdk.ParseFieldIDs(rawFields)
+		if err != nil {
+			return nil, fmt.Errorf("manifest allowed_fields[%s]: %w", hk, err)
+		}
+		legal, _ := sdk.HookLegalMask(hk)
+		for _, f := range fids {
+			if !legal.Has(f) {
+				return nil, fmt.Errorf("manifest allowed_fields[%s] includes illegal hook field %q", hk, f)
+			}
+		}
+		out[core.HookID(hk)] = fids
+	}
+	return out, nil
+}
+
+func verifyChecksumsManifest(csRaw []byte, files map[string][]byte) error {
+	lines := strings.Split(string(csRaw), "\n")
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			return fmt.Errorf("invalid checksums.sha256 line %q", line)
+		}
+		wantHex := strings.ToLower(strings.TrimSpace(fields[0]))
+		relPath := strings.TrimPrefix(path.Clean(strings.TrimPrefix(fields[1], "*")), "./")
+		data, ok := files[relPath]
+		if !ok {
+			return fmt.Errorf("checksums.sha256 references missing file %q", relPath)
+		}
+		sum := sha256.Sum256(data)
+		if hex.EncodeToString(sum[:]) != wantHex {
+			return fmt.Errorf("checksum mismatch for %q in checksums.sha256", relPath)
 		}
 	}
 	return nil

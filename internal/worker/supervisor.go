@@ -22,15 +22,17 @@ import (
 
 // WorkerSpec describes a precompiled local Worker executable bound to an immutable digest.
 type WorkerSpec struct {
-	ComponentID      string
-	Version          string
-	Digest           string // SHA-256 of entrypoint binary
-	BinaryPath       string
-	DeclaredHooks    []core.HookID
-	DeclaredServices []string
-	RequiresBefore   []string
-	Schema           map[string]any
-	Mandatory        bool
+	ComponentID       string
+	Version           string
+	Digest            string // SHA-256 of entrypoint binary
+	BinaryPath        string
+	PreferredProtocol string // "1" or "2" (default "2")
+	DeclaredHooks     []core.HookID
+	DeclaredServices  []string
+	RequiresBefore    []string
+	AllowedFields     map[core.HookID][]sdk.FieldID
+	Schema            map[string]any
+	Mandatory         bool
 }
 
 func (s WorkerSpec) Key() string {
@@ -39,20 +41,22 @@ func (s WorkerSpec) Key() string {
 
 // WorkerStatus exposes live process health, PID, version, digest, and errors to Control Plane / Web.
 type WorkerStatus struct {
-	Key             string    `json:"key"`
-	ComponentID     string    `json:"component_id"`
-	Version         string    `json:"version"`
-	Digest          string    `json:"digest"`
-	Generation      uint64    `json:"generation"`
-	PID             int       `json:"pid"`
-	State           string    `json:"state"` // starting, ready, degraded, restarting, stopped
-	Healthy         bool      `json:"healthy"`
-	ActiveInstances int       `json:"active_instances"`
-	InflightCalls   int       `json:"inflight_calls"`
-	Restarts        int       `json:"restarts"`
-	SocketPath      string    `json:"socket_path"`
-	LastError       string    `json:"last_error,omitempty"`
-	StartedAt       time.Time `json:"started_at"`
+	Key              string    `json:"key"`
+	ComponentID      string    `json:"component_id"`
+	Version          string    `json:"version"`
+	Digest           string    `json:"digest"`
+	ProtocolVersion  string    `json:"protocol_version,omitempty"`
+	Generation       uint64    `json:"generation"`
+	PID              int       `json:"pid"`
+	State            string    `json:"state"` // starting, ready, degraded, restarting, stopped
+	Healthy          bool      `json:"healthy"`
+	LegacyProjection bool      `json:"legacy_projection,omitempty"`
+	ActiveInstances  int       `json:"active_instances"`
+	InflightCalls    int       `json:"inflight_calls"`
+	Restarts         int       `json:"restarts"`
+	SocketPath       string    `json:"socket_path"`
+	LastError        string    `json:"last_error,omitempty"`
+	StartedAt        time.Time `json:"started_at"`
 }
 
 // InstanceHandle binds an active component instance generation to its supervising ManagedWorker.
@@ -82,6 +86,30 @@ func (h *InstanceHandle) WorkerPID() int {
 	h.worker.mu.RLock()
 	defer h.worker.mu.RUnlock()
 	return h.worker.pid
+}
+
+func (h *InstanceHandle) HookMask(hook core.HookID) sdk.FieldMask {
+	if h == nil || h.worker == nil {
+		return sdk.LegacyHookMask(sdk.HookID(hook))
+	}
+	h.worker.mu.RLock()
+	m, ok := h.worker.fieldMasks[hook]
+	h.worker.mu.RUnlock()
+	if !ok {
+		return sdk.LegacyHookMask(sdk.HookID(hook))
+	}
+	return m
+}
+
+func (h *InstanceHandle) WireVersion() uint8 {
+	if h == nil || h.worker == nil {
+		return sdk.WireVersion1
+	}
+	cl := h.worker.CurrentClient()
+	if cl == nil {
+		return sdk.WireVersion1
+	}
+	return cl.WireVersion()
 }
 
 type Supervisor struct {
@@ -329,13 +357,16 @@ type ManagedWorker struct {
 	pid     int
 	client  *IPCClient
 	ln      net.Listener
-	handshake sdk.HandshakeResp
-	state     string
-	healthy   bool
-	restarts  int
-	lastErr   string
-	startedAt time.Time
-	configs   map[string]configuredGen
+	handshake        sdk.HandshakeResp
+	fieldMasks       map[core.HookID]sdk.FieldMask
+	legacyProjection bool
+	protocolVersion  string
+	state            string
+	healthy          bool
+	restarts         int
+	lastErr          string
+	startedAt        time.Time
+	configs          map[string]configuredGen
 
 	refs     atomic.Int32
 	stopping atomic.Bool
@@ -396,10 +427,14 @@ func (w *ManagedWorker) startProcess(ctx context.Context) error {
 	if absBin, err := filepath.Abs(binPath); err == nil {
 		binPath = absBin
 	}
+	prefProto := w.spec.PreferredProtocol
+	if prefProto == "" {
+		prefProto = sdk.SDKProtocolV2
+	}
 	// Direct process exec (no shell), scrubbed environment (zero Master secrets / PG / Redis credentials!).
 	cmd := exec.Command(binPath,
 		"--socket", w.sockPath,
-		"--protocol", sdk.SDKProtocolVersion,
+		"--protocol", prefProto,
 	)
 	cmd.Dir = w.workDir
 	cmd.Env = []string{
@@ -453,7 +488,7 @@ func (w *ManagedWorker) startProcess(ctx context.Context) error {
 	client := NewIPCClient(conn, w.spec.DeclaredServices, w.deps, defaultMaxInflight)
 	hsCtx, hsCancel := context.WithTimeout(ctx, 3*time.Second)
 	defer hsCancel()
-	hs, err := client.Handshake(hsCtx, w.generation)
+	hs, err := client.Handshake(hsCtx, w.generation, prefProto)
 	if err != nil {
 		_ = client.Close()
 		_ = cmd.Process.Kill()
@@ -463,7 +498,8 @@ func (w *ManagedWorker) startProcess(ctx context.Context) error {
 		return fmt.Errorf("worker handshake failed: %w", err)
 	}
 
-	if err := verifyHandshakeAgainstSpec(hs, w.spec); err != nil {
+	masks, legacyProj, err := verifyHandshakeAgainstSpec(hs, w.spec)
+	if err != nil {
 		_ = client.Close()
 		_ = cmd.Process.Kill()
 		_, _ = cmd.Process.Wait()
@@ -478,6 +514,9 @@ func (w *ManagedWorker) startProcess(ctx context.Context) error {
 	w.ln = ln
 	w.client = client
 	w.handshake = hs
+	w.fieldMasks = masks
+	w.legacyProjection = legacyProj
+	w.protocolVersion = hs.ProtocolVersion
 	w.state = "ready"
 	w.healthy = true
 	w.lastErr = ""
@@ -641,15 +680,17 @@ func (w *ManagedWorker) status() WorkerStatus {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
 	return WorkerStatus{
-		Key:             w.spec.Key(),
-		ComponentID:     w.spec.ComponentID,
-		Version:         w.spec.Version,
-		Digest:          w.spec.Digest,
-		Generation:      w.generation,
-		PID:             w.pid,
-		State:           w.state,
-		Healthy:         w.healthy,
-		ActiveInstances: len(w.configs),
+		Key:              w.spec.Key(),
+		ComponentID:      w.spec.ComponentID,
+		Version:          w.spec.Version,
+		Digest:           w.spec.Digest,
+		ProtocolVersion:  w.protocolVersion,
+		Generation:       w.generation,
+		PID:              w.pid,
+		State:            w.state,
+		Healthy:          w.healthy,
+		LegacyProjection: w.legacyProjection,
+		ActiveInstances:  len(w.configs),
 		Restarts:        w.restarts,
 		SocketPath:      w.sockPath,
 		LastError:       w.lastErr,
@@ -671,15 +712,18 @@ func verifyBinaryDigest(binPath, expectedDigest string) error {
 	return nil
 }
 
-func verifyHandshakeAgainstSpec(hs sdk.HandshakeResp, spec WorkerSpec) error {
-	if hs.ProtocolVersion != sdk.SDKProtocolVersion {
-		return fmt.Errorf("worker protocol %q != master %q", hs.ProtocolVersion, sdk.SDKProtocolVersion)
+func verifyHandshakeAgainstSpec(hs sdk.HandshakeResp, spec WorkerSpec) (map[core.HookID]sdk.FieldMask, bool, error) {
+	if hs.ProtocolVersion != sdk.SDKProtocolVersion && hs.ProtocolVersion != sdk.SDKProtocolV2 {
+		return nil, false, fmt.Errorf("worker protocol %q unsupported by master", hs.ProtocolVersion)
+	}
+	if spec.PreferredProtocol == sdk.SDKProtocolVersion && hs.ProtocolVersion != sdk.SDKProtocolVersion {
+		return nil, false, fmt.Errorf("worker negotiated %q despite manifest sdk_protocol=1", hs.ProtocolVersion)
 	}
 	if spec.ComponentID != "" && hs.ComponentID != spec.ComponentID {
-		return fmt.Errorf("handshake component_id %q != manifest %q", hs.ComponentID, spec.ComponentID)
+		return nil, false, fmt.Errorf("handshake component_id %q != manifest %q", hs.ComponentID, spec.ComponentID)
 	}
 	if spec.Version != "" && hs.Version != spec.Version {
-		return fmt.Errorf("handshake version %q != manifest %q", hs.Version, spec.Version)
+		return nil, false, fmt.Errorf("handshake version %q != manifest %q", hs.Version, spec.Version)
 	}
 	if len(spec.DeclaredHooks) > 0 {
 		declared := make(map[core.HookID]bool, len(spec.DeclaredHooks))
@@ -690,12 +734,12 @@ func verifyHandshakeAgainstSpec(hs sdk.HandshakeResp, spec WorkerSpec) error {
 		for _, h := range hs.Hooks {
 			actual[core.HookID(h)] = true
 			if !declared[core.HookID(h)] {
-				return fmt.Errorf("worker registered undeclared hook %q", h)
+				return nil, false, fmt.Errorf("worker registered undeclared hook %q", h)
 			}
 		}
 		for h := range declared {
 			if !actual[h] {
-				return fmt.Errorf("worker missing manifest-declared hook %q", h)
+				return nil, false, fmt.Errorf("worker missing manifest-declared hook %q", h)
 			}
 		}
 	}
@@ -706,11 +750,43 @@ func verifyHandshakeAgainstSpec(hs sdk.HandshakeResp, spec WorkerSpec) error {
 		}
 		for _, s := range hs.Services {
 			if !allowed[s] {
-				return fmt.Errorf("worker requested undeclared service %q", s)
+				return nil, false, fmt.Errorf("worker requested undeclared service %q", s)
 			}
 		}
 	}
-	return nil
+
+	// Compile Handler-level field projections: Declared ∩ ManifestAllowed ∩ HookLegalFields.
+	masks := make(map[core.HookID]sdk.FieldMask, len(hs.Hooks))
+	specByHook := make(map[core.HookID]sdk.HandlerFieldDecl, len(hs.HandlerSpecs))
+	for _, decl := range hs.HandlerSpecs {
+		specByHook[core.HookID(decl.Hook)] = decl
+	}
+	usedLegacy := false
+	for _, h := range hs.Hooks {
+		ch := core.HookID(h)
+		decl, hasDecl := specByHook[ch]
+		if !hasDecl {
+			decl = sdk.HandlerFieldDecl{Hook: h, Legacy: true}
+		}
+		if decl.Legacy {
+			usedLegacy = true
+		}
+		var allowedByManifest []sdk.FieldID
+		if spec.AllowedFields != nil {
+			af, ok := spec.AllowedFields[ch]
+			if ok {
+				allowedByManifest = af
+			} else {
+				allowedByManifest = []sdk.FieldID{}
+			}
+		}
+		mask, err := sdk.CompileEffectiveFieldMask(decl, allowedByManifest)
+		if err != nil {
+			return nil, false, err
+		}
+		masks[ch] = mask
+	}
+	return masks, usedLegacy, nil
 }
 
 func readFileLimited(path string, maxBytes int64) ([]byte, error) {

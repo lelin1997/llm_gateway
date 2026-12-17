@@ -1,0 +1,55 @@
+ENV: go=go1.24.3 os=darwin/arm64 cpus=14 GOMAXPROCS=14
+
+=== PART A1: Serialization & Wire Framing Ablation (5 Body-Readers across Payload Tiers) ===
+tier=metadata_0B mode=v1_baseline p50=17µs      p95=21µs      wire5W=1        KB marshals=2000  cacheHits=0     alloc=12.7KiB/op gcs=0
+tier=metadata_0B mode=v1_d70_meta p50=9µs       p95=11µs      wire5W=0        KB marshals=1000  cacheHits=0     alloc=8.3KiB/op gcs=0
+tier=metadata_0B mode=v2_nocache  p50=17µs      p95=20µs      wire5W=1        KB marshals=1000  cacheHits=0     alloc=15.9KiB/op gcs=0
+tier=metadata_0B mode=v2_cached   p50=17µs      p95=19µs      wire5W=1        KB marshals=200   cacheHits=800   alloc=16.2KiB/op gcs=0
+tier=1KiB        mode=v1_baseline p50=75µs      p95=82µs      wire5W=13       KB marshals=2000  cacheHits=0     alloc=51.6KiB/op gcs=3
+tier=1KiB        mode=v1_d70_meta p50=9µs       p95=11µs      wire5W=0        KB marshals=1000  cacheHits=0     alloc=10.5KiB/op gcs=0
+tier=1KiB        mode=v2_nocache  p50=39µs      p95=43µs      wire5W=11       KB marshals=1000  cacheHits=0     alloc=47.4KiB/op gcs=2
+tier=1KiB        mode=v2_cached   p50=36µs      p95=41µs      wire5W=11       KB marshals=200   cacheHits=800   alloc=43.1KiB/op gcs=2
+tier=10KiB       mode=v1_baseline p50=559µs     p95=762µs     wire5W=118      KB marshals=2000  cacheHits=0     alloc=364.8KiB/op gcs=22
+tier=10KiB       mode=v1_d70_meta p50=9µs       p95=11µs      wire5W=0        KB marshals=1000  cacheHits=0     alloc=29.1KiB/op gcs=1
+tier=10KiB       mode=v2_nocache  p50=190µs     p95=357µs     wire5W=101      KB marshals=1000  cacheHits=0     alloc=298.6KiB/op gcs=18
+tier=10KiB       mode=v2_cached   p50=165µs     p95=313µs     wire5W=101      KB marshals=200   cacheHits=800   alloc=255.8KiB/op gcs=16
+tier=100KiB      mode=v1_baseline p50=5.47ms    p95=5.792ms   wire5W=1168     KB marshals=400   cacheHits=0     alloc=3771.9KiB/op gcs=55
+tier=100KiB      mode=v1_d70_meta p50=9µs       p95=13µs      wire5W=0        KB marshals=200   cacheHits=0     alloc=221.8KiB/op gcs=2
+tier=100KiB      mode=v2_nocache  p50=1.823ms   p95=2.03ms    wire5W=1001     KB marshals=200   cacheHits=0     alloc=2910.0KiB/op gcs=40
+tier=100KiB      mode=v2_cached   p50=1.601ms   p95=1.808ms   wire5W=1001     KB marshals=40    cacheHits=160   alloc=2520.6KiB/op gcs=38
+tier=1MiB        mode=v1_baseline p50=56.001ms  p95=58.786ms  wire5W=11948    KB marshals=400   cacheHits=0     alloc=44842.8KiB/op gcs=187
+tier=1MiB        mode=v1_d70_meta p50=15µs      p95=146µs     wire5W=0        KB marshals=200   cacheHits=0     alloc=2426.6KiB/op gcs=16
+tier=1MiB        mode=v2_nocache  p50=17.807ms  p95=19.857ms  wire5W=10241    KB marshals=200   cacheHits=0     alloc=31632.5KiB/op gcs=178
+tier=1MiB        mode=v2_cached   p50=15.154ms  p95=15.584ms  wire5W=10241    KB marshals=40    cacheHits=160   alloc=25490.9KiB/op gcs=135
+
+=== PART B: End-to-End HTTP + UDS Worker Scaling (v1_legacy vs v13_meta_proj vs v13_body_cached) ===
+payload=1KiB   mode=v1_legacy       workers=00 rps=11524.4  p50=1.24ms    p99=3.412ms   alloc=103.1KiB/op gcs=40 sys=42.0MB
+payload=1KiB   mode=v1_legacy       workers=01 rps=9024.2   p50=1.635ms   p99=3.574ms   alloc=119.6KiB/op gcs=35 sys=42.0MB
+payload=1KiB   mode=v13_meta_proj   workers=01 rps=10348.6  p50=1.435ms   p99=3.757ms   alloc=110.0KiB/op gcs=26 sys=42.0MB
+payload=1KiB   mode=v13_body_cached workers=01 rps=11023.2  p50=1.386ms   p99=2.613ms   alloc=105.5KiB/op gcs=19 sys=42.0MB
+payload=1KiB   mode=v1_legacy       workers=05 rps=4112.3   p50=3.825ms   p99=4.786ms   alloc=161.7KiB/op gcs=25 sys=42.0MB
+payload=1KiB   mode=v13_meta_proj   workers=05 rps=4339.5   p50=3.669ms   p99=4.664ms   alloc=153.0KiB/op gcs=19 sys=42.0MB
+payload=1KiB   mode=v13_body_cached workers=05 rps=4234.3   p50=3.736ms   p99=4.719ms   alloc=155.5KiB/op gcs=16 sys=42.0MB
+payload=1KiB   mode=v1_legacy       workers=10 rps=2174.7   p50=7.311ms   p99=8.422ms   alloc=237.0KiB/op gcs=20 sys=50.0MB
+payload=1KiB   mode=v13_meta_proj   workers=10 rps=2426.9   p50=6.548ms   p99=7.496ms   alloc=211.8KiB/op gcs=16 sys=50.0MB
+payload=1KiB   mode=v13_body_cached workers=10 rps=2351.3   p50=6.773ms   p99=7.575ms   alloc=228.4KiB/op gcs=16 sys=50.0MB
+payload=1KiB   mode=v1_legacy       workers=20 rps=1183.6   p50=13.416ms  p99=17.527ms  alloc=386.5KiB/op gcs=23 sys=58.0MB
+payload=1KiB   mode=v13_meta_proj   workers=20 rps=1255.3   p50=12.696ms  p99=14.121ms  alloc=347.6KiB/op gcs=19 sys=58.0MB
+payload=1KiB   mode=v13_body_cached workers=20 rps=1208.8   p50=13.136ms  p99=16.751ms  alloc=372.7KiB/op gcs=19 sys=58.0MB
+payload=100KiB mode=v1_legacy       workers=05 rps=421.6    p50=35.535ms  p99=50.773ms  alloc=4700.9KiB/op gcs=49 sys=106.1MB
+payload=100KiB mode=v13_meta_proj   workers=05 rps=2308.1   p50=6.734ms   p99=8.473ms   alloc=3438.8KiB/op gcs=15 sys=170.4MB
+payload=100KiB mode=v13_body_cached workers=05 rps=688.9    p50=22.863ms  p99=29.199ms  alloc=4084.4KiB/op gcs=12 sys=226.7MB
+payload=100KiB mode=v1_legacy       workers=10 rps=221.8    p50=67.872ms  p99=104.399ms alloc=5592.0KiB/op gcs=13 sys=274.7MB
+payload=100KiB mode=v13_meta_proj   workers=10 rps=1861.2   p50=8.321ms   p99=10.604ms  alloc=3433.4KiB/op gcs=6 sys=315.0MB
+payload=100KiB mode=v13_body_cached workers=10 rps=382.1    p50=41.606ms  p99=60.942ms  alloc=4620.2KiB/op gcs=7 sys=375.3MB
+payload=100KiB mode=v1_legacy       workers=20 rps=108.2    p50=141.012ms p99=217.954ms alloc=7781.4KiB/op gcs=10 sys=479.4MB
+payload=100KiB mode=v13_meta_proj   workers=20 rps=1101.9   p50=14.304ms  p99=16.987ms  alloc=3549.8KiB/op gcs=4 sys=535.8MB
+payload=100KiB mode=v13_body_cached workers=20 rps=198.9    p50=78.819ms  p99=120.693ms alloc=5760.0KiB/op gcs=5 sys=567.8MB
+
+=== PART B2: Concurrent SSE Streaming (v2 WithFields Worker) ===
+sse_v2_worker: streams=100 events=20 p50=1.051s p99=1.054s total=1.055s errs=0
+
+=== PART C: Snapshot Scale & Incremental Compilation (1k / 10k / 100k API Keys, A13-03) ===
+keys=1000   cold=180.451ms keyInc=791µs     (pipeReused=2 instReused=5 compileUs=780) modelInc=489µs     (idReused=true pipeReused=2 instReused=5 compileUs=483) pipeInc=525µs     (idReused=true pipeReused=1/2 instReused=3 created=2 compileUs=519) workerRestarts=0 pidMatch=true heap=266.2MB->267.8MB sys=567.8MB->567.8MB gcs=0
+keys=10000  cold=17.782ms  keyInc=4.587ms   (pipeReused=2 instReused=5 compileUs=4577) modelInc=2.943ms   (idReused=true pipeReused=2 instReused=5 compileUs=2932) pipeInc=2.687ms   (idReused=true pipeReused=1/2 instReused=3 created=2 compileUs=2678) workerRestarts=0 pidMatch=true heap=271.5MB->289.0MB sys=567.8MB->567.8MB gcs=0
+keys=100000 cold=51.686ms  keyInc=37.898ms  (pipeReused=2 instReused=5 compileUs=37879) modelInc=28.088ms  (idReused=true pipeReused=2 instReused=5 compileUs=28067) pipeInc=23.023ms  (idReused=true pipeReused=1/2 instReused=3 created=2 compileUs=23011) workerRestarts=0 pidMatch=true heap=368.9MB->534.2MB sys=603.9MB->744.3MB gcs=0

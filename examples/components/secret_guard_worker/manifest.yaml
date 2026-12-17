@@ -1,6 +1,6 @@
 id: secret_guard_worker
 version: "1.0.0"
-sdk_protocol: "1"
+sdk_protocol: "2"
 entrypoint: bin/secret_guard_worker
 hooks:
   - OnRequestReady

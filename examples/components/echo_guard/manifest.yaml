@@ -1,6 +1,6 @@
 id: echo_guard
 version: "1.0.0"
-sdk_protocol: "1"
+sdk_protocol: "2"
 entrypoint: bin/echo_guard
 hooks:
   - OnRequestHeaders

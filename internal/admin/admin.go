@@ -1484,6 +1484,14 @@ func (h *Handler) handleCluster(w http.ResponseWriter, r *http.Request, id core.
 	h.mu.Lock()
 	verCount := len(h.history)
 	h.mu.Unlock()
+	workerCount := 0
+	if h.sup != nil {
+		workerCount = len(h.sup.Statuses())
+	}
+	var compileStats any
+	if h.snapshots != nil {
+		compileStats = h.snapshots.Stats()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"mode":             h.mode,
 		"snapshot_version": snap.Version,
@@ -1492,6 +1500,8 @@ func (h *Handler) handleCluster(w http.ResponseWriter, r *http.Request, id core.
 		"uptime_seconds":   int(time.Since(h.startedAt).Seconds()),
 		"pipeline_count":   len(snap.Pipelines),
 		"version_count":    verCount,
+		"worker_count":     workerCount,
+		"compile_stats":    compileStats,
 		"role":             id.Role,
 	})
 }

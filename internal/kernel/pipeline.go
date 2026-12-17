@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"sort"
@@ -96,6 +97,7 @@ type mountedInstance struct {
 	comp         Component
 	desc         core.ComponentDescriptor
 	validatedCfg map[string]any
+	refs         atomic.Int32
 
 	h01 []OnRequestHeadersFunc
 	h02 []OnRequestReadyFunc
@@ -173,11 +175,12 @@ type StreamStage struct {
 
 // CompiledPipeline is an immutable pre-compiled hook execution plan built at config load time.
 type CompiledPipeline struct {
-	ID          string
-	Instances   map[string]*mountedInstance
-	HookChains  map[core.HookID][]*mountedInstance
-	StreamChain []StreamStage
-	H09Observers []*mountedInstance
+	ID               string
+	Instances        map[string]*mountedInstance
+	orderedInstances []*mountedInstance
+	HookChains       map[core.HookID][]*mountedInstance
+	StreamChain      []StreamStage
+	H09Observers     []*mountedInstance
 }
 
 // ChainDescription is the Web/API-ready representation of an effective compiled pipeline.
@@ -200,6 +203,74 @@ type ComponentChainDescription struct {
 	Config       map[string]any    `json:"config"`
 }
 
+// Immutable reusable sub-snapshots compiled incrementally (D69).
+type IdentitySnapshot struct {
+	Hash              string
+	DefaultPipelineID string
+	UserGroups        map[string]UserGroupConfig
+	Tenants           map[string]TenantConfig
+	KeysBySHA256      map[string]APIKeyConfig
+}
+
+type ModelSnapshot struct {
+	Hash         string
+	ModelCatalog []core.ModelCatalogEntry
+}
+
+type RoutingSnapshot struct {
+	Hash               string
+	CatalogByPipeline  map[string][]core.ModelCatalogEntry
+	EntrypointMappings map[string]string
+	ModelMappings      map[string]string
+}
+
+type QuotaSnapshot struct {
+	Hash          string
+	PolicyVersion string
+	MaxBodyBytes  int64
+	MaxAttempts   int
+}
+
+type PipelineSnapshot struct {
+	Hash                string
+	MandatoryComponents []string
+	Pipelines           map[string]*CompiledPipeline
+	PipelineHashes      map[string]string
+	AllInstances        []*mountedInstance
+}
+
+// CompileStats records observable reuse vs rebuild metrics for D69 verification (A13-01, A13-03).
+type CompileStats struct {
+	IdentityReused   bool  `json:"identity_reused"`
+	ModelsReused     bool  `json:"models_reused"`
+	RoutingReused    bool  `json:"routing_reused"`
+	QuotaReused      bool  `json:"quota_reused"`
+	PipelinesReused  int   `json:"pipelines_reused"`
+	PipelinesRebuilt int   `json:"pipelines_rebuilt"`
+	InstancesReused  int   `json:"instances_reused"`
+	InstancesCreated int   `json:"instances_created"`
+	DurationMicros   int64 `json:"duration_micros"`
+}
+
+// SnapshotManagerStats aggregates cumulative incremental reload statistics.
+type SnapshotManagerStats struct {
+	TotalReloads         uint64       `json:"total_reloads"`
+	TotalIdentityReused  uint64       `json:"total_identity_reused"`
+	TotalIdentityRebuilt uint64       `json:"total_identity_rebuilt"`
+	TotalModelsReused    uint64       `json:"total_models_reused"`
+	TotalModelsRebuilt   uint64       `json:"total_models_rebuilt"`
+	TotalRoutingReused   uint64       `json:"total_routing_reused"`
+	TotalRoutingRebuilt  uint64       `json:"total_routing_rebuilt"`
+	TotalQuotaReused     uint64       `json:"total_quota_reused"`
+	TotalQuotaRebuilt    uint64       `json:"total_quota_rebuilt"`
+	TotalPipelinesReused uint64       `json:"total_pipelines_reused"`
+	TotalPipelinesRebuilt uint64      `json:"total_pipelines_rebuilt"`
+	TotalInstancesReused uint64       `json:"total_instances_reused"`
+	TotalInstancesCreated uint64      `json:"total_instances_created"`
+	ActiveRetiredSnapshots int        `json:"active_retired_snapshots"`
+	LastCompile          CompileStats `json:"last_compile"`
+}
+
 // Snapshot is an atomic immutable runtime configuration bundle pinned per request.
 type Snapshot struct {
 	Version             string
@@ -217,10 +288,19 @@ type Snapshot struct {
 	EntrypointMappings  map[string]string
 	ModelMappings       map[string]string
 
-	allInstances []*mountedInstance
-	inflight     atomic.Int64
-	drainedCh    chan struct{}
-	drainOnce    sync.Once
+	IdentitySnap *IdentitySnapshot
+	ModelSnap    *ModelSnapshot
+	RoutingSnap  *RoutingSnapshot
+	QuotaSnap    *QuotaSnapshot
+	PipelineSnap *PipelineSnapshot
+	CompileStats CompileStats
+
+	allInstances    []*mountedInstance
+	ownedInstances  []*mountedInstance
+	reusedInstances []*mountedInstance
+	inflight        atomic.Int64
+	drainedCh       chan struct{}
+	drainOnce       sync.Once
 }
 
 func (s *Snapshot) acquire() {
@@ -278,8 +358,18 @@ func (s *Snapshot) DescribeChains() []ChainDescription {
 
 // CompileSnapshot validates configuration, schemas, mandatory policies, hook orders, and builds immutable chains.
 func CompileSnapshot(cfg GatewayConfig, reg *Registry, deps ComponentDeps) (*Snapshot, error) {
+	snap, _, err := CompileSnapshotIncremental(nil, cfg, reg, deps)
+	return snap, err
+}
+
+// CompileSnapshotIncremental incrementally recompiles only the modules impacted by configuration changes
+// while preserving one atomic logical Snapshot and reusing unchanged sub-snapshots and compatible instances.
+func CompileSnapshotIncremental(prev *Snapshot, cfg GatewayConfig, reg *Registry, deps ComponentDeps) (*Snapshot, CompileStats, error) {
+	startTime := time.Now()
+	var stats CompileStats
+
 	if cfg.Version == "" {
-		return nil, fmt.Errorf("config version is required")
+		return nil, stats, fmt.Errorf("config version is required")
 	}
 	if cfg.PolicyVersion == "" {
 		cfg.PolicyVersion = "v1"
@@ -291,130 +381,278 @@ func CompileSnapshot(cfg GatewayConfig, reg *Registry, deps ComponentDeps) (*Sna
 		cfg.MaxAttempts = 3
 	}
 
-	snap := &Snapshot{
-		Version:             cfg.Version,
-		PolicyVersion:       cfg.PolicyVersion,
-		CompiledAt:          time.Now().UTC(),
-		MaxBodyBytes:        cfg.MaxBodyBytes,
-		MaxAttempts:         cfg.MaxAttempts,
-		MandatoryComponents: append([]string(nil), cfg.MandatoryComponents...),
-		DefaultPipelineID:   strings.TrimSpace(cfg.DefaultPipelineID),
-		UserGroups:          make(map[string]UserGroupConfig, len(cfg.UserGroups)),
-		Tenants:             make(map[string]TenantConfig, len(cfg.Tenants)),
-		KeysBySHA256:        make(map[string]APIKeyConfig, len(cfg.APIKeys)),
-		Pipelines:           make(map[string]*CompiledPipeline, len(cfg.Pipelines)),
-		EntrypointMappings:  cloneStringMap(cfg.EntrypointMappings),
-		ModelMappings:       cloneStringMap(cfg.ModelMappings),
-		drainedCh:           make(chan struct{}),
-	}
-
-	for _, t := range cfg.Tenants {
-		if t.ID == "" {
-			return nil, fmt.Errorf("tenant id cannot be empty")
-		}
-		if _, dup := snap.Tenants[t.ID]; dup {
-			return nil, fmt.Errorf("duplicate tenant id %q", t.ID)
-		}
-		snap.Tenants[t.ID] = t
-	}
-	for _, g := range cfg.UserGroups {
-		if strings.TrimSpace(g.ID) == "" {
-			return nil, fmt.Errorf("user group id cannot be empty")
-		}
-		if _, dup := snap.UserGroups[g.ID]; dup {
-			return nil, fmt.Errorf("duplicate user group id %q", g.ID)
-		}
-		if g.TenantID != "" {
-			if _, ok := snap.Tenants[g.TenantID]; !ok {
-				return nil, fmt.Errorf("user group %q references unknown tenant %q", g.ID, g.TenantID)
-			}
-		}
-		snap.UserGroups[g.ID] = g
-	}
-	for _, k := range cfg.APIKeys {
-		if k.KeySHA256 == "" || k.TenantID == "" {
-			return nil, fmt.Errorf("api key %q requires key_sha256 and tenant_id", k.ID)
-		}
-		if _, ok := snap.Tenants[k.TenantID]; !ok {
-			return nil, fmt.Errorf("api key %q references unknown tenant %q", k.ID, k.TenantID)
-		}
-		for _, gid := range k.GroupIDs {
-			grp, ok := snap.UserGroups[gid]
-			if !ok {
-				return nil, fmt.Errorf("api key %q references unknown group %q", k.ID, gid)
-			}
-			if grp.TenantID != "" && grp.TenantID != k.TenantID {
-				return nil, fmt.Errorf("api key %q (tenant %q) cannot join group %q (tenant %q)", k.ID, k.TenantID, gid, grp.TenantID)
-			}
-		}
-		if _, dup := snap.KeysBySHA256[k.KeySHA256]; dup {
-			return nil, fmt.Errorf("duplicate api key digest for %q", k.ID)
-		}
-		snap.KeysBySHA256[k.KeySHA256] = k
-	}
-
 	pipelineIDSet := make(map[string]bool, len(cfg.Pipelines))
+	pipelineIDs := make([]string, 0, len(cfg.Pipelines))
 	for _, pCfg := range cfg.Pipelines {
 		if pCfg.ID == "" {
-			return nil, fmt.Errorf("pipeline id cannot be empty")
+			return nil, stats, fmt.Errorf("pipeline id cannot be empty")
 		}
 		if pipelineIDSet[pCfg.ID] {
-			return nil, fmt.Errorf("duplicate pipeline id %q", pCfg.ID)
+			return nil, stats, fmt.Errorf("duplicate pipeline id %q", pCfg.ID)
 		}
 		pipelineIDSet[pCfg.ID] = true
+		pipelineIDs = append(pipelineIDs, pCfg.ID)
+	}
+	sort.Strings(pipelineIDs)
+
+	// 1. QuotaSubSnapshot
+	quotaHash := hashCanonicalJSON(struct {
+		PolicyVersion string `json:"policy_version"`
+		MaxBodyBytes  int64  `json:"max_body_bytes"`
+		MaxAttempts   int    `json:"max_attempts"`
+	}{cfg.PolicyVersion, cfg.MaxBodyBytes, cfg.MaxAttempts})
+
+	var quotaSnap *QuotaSnapshot
+	if prev != nil && prev.QuotaSnap != nil && prev.QuotaSnap.Hash == quotaHash {
+		quotaSnap = prev.QuotaSnap
+		stats.QuotaReused = true
+	} else {
+		quotaSnap = &QuotaSnapshot{
+			Hash:          quotaHash,
+			PolicyVersion: cfg.PolicyVersion,
+			MaxBodyBytes:  cfg.MaxBodyBytes,
+			MaxAttempts:   cfg.MaxAttempts,
+		}
 	}
 
-	catalogCopy := make([]core.ModelCatalogEntry, 0, len(cfg.ModelCatalog))
-	for i, entry := range cfg.ModelCatalog {
-		entry.LogicalModel = strings.TrimSpace(entry.LogicalModel)
-		entry.Model = strings.TrimSpace(entry.Model)
-		entry.Channel = strings.TrimSpace(entry.Channel)
-		entry.Provider = strings.TrimSpace(entry.Provider)
-		entry.EndpointURL = strings.TrimSpace(entry.EndpointURL)
-		if entry.LogicalModel == "" || entry.Model == "" || entry.Channel == "" || entry.EndpointURL == "" {
-			return nil, fmt.Errorf("model_catalog[%d] requires logical_model, model, channel, and endpoint_url", i)
+	// 2. ModelSubSnapshot
+	modelHash := hashCanonicalJSON(cfg.ModelCatalog)
+	var modelSnap *ModelSnapshot
+	if prev != nil && prev.ModelSnap != nil && prev.ModelSnap.Hash == modelHash {
+		modelSnap = prev.ModelSnap
+		stats.ModelsReused = true
+	} else {
+		catalogCopy := make([]core.ModelCatalogEntry, 0, len(cfg.ModelCatalog))
+		for i, entry := range cfg.ModelCatalog {
+			entry.LogicalModel = strings.TrimSpace(entry.LogicalModel)
+			entry.Model = strings.TrimSpace(entry.Model)
+			entry.Channel = strings.TrimSpace(entry.Channel)
+			entry.Provider = strings.TrimSpace(entry.Provider)
+			entry.EndpointURL = strings.TrimSpace(entry.EndpointURL)
+			if entry.LogicalModel == "" || entry.Model == "" || entry.Channel == "" || entry.EndpointURL == "" {
+				return nil, stats, fmt.Errorf("model_catalog[%d] requires logical_model, model, channel, and endpoint_url", i)
+			}
+			if entry.Provider == "" {
+				entry.Provider = "openai"
+			}
+			if entry.Weight <= 0 {
+				entry.Weight = 1
+			}
+			entry.Pipelines = append([]string(nil), entry.Pipelines...)
+			catalogCopy = append(catalogCopy, entry)
 		}
-		if entry.Provider == "" {
-			entry.Provider = "openai"
+		modelSnap = &ModelSnapshot{
+			Hash:         modelHash,
+			ModelCatalog: catalogCopy,
 		}
-		if entry.Weight <= 0 {
-			entry.Weight = 1
-		}
+	}
+	// Cross-module validation for ModelCatalog pipeline references.
+	for i, entry := range modelSnap.ModelCatalog {
 		for _, pid := range entry.Pipelines {
 			if pid == "" || pid == "*" {
 				continue
 			}
 			if !pipelineIDSet[pid] {
-				return nil, fmt.Errorf("model_catalog[%d] references unknown pipeline %q", i, pid)
+				return nil, stats, fmt.Errorf("model_catalog[%d] references unknown pipeline %q", i, pid)
 			}
 		}
-		entry.Pipelines = append([]string(nil), entry.Pipelines...)
-		catalogCopy = append(catalogCopy, entry)
 	}
-	snap.ModelCatalog = catalogCopy
+
+	// 3. RoutingSubSnapshot
+	routingHash := hashCanonicalJSON(struct {
+		ModelHash          string            `json:"model_hash"`
+		PipelineIDs        []string          `json:"pipeline_ids"`
+		EntrypointMappings map[string]string `json:"entrypoint_mappings"`
+		ModelMappings      map[string]string `json:"model_mappings"`
+	}{modelSnap.Hash, pipelineIDs, cfg.EntrypointMappings, cfg.ModelMappings})
+
+	var routingSnap *RoutingSnapshot
+	if prev != nil && prev.RoutingSnap != nil && prev.RoutingSnap.Hash == routingHash {
+		routingSnap = prev.RoutingSnap
+		stats.RoutingReused = true
+	} else {
+		catByPipe := make(map[string][]core.ModelCatalogEntry, len(pipelineIDs))
+		for _, pid := range pipelineIDs {
+			catByPipe[pid] = filterCatalogForPipeline(modelSnap.ModelCatalog, pid)
+		}
+		routingSnap = &RoutingSnapshot{
+			Hash:               routingHash,
+			CatalogByPipeline:  catByPipe,
+			EntrypointMappings: cloneStringMap(cfg.EntrypointMappings),
+			ModelMappings:      cloneStringMap(cfg.ModelMappings),
+		}
+	}
+
+	// 4. IdentitySubSnapshot
+	idHash := hashIdentityConfig(cfg.DefaultPipelineID, cfg.Tenants, cfg.UserGroups, cfg.APIKeys)
+	var idSnap *IdentitySnapshot
+	if prev != nil && prev.IdentitySnap != nil && prev.IdentitySnap.Hash == idHash {
+		idSnap = prev.IdentitySnap
+		stats.IdentityReused = true
+	} else {
+		tenantsMap := make(map[string]TenantConfig, len(cfg.Tenants))
+		for _, t := range cfg.Tenants {
+			if t.ID == "" {
+				return nil, stats, fmt.Errorf("tenant id cannot be empty")
+			}
+			if _, dup := tenantsMap[t.ID]; dup {
+				return nil, stats, fmt.Errorf("duplicate tenant id %q", t.ID)
+			}
+			tenantsMap[t.ID] = t
+		}
+		groupsMap := make(map[string]UserGroupConfig, len(cfg.UserGroups))
+		for _, g := range cfg.UserGroups {
+			if strings.TrimSpace(g.ID) == "" {
+				return nil, stats, fmt.Errorf("user group id cannot be empty")
+			}
+			if _, dup := groupsMap[g.ID]; dup {
+				return nil, stats, fmt.Errorf("duplicate user group id %q", g.ID)
+			}
+			if g.TenantID != "" {
+				if _, ok := tenantsMap[g.TenantID]; !ok {
+					return nil, stats, fmt.Errorf("user group %q references unknown tenant %q", g.ID, g.TenantID)
+				}
+			}
+			groupsMap[g.ID] = g
+		}
+		keysMap := make(map[string]APIKeyConfig, len(cfg.APIKeys))
+		for _, k := range cfg.APIKeys {
+			if k.KeySHA256 == "" || k.TenantID == "" {
+				return nil, stats, fmt.Errorf("api key %q requires key_sha256 and tenant_id", k.ID)
+			}
+			if _, ok := tenantsMap[k.TenantID]; !ok {
+				return nil, stats, fmt.Errorf("api key %q references unknown tenant %q", k.ID, k.TenantID)
+			}
+			for _, gid := range k.GroupIDs {
+				grp, ok := groupsMap[gid]
+				if !ok {
+					return nil, stats, fmt.Errorf("api key %q references unknown group %q", k.ID, gid)
+				}
+				if grp.TenantID != "" && grp.TenantID != k.TenantID {
+					return nil, stats, fmt.Errorf("api key %q (tenant %q) cannot join group %q (tenant %q)", k.ID, k.TenantID, gid, grp.TenantID)
+				}
+			}
+			if _, dup := keysMap[k.KeySHA256]; dup {
+				return nil, stats, fmt.Errorf("duplicate api key digest for %q", k.ID)
+			}
+			keysMap[k.KeySHA256] = k
+		}
+		idSnap = &IdentitySnapshot{
+			Hash:              idHash,
+			DefaultPipelineID: strings.TrimSpace(cfg.DefaultPipelineID),
+			Tenants:           tenantsMap,
+			UserGroups:        groupsMap,
+			KeysBySHA256:      keysMap,
+		}
+	}
+
+	// 5. PipelineSubSnapshot (per-pipeline incremental reuse of CompiledPipeline & mountedInstances)
+	mandCopy := append([]string(nil), cfg.MandatoryComponents...)
+	pipelinesMap := make(map[string]*CompiledPipeline, len(cfg.Pipelines))
+	pipeHashes := make(map[string]string, len(cfg.Pipelines))
+	var allInstances []*mountedInstance
+	var ownedInstances []*mountedInstance
+	var reusedInstances []*mountedInstance
 
 	for _, pCfg := range cfg.Pipelines {
-		pDeps := deps
-		pDeps.ModelCatalog = filterCatalogForPipeline(catalogCopy, pCfg.ID)
-		compiled, instances, err := compilePipeline(pCfg, cfg.ComponentInstances, cfg.MandatoryComponents, reg, pDeps)
-		if err != nil {
-			// Stop any already-started or instantiated lifecycle components cleanly on failure.
-			return nil, fmt.Errorf("pipeline %q: %w", pCfg.ID, err)
+		pHash := hashPipelineConfig(pCfg, cfg.ComponentInstances, mandCopy, reg)
+		pipeHashes[pCfg.ID] = pHash
+
+		if prev != nil && prev.PipelineSnap != nil {
+			if prevHash, hasPrev := prev.PipelineSnap.PipelineHashes[pCfg.ID]; hasPrev && prevHash == pHash {
+				if prevCompiled, ok := prev.PipelineSnap.Pipelines[pCfg.ID]; ok && prevCompiled != nil {
+					pipelinesMap[pCfg.ID] = prevCompiled
+					stats.PipelinesReused++
+					for _, inst := range prevCompiled.orderedInstances {
+						allInstances = append(allInstances, inst)
+						reusedInstances = append(reusedInstances, inst)
+						stats.InstancesReused++
+					}
+					continue
+				}
+			}
 		}
-		snap.Pipelines[pCfg.ID] = compiled
-		snap.allInstances = append(snap.allInstances, instances...)
+
+		pDeps := deps
+		pDeps.ModelCatalog = routingSnap.CatalogByPipeline[pCfg.ID]
+		compiled, instances, err := compilePipeline(pCfg, cfg.ComponentInstances, mandCopy, reg, pDeps)
+		if err != nil {
+			return nil, stats, fmt.Errorf("pipeline %q: %w", pCfg.ID, err)
+		}
+		for _, inst := range instances {
+			inst.refs.Store(1)
+		}
+		pipelinesMap[pCfg.ID] = compiled
+		stats.PipelinesRebuilt++
+		allInstances = append(allInstances, instances...)
+		ownedInstances = append(ownedInstances, instances...)
+		stats.InstancesCreated += len(instances)
 	}
 
-	// Validate global, group, tenant & key default/allowed pipelines exist.
+	pipeSnapHash := hashCanonicalJSON(struct {
+		Mandatory []string          `json:"mandatory"`
+		Hashes    map[string]string `json:"hashes"`
+	}{mandCopy, pipeHashes})
+
+	var pipeSnap *PipelineSnapshot
+	if prev != nil && prev.PipelineSnap != nil && prev.PipelineSnap.Hash == pipeSnapHash && stats.PipelinesRebuilt == 0 {
+		pipeSnap = prev.PipelineSnap
+	} else {
+		pipeSnap = &PipelineSnapshot{
+			Hash:                pipeSnapHash,
+			MandatoryComponents: mandCopy,
+			Pipelines:           pipelinesMap,
+			PipelineHashes:      pipeHashes,
+			AllInstances:        allInstances,
+		}
+	}
+
+	snap := &Snapshot{
+		Version:             cfg.Version,
+		PolicyVersion:       quotaSnap.PolicyVersion,
+		CompiledAt:          time.Now().UTC(),
+		MaxBodyBytes:        quotaSnap.MaxBodyBytes,
+		MaxAttempts:         quotaSnap.MaxAttempts,
+		MandatoryComponents: pipeSnap.MandatoryComponents,
+		DefaultPipelineID:   idSnap.DefaultPipelineID,
+		ModelCatalog:        modelSnap.ModelCatalog,
+		UserGroups:          idSnap.UserGroups,
+		Tenants:             idSnap.Tenants,
+		KeysBySHA256:        idSnap.KeysBySHA256,
+		Pipelines:           pipeSnap.Pipelines,
+		EntrypointMappings:  routingSnap.EntrypointMappings,
+		ModelMappings:       routingSnap.ModelMappings,
+		IdentitySnap:        idSnap,
+		ModelSnap:           modelSnap,
+		RoutingSnap:         routingSnap,
+		QuotaSnap:           quotaSnap,
+		PipelineSnap:        pipeSnap,
+		allInstances:        allInstances,
+		ownedInstances:      ownedInstances,
+		reusedInstances:     reusedInstances,
+		drainedCh:           make(chan struct{}),
+	}
+
+	// 6. Full cross-module integrity verification (always enforced even on incremental reuse).
+	if err := validateSnapshotReferences(snap, cfg.APIKeys); err != nil {
+		return nil, stats, err
+	}
+
+	stats.DurationMicros = time.Since(startTime).Microseconds()
+	snap.CompileStats = stats
+	return snap, stats, nil
+}
+
+func validateSnapshotReferences(snap *Snapshot, apiKeys []APIKeyConfig) error {
 	if snap.DefaultPipelineID != "" {
 		if _, ok := snap.Pipelines[snap.DefaultPipelineID]; !ok {
-			return nil, fmt.Errorf("global default_pipeline_id %q does not exist", snap.DefaultPipelineID)
+			return fmt.Errorf("global default_pipeline_id %q does not exist", snap.DefaultPipelineID)
 		}
 	}
 	for _, g := range snap.UserGroups {
 		if g.DefaultPipelineID != "" {
 			if _, ok := snap.Pipelines[g.DefaultPipelineID]; !ok {
-				return nil, fmt.Errorf("user group %q default_pipeline_id %q does not exist", g.ID, g.DefaultPipelineID)
+				return fmt.Errorf("user group %q default_pipeline_id %q does not exist", g.ID, g.DefaultPipelineID)
 			}
 		}
 		for _, pid := range g.AllowedPipelines {
@@ -422,14 +660,14 @@ func CompileSnapshot(cfg GatewayConfig, reg *Registry, deps ComponentDeps) (*Sna
 				continue
 			}
 			if _, ok := snap.Pipelines[pid]; !ok {
-				return nil, fmt.Errorf("user group %q allowed_pipelines references unknown pipeline %q", g.ID, pid)
+				return fmt.Errorf("user group %q allowed_pipelines references unknown pipeline %q", g.ID, pid)
 			}
 		}
 	}
-	for _, k := range cfg.APIKeys {
+	for _, k := range apiKeys {
 		if k.DefaultPipelineID != "" {
 			if _, ok := snap.Pipelines[k.DefaultPipelineID]; !ok {
-				return nil, fmt.Errorf("api key %q default_pipeline_id %q does not exist", k.ID, k.DefaultPipelineID)
+				return fmt.Errorf("api key %q default_pipeline_id %q does not exist", k.ID, k.DefaultPipelineID)
 			}
 		}
 		for _, pid := range k.AllowedPipelines {
@@ -437,29 +675,39 @@ func CompileSnapshot(cfg GatewayConfig, reg *Registry, deps ComponentDeps) (*Sna
 				continue
 			}
 			if _, ok := snap.Pipelines[pid]; !ok {
-				return nil, fmt.Errorf("api key %q allowed_pipelines references unknown pipeline %q", k.ID, pid)
+				return fmt.Errorf("api key %q allowed_pipelines references unknown pipeline %q", k.ID, pid)
 			}
 		}
 	}
-	for _, t := range cfg.Tenants {
+	for _, t := range snap.Tenants {
 		if t.DefaultPipelineID != "" {
 			if _, ok := snap.Pipelines[t.DefaultPipelineID]; !ok {
-				return nil, fmt.Errorf("tenant %q default_pipeline_id %q does not exist", t.ID, t.DefaultPipelineID)
+				return fmt.Errorf("tenant %q default_pipeline_id %q does not exist", t.ID, t.DefaultPipelineID)
 			}
 		}
 	}
-	for _, mPid := range cfg.EntrypointMappings {
+	for _, mPid := range snap.EntrypointMappings {
 		if _, ok := snap.Pipelines[mPid]; !ok {
-			return nil, fmt.Errorf("entrypoint mapping references unknown pipeline %q", mPid)
+			return fmt.Errorf("entrypoint mapping references unknown pipeline %q", mPid)
 		}
 	}
-	for _, mPid := range cfg.ModelMappings {
+	for _, mPid := range snap.ModelMappings {
 		if _, ok := snap.Pipelines[mPid]; !ok {
-			return nil, fmt.Errorf("model mapping references unknown pipeline %q", mPid)
+			return fmt.Errorf("model mapping references unknown pipeline %q", mPid)
 		}
 	}
-
-	return snap, nil
+	// Verify every reused router_catalog instance still has at least one global or local route.
+	for pid, cp := range snap.Pipelines {
+		for _, inst := range cp.orderedInstances {
+			if inst.compType == "router_catalog" {
+				rawRoutes, _ := inst.validatedCfg["routes"].(map[string]any)
+				if len(rawRoutes) == 0 && len(snap.RoutingSnap.CatalogByPipeline[pid]) == 0 {
+					return fmt.Errorf("pipeline %q router_catalog %q has no global model_catalog entries or local routes", pid, inst.id)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func compilePipeline(pCfg PipelineConfig, globalInstances map[string]ComponentInstanceConfig, mandatoryTypes []string, reg *Registry, deps ComponentDeps) (*CompiledPipeline, []*mountedInstance, error) {
@@ -633,33 +881,55 @@ func compilePipeline(pCfg PipelineConfig, globalInstances map[string]ComponentIn
 		}
 	}
 
+	cp.orderedInstances = orderedInstances
 	return cp, orderedInstances, nil
 }
 
-// SnapshotManager manages atomic hot-reload and graceful draining of retired snapshots.
+// SnapshotManager manages atomic incremental hot-reload and refcounted graceful draining of retired snapshots.
 type SnapshotManager struct {
-	reg     *Registry
-	deps    ComponentDeps
-	current atomic.Pointer[Snapshot]
-	mu      sync.Mutex
-	retired []*Snapshot
+	reg      *Registry
+	deps     ComponentDeps
+	current  atomic.Pointer[Snapshot]
+	reloadMu sync.Mutex
+	mu       sync.Mutex
+	retired  []*Snapshot
+	stats    SnapshotManagerStats
 }
 
 func NewSnapshotManager(initialCfg GatewayConfig, reg *Registry, deps ComponentDeps) (*SnapshotManager, error) {
-	snap, err := CompileSnapshot(initialCfg, reg, deps)
+	snap, st, err := CompileSnapshotIncremental(nil, initialCfg, reg, deps)
 	if err != nil {
 		return nil, err
 	}
-	if err := startSnapshotComponents(context.Background(), snap); err != nil {
+	if err := startInstances(context.Background(), snap.ownedInstances); err != nil {
 		return nil, err
 	}
 	mgr := &SnapshotManager{reg: reg, deps: deps}
+	mgr.stats.LastCompile = st
+	mgr.stats.TotalPipelinesRebuilt = uint64(st.PipelinesRebuilt)
+	mgr.stats.TotalInstancesCreated = uint64(st.InstancesCreated)
 	mgr.current.Store(snap)
 	return mgr, nil
 }
 
 func (m *SnapshotManager) Current() *Snapshot {
 	return m.current.Load()
+}
+
+func (m *SnapshotManager) Stats() SnapshotManagerStats {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	activeRet := 0
+	for _, r := range m.retired {
+		select {
+		case <-r.drainedCh:
+		default:
+			activeRet++
+		}
+	}
+	out := m.stats
+	out.ActiveRetiredSnapshots = activeRet
+	return out
 }
 
 func (m *SnapshotManager) Acquire() *Snapshot {
@@ -680,15 +950,25 @@ func (m *SnapshotManager) Release(snap *Snapshot) {
 	}
 }
 
-// Reload compiles and validates cfg before atomically swapping; on error, active snapshot stays unchanged.
+// Reload incrementally compiles cfg against the active snapshot before atomically swapping;
+// on error, active snapshot stays unchanged and shared Worker instances remain undisturbed.
 func (m *SnapshotManager) Reload(ctx context.Context, cfg GatewayConfig, drainTimeout time.Duration) error {
-	newSnap, err := CompileSnapshot(cfg, m.reg, m.deps)
+	m.reloadMu.Lock()
+	defer m.reloadMu.Unlock()
+
+	prev := m.current.Load()
+	newSnap, st, err := CompileSnapshotIncremental(prev, cfg, m.reg, m.deps)
 	if err != nil {
 		return err
 	}
-	if err := startSnapshotComponents(ctx, newSnap); err != nil {
-		_ = stopSnapshotComponents(context.Background(), newSnap)
+	if err := startInstances(ctx, newSnap.ownedInstances); err != nil {
+		stopInstances(context.Background(), newSnap.ownedInstances)
 		return err
+	}
+
+	// Retain shared instances BEFORE swapping/retiring oldSnap so refcounts never dip to 0 prematurely.
+	for _, inst := range newSnap.reusedInstances {
+		inst.refs.Add(1)
 	}
 
 	m.mu.Lock()
@@ -696,6 +976,32 @@ func (m *SnapshotManager) Reload(ctx context.Context, cfg GatewayConfig, drainTi
 	if oldSnap != nil {
 		m.retired = append(m.retired, oldSnap)
 	}
+	m.stats.TotalReloads++
+	if st.IdentityReused {
+		m.stats.TotalIdentityReused++
+	} else {
+		m.stats.TotalIdentityRebuilt++
+	}
+	if st.ModelsReused {
+		m.stats.TotalModelsReused++
+	} else {
+		m.stats.TotalModelsRebuilt++
+	}
+	if st.RoutingReused {
+		m.stats.TotalRoutingReused++
+	} else {
+		m.stats.TotalRoutingRebuilt++
+	}
+	if st.QuotaReused {
+		m.stats.TotalQuotaReused++
+	} else {
+		m.stats.TotalQuotaRebuilt++
+	}
+	m.stats.TotalPipelinesReused += uint64(st.PipelinesReused)
+	m.stats.TotalPipelinesRebuilt += uint64(st.PipelinesRebuilt)
+	m.stats.TotalInstancesReused += uint64(st.InstancesReused)
+	m.stats.TotalInstancesCreated += uint64(st.InstancesCreated)
+	m.stats.LastCompile = st
 	m.mu.Unlock()
 
 	if oldSnap != nil {
@@ -709,7 +1015,7 @@ func (m *SnapshotManager) Reload(ctx context.Context, cfg GatewayConfig, drainTi
 			case <-s.drainedCh:
 			case <-timer.C:
 			}
-			_ = stopSnapshotComponents(context.Background(), s)
+			_ = releaseSnapshotInstances(context.Background(), s)
 		}(oldSnap)
 	}
 	return nil
@@ -764,21 +1070,21 @@ func (m *SnapshotManager) Shutdown(ctx context.Context) error {
 	for snap.inflight.Load() > 0 {
 		select {
 		case <-ctx.Done():
-			return stopSnapshotComponents(context.Background(), snap)
+			return releaseSnapshotInstances(context.Background(), snap)
 		case <-deadline.C:
-			return stopSnapshotComponents(context.Background(), snap)
+			return releaseSnapshotInstances(context.Background(), snap)
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	return stopSnapshotComponents(ctx, snap)
+	return releaseSnapshotInstances(ctx, snap)
 }
 
-func startSnapshotComponents(ctx context.Context, snap *Snapshot) error {
-	for i, inst := range snap.allInstances {
+func startInstances(ctx context.Context, list []*mountedInstance) error {
+	for i, inst := range list {
 		if lc, ok := inst.comp.(Lifecycle); ok {
 			if err := lc.Start(ctx); err != nil {
 				for j := i - 1; j >= 0; j-- {
-					if prev, ok := snap.allInstances[j].comp.(Lifecycle); ok {
+					if prev, ok := list[j].comp.(Lifecycle); ok {
 						_ = prev.Stop(ctx)
 					}
 				}
@@ -789,16 +1095,88 @@ func startSnapshotComponents(ctx context.Context, snap *Snapshot) error {
 	return nil
 }
 
-func stopSnapshotComponents(ctx context.Context, snap *Snapshot) error {
+func stopInstances(ctx context.Context, list []*mountedInstance) error {
 	var firstErr error
-	for i := len(snap.allInstances) - 1; i >= 0; i-- {
-		if lc, ok := snap.allInstances[i].comp.(Lifecycle); ok {
+	for i := len(list) - 1; i >= 0; i-- {
+		if lc, ok := list[i].comp.(Lifecycle); ok {
 			if err := lc.Stop(ctx); err != nil && firstErr == nil {
 				firstErr = err
 			}
 		}
 	}
 	return firstErr
+}
+
+func releaseSnapshotInstances(ctx context.Context, snap *Snapshot) error {
+	if snap == nil {
+		return nil
+	}
+	var firstErr error
+	for i := len(snap.allInstances) - 1; i >= 0; i-- {
+		inst := snap.allInstances[i]
+		if inst.refs.Add(-1) == 0 {
+			if lc, ok := inst.comp.(Lifecycle); ok {
+				if err := lc.Stop(ctx); err != nil && firstErr == nil {
+					firstErr = err
+				}
+			}
+		}
+	}
+	return firstErr
+}
+
+func hashCanonicalJSON(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:16])
+}
+
+func hashIdentityConfig(defPipe string, tenants []TenantConfig, groups []UserGroupConfig, keys []APIKeyConfig) string {
+	tCopy := append([]TenantConfig(nil), tenants...)
+	sort.Slice(tCopy, func(i, j int) bool { return tCopy[i].ID < tCopy[j].ID })
+	gCopy := append([]UserGroupConfig(nil), groups...)
+	sort.Slice(gCopy, func(i, j int) bool { return gCopy[i].ID < gCopy[j].ID })
+	kCopy := append([]APIKeyConfig(nil), keys...)
+	sort.Slice(kCopy, func(i, j int) bool { return kCopy[i].ID < kCopy[j].ID })
+	return hashCanonicalJSON(struct {
+		DefaultPipelineID string            `json:"default_pipeline_id"`
+		Tenants           []TenantConfig    `json:"tenants"`
+		UserGroups        []UserGroupConfig `json:"user_groups"`
+		APIKeys           []APIKeyConfig    `json:"api_keys"`
+	}{strings.TrimSpace(defPipe), tCopy, gCopy, kCopy})
+}
+
+func hashPipelineConfig(pCfg PipelineConfig, globalInstances map[string]ComponentInstanceConfig, mandatoryTypes []string, reg *Registry) string {
+	resolved := make([]ComponentInstanceConfig, 0, len(pCfg.ComponentRefs)+len(pCfg.Components))
+	for _, refID := range pCfg.ComponentRefs {
+		if instCfg, ok := globalInstances[refID]; ok {
+			if instCfg.ID == "" {
+				instCfg.ID = refID
+			}
+			resolved = append(resolved, instCfg)
+		}
+	}
+	resolved = append(resolved, pCfg.Components...)
+	var regVersions []string
+	if reg != nil {
+		for _, ic := range resolved {
+			if d, ok := reg.DescriptorVersion(ic.Type, ic.Version); ok {
+				regVersions = append(regVersions, ic.ID+":"+d.Type+"@"+d.Version+"#"+d.Digest)
+			}
+		}
+	}
+	mandCopy := append([]string(nil), mandatoryTypes...)
+	sort.Strings(mandCopy)
+	return hashCanonicalJSON(struct {
+		ID         string                    `json:"id"`
+		Mandatory  []string                  `json:"mandatory"`
+		Components []ComponentInstanceConfig `json:"components"`
+		HookOrder  map[core.HookID][]string  `json:"hook_order"`
+		RegBind    []string                  `json:"reg_bind"`
+	}{pCfg.ID, mandCopy, resolved, pCfg.HookOrder, regVersions})
 }
 
 // HashAPIKey computes the SHA-256 hex digest used to store and verify API keys.

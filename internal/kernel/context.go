@@ -7,9 +7,36 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"llm-gateway/internal/core"
 )
+
+const (
+	encodeCacheMaxEntries   = 16
+	encodeCacheMaxTotalBytes = 8 << 20
+	encodeCacheMaxSingleBytes = 4 << 20
+)
+
+// EncodeCacheKey scopes per-request cached serialized bytes to exact field mask, content revisions, and wire protocol version.
+type EncodeCacheKey struct {
+	Kind         string
+	Mask         uint32
+	ContentRev   int64
+	NativeRev    int64
+	AttemptIndex int
+	WireVer      uint8
+}
+
+// EncodeCacheStats tracks bounded request-scoped encoding reuse metrics.
+type EncodeCacheStats struct {
+	MarshalCount int64
+	CacheHits    int64
+	CacheMisses  int64
+	Evictions    int64
+	EncodedBytes int64
+	ActiveBytes  int64
+}
 
 // RequestContext holds isolated per-request state, immutable trusted metadata, and revision stamps.
 type RequestContext struct {
@@ -19,6 +46,8 @@ type RequestContext struct {
 	requestID       string
 	snapshotVersion string
 	pipelineID      string
+	snap            *Snapshot
+	startedAt       time.Time
 	identity        core.Identity
 
 	currentHook core.HookID
@@ -34,6 +63,13 @@ type RequestContext struct {
 	approvedContentHash   string
 
 	compState map[string]map[string]any
+
+	encodeMu          sync.Mutex
+	encodeCacheDis    bool
+	encodeCache       map[EncodeCacheKey][]byte
+	encodeOrder       []EncodeCacheKey
+	encodeActiveBytes int64
+	encodeStats       EncodeCacheStats
 
 	hookTrace []HookExecutionRecord
 	finalErr  *core.GatewayError
@@ -56,6 +92,7 @@ func newRequestContext(ctx context.Context, reqID, snapVersion, pipelineID strin
 		requestID:       reqID,
 		snapshotVersion: snapVersion,
 		pipelineID:      pipelineID,
+		startedAt:       time.Now(),
 		identity:        id.Clone(),
 		reqHeaders:      headers.Clone(),
 		compState:       make(map[string]map[string]any),
@@ -72,6 +109,21 @@ func (r *RequestContext) RequestID() string {
 
 func (r *RequestContext) SnapshotVersion() string {
 	return r.snapshotVersion
+}
+
+func (r *RequestContext) Snapshot() *Snapshot {
+	return r.snap
+}
+
+func (r *RequestContext) ElapsedMillis() int64 {
+	if r.startedAt.IsZero() {
+		return 0
+	}
+	return time.Since(r.startedAt).Milliseconds()
+}
+
+func (r *RequestContext) setSnapshot(s *Snapshot) {
+	r.snap = s
 }
 
 func (r *RequestContext) PipelineID() string {
@@ -100,6 +152,7 @@ func (r *RequestContext) Cancel(reason string) {
 	if r.cancelFn != nil {
 		r.cancelFn(core.NewError(core.CodeRequestCanceled, core.SourceKernel, reason, false).WithRequestID(r.requestID))
 	}
+	r.ClearEncodeCache()
 }
 
 // RequestHeaders returns a sanitized copy of client request headers (credentials stripped).
@@ -153,6 +206,55 @@ func (r *RequestContext) LogicalRequest() *core.LogicalRequest {
 	return r.logicalReq.Clone()
 }
 
+// LogicalModel returns only the model name without cloning messages or extra payloads.
+func (r *RequestContext) LogicalModel() string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.logicalReq == nil {
+		return ""
+	}
+	return r.logicalReq.Model
+}
+
+// LogicalMetadata returns lightweight logical request metadata without cloning Messages.
+func (r *RequestContext) LogicalMetadata() (model string, stream bool, maxTokens int, temp *float64, vendorExt map[string]any, extra map[string]any, ok bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.logicalReq == nil {
+		return "", false, 0, nil, nil, nil, false
+	}
+	lr := r.logicalReq
+	var tp *float64
+	if lr.Temperature != nil {
+		v := *lr.Temperature
+		tp = &v
+	}
+	if len(lr.VendorExtensions) > 0 {
+		vendorExt = make(map[string]any, len(lr.VendorExtensions))
+		for k, v := range lr.VendorExtensions {
+			vendorExt[k] = v
+		}
+	}
+	if len(lr.Extra) > 0 {
+		extra = make(map[string]any, len(lr.Extra))
+		for k, v := range lr.Extra {
+			extra[k] = v
+		}
+	}
+	return lr.Model, lr.Stream, lr.MaxTokens, tp, vendorExt, extra, true
+}
+
+// ReadLogicalRequest passes the read-only internal LogicalRequest to fn under RLock (zero clone).
+// Callers must NOT retain or mutate the passed pointer or its nested slices/maps.
+func (r *RequestContext) ReadLogicalRequest(fn func(lr *core.LogicalRequest)) {
+	if fn == nil {
+		return
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	fn(r.logicalReq)
+}
+
 func (r *RequestContext) setLogicalRequestInitial(req *core.LogicalRequest) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -177,6 +279,90 @@ func (r *RequestContext) SetLogicalRequest(req *core.LogicalRequest) *core.Gatew
 	r.approvedPolicyVersion = ""
 	r.approvedContentHash = ""
 	return nil
+}
+
+// ClearEncodeCache releases request-scoped cached serialized slices immediately (called on H10 / Cancel).
+func (r *RequestContext) ClearEncodeCache() {
+	r.encodeMu.Lock()
+	r.encodeCache = nil
+	r.encodeOrder = nil
+	r.encodeActiveBytes = 0
+	r.encodeStats.ActiveBytes = 0
+	r.encodeMu.Unlock()
+}
+
+// SetEncodeCacheDisabled disables reuse caching on this request (for benchmark ablation).
+func (r *RequestContext) SetEncodeCacheDisabled(disabled bool) {
+	r.encodeMu.Lock()
+	r.encodeCacheDis = disabled
+	if disabled {
+		r.encodeCache = nil
+		r.encodeOrder = nil
+		r.encodeActiveBytes = 0
+		r.encodeStats.ActiveBytes = 0
+	}
+	r.encodeMu.Unlock()
+}
+
+// EncodeStats returns a snapshot of request-scoped encoding reuse counters.
+func (r *RequestContext) EncodeStats() EncodeCacheStats {
+	r.encodeMu.Lock()
+	defer r.encodeMu.Unlock()
+	return r.encodeStats
+}
+
+// GetOrEncode returns cached immutable encoded bytes for key, or computes and caches them under bounded limits.
+func (r *RequestContext) GetOrEncode(key EncodeCacheKey, build func() ([]byte, error)) ([]byte, bool, error) {
+	r.encodeMu.Lock()
+	if !r.encodeCacheDis && r.encodeCache != nil {
+		if b, ok := r.encodeCache[key]; ok {
+			r.encodeStats.CacheHits++
+			r.encodeMu.Unlock()
+			return b, true, nil
+		}
+	}
+	disabled := r.encodeCacheDis
+	r.encodeStats.CacheMisses++
+	r.encodeMu.Unlock()
+
+	if build == nil {
+		return nil, false, nil
+	}
+	raw, err := build()
+	if err != nil {
+		return nil, false, err
+	}
+
+	r.encodeMu.Lock()
+	defer r.encodeMu.Unlock()
+	r.encodeStats.MarshalCount++
+	r.encodeStats.EncodedBytes += int64(len(raw))
+	if disabled || r.encodeCacheDis || len(raw) > encodeCacheMaxSingleBytes {
+		return raw, false, nil
+	}
+	if r.encodeCache == nil {
+		r.encodeCache = make(map[EncodeCacheKey][]byte, 4)
+	}
+	if existing, ok := r.encodeCache[key]; ok {
+		r.encodeStats.CacheHits++
+		return existing, true, nil
+	}
+	for (len(r.encodeCache) >= encodeCacheMaxEntries || r.encodeActiveBytes+int64(len(raw)) > encodeCacheMaxTotalBytes) && len(r.encodeOrder) > 0 {
+		oldest := r.encodeOrder[0]
+		r.encodeOrder = r.encodeOrder[1:]
+		if ob, ok := r.encodeCache[oldest]; ok {
+			r.encodeActiveBytes -= int64(len(ob))
+			delete(r.encodeCache, oldest)
+			r.encodeStats.Evictions++
+		}
+	}
+	if int64(len(raw)) <= encodeCacheMaxTotalBytes {
+		r.encodeCache[key] = raw
+		r.encodeOrder = append(r.encodeOrder, key)
+		r.encodeActiveBytes += int64(len(raw))
+		r.encodeStats.ActiveBytes = r.encodeActiveBytes
+	}
+	return raw, false, nil
 }
 
 // TryMutateIdentity rejects any attempt to alter immutable identity fields.
@@ -322,6 +508,14 @@ func (a *AttemptContext) Request() *RequestContext {
 	return a.req
 }
 
+// ModelCatalog returns the immutable pipeline-scoped ModelCatalog entries from the pinned Request snapshot.
+func (a *AttemptContext) ModelCatalog() []core.ModelCatalogEntry {
+	if a == nil || a.req == nil || a.req.snap == nil || a.req.snap.RoutingSnap == nil {
+		return nil
+	}
+	return a.req.snap.RoutingSnap.CatalogByPipeline[a.req.pipelineID]
+}
+
 func (a *AttemptContext) AttemptIndex() int {
 	return a.attemptIndex
 }
@@ -388,6 +582,20 @@ func (a *AttemptContext) nativeRequestInternal() *core.UpstreamRequest {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.nativeReq
+}
+
+// ReadNativeRequest passes the read-only UpstreamRequest under RLock strictly in H11 (zero clone).
+// Callers must NOT retain or mutate the passed pointer or its nested Body/Headers.
+func (a *AttemptContext) ReadNativeRequest(fn func(nr *core.UpstreamRequest)) *core.GatewayError {
+	if a.req.CurrentHook() != core.H11OnUpstreamRequestReady {
+		return core.NewError(core.CodeIllegalAction, core.SourceKernel, "native request is only accessible in H11", false).WithRequestID(a.req.RequestID())
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if fn != nil {
+		fn(a.nativeReq)
+	}
+	return nil
 }
 
 // SetNativeBody updates the native body strictly in H11 and forces content guard re-verification.
@@ -602,4 +810,23 @@ func (s *StreamContext) MaxBufferEvents() int {
 
 func (s *StreamContext) MaxBufferBytes() int {
 	return s.maxBufferBytes
+}
+
+// NewTestRequestContext constructs an isolated RequestContext for unit tests outside kernel.
+func NewTestRequestContext(ctx context.Context, reqID, pipelineID string, id core.Identity, headers http.Header, lr *core.LogicalRequest) *RequestContext {
+	r := newRequestContext(ctx, reqID, "test-snap", pipelineID, id, headers)
+	if lr != nil {
+		r.setLogicalRequestInitial(lr)
+	}
+	return r
+}
+
+// NewTestStreamContext constructs an isolated StreamContext for unit tests outside kernel.
+func NewTestStreamContext(req *RequestContext, status int, headers http.Header) *StreamContext {
+	return newStreamContext(req, status, headers, 0, 0)
+}
+
+// SetCurrentHookForTest sets the active hook stamp during unit tests outside kernel.
+func (r *RequestContext) SetCurrentHookForTest(h core.HookID) {
+	r.setCurrentHook(h)
 }

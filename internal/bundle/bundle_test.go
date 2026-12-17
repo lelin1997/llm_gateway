@@ -402,3 +402,114 @@ func TestPackageDefaultConfigValidatePersistAndClear(t *testing.T) {
 		t.Fatalf("expected cleared, got %v", got.DefaultConfig)
 	}
 }
+
+func TestMultiArchManifestBundledDefaultsAndDeterministicResolveA13_07(t *testing.T) {
+	reg := kernel.NewRegistry()
+	_ = components.RegisterAll(reg)
+	metrics := core.NewInMemoryMetrics()
+	audit := core.NewInMemoryAudit()
+	creds := core.NewInMemoryCredentialStore(nil)
+	tr := transport.NewSafeTransport(creds, transport.Config{})
+	sup, err := worker.NewSupervisor(t.TempDir(), worker.ServiceDeps{Metrics: metrics, Audit: audit, AuxClient: tr})
+	if err != nil {
+		t.Fatalf("NewSupervisor: %v", err)
+	}
+	defer sup.Shutdown()
+
+	store, err := bundle.NewStore(filepath.Join(t.TempDir(), "bundles"), reg, sup)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	hostBin := compileExampleBinary(t, "./examples/components/echo_guard", "-X main.componentVersion=1.2.0")
+	mRaw, _ := os.ReadFile(filepath.Join("..", "..", "examples", "components", "echo_guard", "manifest.yaml"))
+	var baseM bundle.Manifest
+	_ = yaml.Unmarshal(mRaw, &baseM)
+	sRaw, _ := os.ReadFile(filepath.Join("..", "..", "examples", "components", "echo_guard", "config.schema.json"))
+
+	// 1. Conflicting / duplicate platforms MUST be rejected!
+	dupPlat := baseM
+	dupPlat.Platform = ""
+	dupPlat.Entrypoint = ""
+	dupPlat.Platforms = []bundle.PlatformEntry{
+		{OS: runtime.GOOS, Arch: runtime.GOARCH, Entrypoint: "bin/a/echo_guard"},
+		{OS: runtime.GOOS, Arch: runtime.GOARCH, Entrypoint: "bin/b/echo_guard"},
+	}
+	if err := dupPlat.Validate(); err == nil {
+		t.Fatalf("expected duplicate platform rejected")
+	}
+	mixPlat := baseM
+	mixPlat.Platforms = []bundle.PlatformEntry{{OS: "linux", Arch: "amd64", Entrypoint: "bin/linux/echo_guard"}}
+	if err := mixPlat.Validate(); err == nil {
+		t.Fatalf("expected conflicting platform+platforms rejected")
+	}
+
+	// 2. Valid Multi-Arch Fat ZIP with bundled default_config.yaml + checksums.sha256!
+	fatM := baseM
+	fatM.Version = "1.2.0"
+	fatM.Platform = ""
+	fatM.Entrypoint = ""
+	fatM.DefaultConfigFile = "default_config.yaml"
+	hostEP := "bin/" + runtime.GOOS + "-" + runtime.GOARCH + "/echo_guard"
+	otherOS := "linux"
+	if runtime.GOOS == "linux" {
+		otherOS = "darwin"
+	}
+	otherEP := "bin/" + otherOS + "-amd64/echo_guard"
+	fatM.Platforms = []bundle.PlatformEntry{
+		{OS: runtime.GOOS, Arch: runtime.GOARCH, Entrypoint: hostEP},
+		{OS: otherOS, Arch: "amd64", Entrypoint: otherEP},
+	}
+
+	defYAML := "mode: audit\nthreshold: 0.42\nrules:\n  strict_mode: false\n"
+	zipBuf := &bytes.Buffer{}
+	zw := zip.NewWriter(zipBuf)
+	addEntry := func(name string, data []byte, mode os.FileMode) {
+		hdr := &zip.FileHeader{Name: name, Method: zip.Deflate}
+		hdr.SetMode(mode)
+		w, err := zw.CreateHeader(hdr)
+		if err != nil {
+			t.Fatalf("CreateHeader %s: %v", name, err)
+		}
+		_, _ = w.Write(data)
+	}
+	mOut, _ := yaml.Marshal(&fatM)
+	addEntry("manifest.yaml", mOut, 0o444)
+	addEntry("config.schema.json", sRaw, 0o444)
+	addEntry("default_config.yaml", []byte(defYAML), 0o444)
+	addEntry(hostEP, hostBin, 0o555)
+	addEntry(otherEP, []byte("foreign-arch-stub"), 0o555)
+	_ = zw.Close()
+
+	rec, err := store.UploadZIP(zipBuf.Bytes(), "padmin")
+	if err != nil {
+		t.Fatalf("multi-arch UploadZIP failed: %v", err)
+	}
+	if len(rec.PlatformDigests) != 2 || rec.BundledDefaultConfig["mode"] != "audit" {
+		t.Fatalf("expected 2 platform digests & bundled default mode=audit, got digests=%v def=%v", rec.PlatformDigests, rec.BundledDefaultConfig)
+	}
+	if _, err := store.Approve(rec.ID, rec.Version, "padmin"); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	instRec, err := store.Install(context.Background(), rec.ID, rec.Version, "padmin")
+	if err != nil {
+		t.Fatalf("Install multi-arch package on host %s/%s failed: %v", runtime.GOOS, runtime.GOARCH, err)
+	}
+	if !strings.HasSuffix(instRec.EntrypointPath, filepath.FromSlash(hostEP)) {
+		t.Fatalf("expected host entrypoint %s, got %s", hostEP, instRec.EntrypointPath)
+	}
+
+	// 3. Deterministic config merge: explicit > bundledDefault > schema defaults
+	var js map[string]any
+	_ = json.Unmarshal(sRaw, &js)
+	eff, err := bundle.ResolveEffectiveConfig(js, rec.BundledDefaultConfig, map[string]any{
+		"threshold": 0.91,
+		"rules":     map[string]any{"strict_mode": true},
+	})
+	if err != nil {
+		t.Fatalf("ResolveEffectiveConfig: %v", err)
+	}
+	if eff["mode"] != "audit" || eff["threshold"] != 0.91 || eff["tag_header"] != "X-Echo-Guard" {
+		t.Fatalf("unexpected deterministic resolved config: %v", eff)
+	}
+}
