@@ -1779,6 +1779,21 @@
       }
 
       const actionCell = el("div", "row-actions");
+      const detailBtn = el("button", "btn btn-primary btn-sm", "详情 / 监控");
+      detailBtn.type = "button";
+      detailBtn.addEventListener("click", function () {
+        openComponentDetailDrawer({
+          component_id: inst.type,
+          instance_id: inst.id,
+          pipeline_id: state.selectedPipelineId,
+          version: inst.version || (desc && desc.version) || "",
+          inst: inst,
+          desc: desc,
+          initialTab: "dashboard"
+        });
+      });
+      actionCell.appendChild(detailBtn);
+
       if (isPlatformAdmin()) {
         const editBtn = el("button", "btn btn-secondary btn-sm", "编辑配置");
         editBtn.type = "button";
@@ -1815,8 +1830,6 @@
         actionCell.appendChild(editBtn);
         actionCell.appendChild(toggleBtn);
         actionCell.appendChild(delBtn);
-      } else {
-        actionCell.appendChild(el("span", "muted text-sm", "只读"));
       }
 
       return [
@@ -1942,6 +1955,19 @@
       });
 
       const act = el("div", "row-actions");
+      const inspectBtn = el("button", "btn btn-secondary btn-sm", "详情 / 监控");
+      inspectBtn.type = "button";
+      inspectBtn.addEventListener("click", function () {
+        openComponentDetailDrawer({
+          component_id: pkg.id,
+          version: pkg.version,
+          pkg: pkg,
+          desc: getDescriptorMap()[pkg.id] || null,
+          initialTab: "dashboard"
+        });
+      });
+      act.appendChild(inspectBtn);
+
       if (isPlatformAdmin()) {
         if (pkg.status === "uploaded") {
           const appBtn = el("button", "btn btn-secondary btn-sm", "批准");
@@ -2002,7 +2028,7 @@
         });
         act.appendChild(delBtn);
       } else {
-        act.appendChild(el("span", "muted text-sm", "只读"));
+        // tenant_admin still gets the 详情/监控 button appended above
       }
 
       return [
@@ -2033,6 +2059,16 @@
     panel.appendChild(header);
 
     const rows = (state.workers || []).map(function (w) {
+      const wAct = el("button", "btn btn-secondary btn-sm", "日志 / 监控");
+      wAct.type = "button";
+      wAct.addEventListener("click", function () {
+        openComponentDetailDrawer({
+          component_id: w.component_id,
+          version: w.version,
+          desc: getDescriptorMap()[w.component_id] || null,
+          initialTab: "logs"
+        });
+      });
       return [
         el("span", "mono", w.component_id + "@" + w.version),
         el("span", "mono num", String(w.pid || 0)),
@@ -2040,16 +2076,654 @@
         el("span", "num", String(w.active_instances || 0)),
         el("span", "num", String(w.restarts || 0)),
         el("span", "mono text-sm", w.digest ? w.digest.slice(0, 12) + "..." : "-"),
-        el("span", "text-sm muted", w.last_error || "-")
+        el("span", "text-sm muted", w.last_error || "-"),
+        wAct
       ];
     });
 
     panel.appendChild(buildTable(
-      ["Worker 组件 @ 版本", "OS PID", "健康状态", "活跃实例数", "重启次数", "二进制摘要", "最近异常"],
+      ["Worker 组件 @ 版本", "OS PID", "健康状态", "活跃实例数", "重启次数", "二进制摘要", "最近异常", "操作"],
       rows,
       { emptyText: "当前活跃 Pipeline 未挂载任何独立 Worker 组件。" }
     ));
     container.appendChild(panel);
+  }
+
+  // ===== v1.4 / v1.5 统一组件详情抽屉 (严格 3 Tab: 配置 / 组件日志 / 运营统计，零组件专用前端代码) =====
+  function buildQueryString(params) {
+    const usp = new URLSearchParams();
+    Object.keys(params || {}).forEach(function (k) {
+      const v = params[k];
+      if (v !== undefined && v !== null && String(v).trim() !== "") {
+        usp.set(k, String(v).trim());
+      }
+    });
+    const qs = usp.toString();
+    return qs ? ("?" + qs) : "";
+  }
+
+  function isSecretKeyName(key, schemaProps) {
+    const low = String(key || "").toLowerCase();
+    if (low.includes("secret") || low.includes("password") || low.includes("api_key") || low.includes("token")) {
+      return true;
+    }
+    if (schemaProps && schemaProps[key] && schemaProps[key]["x-secret-ref"]) {
+      return true;
+    }
+    return false;
+  }
+
+  function renderSvgTimeseries(series, unit) {
+    const W = 560;
+    const H = 120;
+    const PAD = 16;
+    const svgNS = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+    svg.setAttribute("class", "obs-svg-chart");
+
+    for (let g = 0; g < 3; g++) {
+      const gy = PAD + ((H - PAD * 2) * g) / 2;
+      const line = document.createElementNS(svgNS, "line");
+      line.setAttribute("x1", String(PAD));
+      line.setAttribute("x2", String(W - PAD));
+      line.setAttribute("y1", String(gy));
+      line.setAttribute("y2", String(gy));
+      line.setAttribute("class", "obs-svg-grid");
+      svg.appendChild(line);
+    }
+
+    const vals = series.map(function (pt) { return Number(pt.value || 0); });
+    let minV = Math.min.apply(null, vals);
+    let maxV = Math.max.apply(null, vals);
+    if (minV === maxV) {
+      minV = minV > 0 ? 0 : minV - 1;
+      maxV = maxV + 1;
+    }
+    const span = maxV - minV || 1;
+    const pts = series.map(function (pt, idx) {
+      const x = series.length === 1 ? W / 2 : (PAD + ((W - PAD * 2) * idx) / (series.length - 1));
+      const norm = (Number(pt.value || 0) - minV) / span;
+      const y = H - PAD - norm * (H - PAD * 2);
+      return x.toFixed(1) + "," + y.toFixed(1);
+    });
+
+    if (pts.length === 1) {
+      const c = document.createElementNS(svgNS, "circle");
+      const xy = pts[0].split(",");
+      c.setAttribute("cx", xy[0]);
+      c.setAttribute("cy", xy[1]);
+      c.setAttribute("r", "4");
+      c.setAttribute("fill", "currentColor");
+      svg.appendChild(c);
+    } else {
+      const poly = document.createElementNS(svgNS, "polyline");
+      poly.setAttribute("points", pts.join(" "));
+      poly.setAttribute("class", "obs-svg-line");
+      svg.appendChild(poly);
+    }
+
+    const wrap = el("div");
+    wrap.appendChild(svg);
+    const lastPt = series[series.length - 1];
+    const meta = el("div", "obs-card-meta");
+    meta.appendChild(el("span", "", "最新: " + Number(lastPt.value || 0).toFixed(2) + (unit ? " " + unit : "")));
+    meta.appendChild(el("span", "", "最小/最大: " + minV.toFixed(2) + " / " + maxV.toFixed(2)));
+    meta.appendChild(el("span", "", "点数: " + series.length));
+    wrap.appendChild(meta);
+    return wrap;
+  }
+
+  function renderResolvedWidgetCard(w) {
+    const isWide = w.type === "table" || w.type === "timeseries" || w.type === "steps";
+    const card = el("div", "obs-card" + (isWide ? " obs-card-wide" : ""));
+
+    const head = el("div", "obs-card-head");
+    const tBox = el("div");
+    tBox.appendChild(el("div", "obs-card-title", w.title || w.id));
+    if (w.description) {
+      tBox.appendChild(el("div", "text-sm muted", w.description));
+    }
+    head.appendChild(tBox);
+
+    const badges = el("div", "row-actions");
+    const srcMap = { config: "配置", metric: "指标", state: "状态" };
+    badges.appendChild(el("span", "hook-chip", srcMap[w.source_kind] || w.source_kind || "-"));
+    if (w.status === "no_data") {
+      badges.appendChild(buildStatusTag("暂无数据", "neutral"));
+    } else if (w.status === "unknown") {
+      badges.appendChild(buildStatusTag("未知", "warn"));
+    } else if (w.status === "unavailable") {
+      badges.appendChild(buildStatusTag("不可用", "danger"));
+    } else if (w.status === "unsupported") {
+      badges.appendChild(buildStatusTag("不支持", "danger"));
+    }
+    head.appendChild(badges);
+    card.appendChild(head);
+
+    if (w.status !== "ok") {
+      card.appendChild(el("div", "obs-empty-note", w.status_note || (w.status === "no_data" ? "暂无采样或上报数据" : "状态未知或当前不可用")));
+      return card;
+    }
+
+    if (w.type === "number") {
+      const valRow = el("div", "obs-card-num");
+      const valTxt = typeof w.value === "number" ? (Number.isInteger(w.value) ? String(w.value) : w.value.toFixed(2)) : String(w.value === undefined ? "-" : w.value);
+      valRow.appendChild(document.createTextNode(valTxt));
+      if (w.unit) {
+        valRow.appendChild(el("span", "obs-card-unit", w.unit));
+      }
+      card.appendChild(valRow);
+    } else if (w.type === "timeseries") {
+      const series = w.series || [];
+      if (series.length === 0) {
+        card.appendChild(el("div", "obs-empty-note", "当前时间窗口暂无时序数据点"));
+      } else {
+        card.appendChild(renderSvgTimeseries(series, w.unit));
+      }
+    } else if (w.type === "distribution") {
+      const slices = w.distribution || [];
+      if (slices.length === 0) {
+        card.appendChild(el("div", "obs-empty-note", "暂无维度分布数据"));
+      } else {
+        const list = el("div", "obs-dist-list");
+        const total = slices.reduce(function (acc, s) { return acc + Number(s.value || 0); }, 0);
+        slices.forEach(function (s) {
+          const row = el("div", "obs-dist-row");
+          const labels = el("div", "obs-dist-labels");
+          labels.appendChild(el("span", "mono", s.label || "default"));
+          const val = Number(s.value || 0);
+          const pct = Number(s.percent || 0);
+          labels.appendChild(el("span", "num", val.toFixed(Number.isInteger(val) ? 0 : 2) + (w.unit ? " " + w.unit : "") + " / " + total.toFixed(Number.isInteger(total) ? 0 : 2) + " (" + pct.toFixed(1) + "%)"));
+          row.appendChild(labels);
+          const bar = document.createElement("progress");
+          bar.className = "obs-progress-bar";
+          bar.max = 100;
+          bar.value = Math.max(0, Math.min(100, pct));
+          row.appendChild(bar);
+          list.appendChild(row);
+        });
+        card.appendChild(list);
+      }
+    } else if (w.type === "progress") {
+      const p = w.progress || {};
+      const progTop = el("div", "obs-dist-labels");
+      const curTxt = p.current !== undefined && p.current !== null ? String(p.current) : "-";
+      const totTxt = p.total !== undefined && p.total !== null ? String(p.total) : "-";
+      const unitTxt = p.unit || w.unit || "";
+      progTop.appendChild(el("span", "mono num", curTxt + " / " + totTxt + (unitTxt ? " " + unitTxt : "")));
+      const pctRight = el("span", "row-actions");
+      if (p.percent !== undefined && p.percent !== null) {
+        pctRight.appendChild(el("span", "num", p.percent.toFixed(1) + "%"));
+      } else {
+        pctRight.appendChild(el("span", "muted", "百分比未知"));
+      }
+      if (p.out_of_range) {
+        pctRight.appendChild(buildStatusTag("越界 / 分母异常", "warn"));
+      }
+      progTop.appendChild(pctRight);
+      card.appendChild(progTop);
+
+      const pBar = document.createElement("progress");
+      pBar.className = "obs-progress-bar";
+      pBar.max = 100;
+      pBar.value = p.percent !== undefined && p.percent !== null ? Math.max(0, Math.min(100, p.percent)) : 0;
+      card.appendChild(pBar);
+    } else if (w.type === "status") {
+      const sb = w.state_badge || { raw_status: String(w.value || "unknown"), label: String(w.value || "未知"), tone: "neutral" };
+      const row = el("div", "row-actions");
+      row.appendChild(buildStatusTag(sb.label || sb.raw_status, sb.tone || "neutral"));
+      if (sb.raw_status && sb.label !== sb.raw_status) {
+        row.appendChild(el("span", "mono text-sm muted", "(" + sb.raw_status + ")"));
+      }
+      card.appendChild(row);
+    } else if (w.type === "steps") {
+      const steps = w.steps || [];
+      if (steps.length === 0) {
+        card.appendChild(el("div", "obs-empty-note", "暂无阶段步骤数据"));
+      } else {
+        const list = el("div", "obs-steps");
+        const symMap = { succeeded: "✓", running: "●", failed: "✕", skipped: "−", pending: "○" };
+        const toneMap = { succeeded: "ok", running: "warn", failed: "danger", skipped: "neutral", pending: "neutral" };
+        steps.forEach(function (st, idx) {
+          const stKey = String(st.status || "pending").toLowerCase();
+          const item = el("div", "obs-step obs-step-" + (symMap[stKey] ? stKey : "pending"));
+          item.appendChild(el("span", "", (symMap[stKey] || "○") + " " + (idx + 1) + ". " + (st.label || st.id)));
+          item.appendChild(buildStatusTag(stKey, toneMap[stKey] || "neutral"));
+          list.appendChild(item);
+        });
+        card.appendChild(list);
+      }
+    } else if (w.type === "table") {
+      if (w.histogram) {
+        const h = w.histogram;
+        const sumMeta = el("div", "obs-card-meta");
+        const avgVal = h.count > 0 ? (Number(h.sum || 0) / h.count) : 0;
+        sumMeta.appendChild(el("span", "num", "样本数: " + h.count));
+        sumMeta.appendChild(el("span", "num", "均值: " + avgVal.toFixed(3) + (w.unit ? " " + w.unit : "")));
+        sumMeta.appendChild(el("span", "num", "P50≈" + Number(h.approx_p50 || 0).toFixed(2)));
+        sumMeta.appendChild(el("span", "num", "P95≈" + Number(h.approx_p95 || 0).toFixed(2)));
+        sumMeta.appendChild(el("span", "num", "P99≈" + Number(h.approx_p99 || 0).toFixed(2)));
+        card.appendChild(sumMeta);
+        const bounds = h.bounds || [];
+        const counts = h.counts || [];
+        const bRows = counts.map(function (cnt, idx) {
+          const leLabel = idx < bounds.length ? ("<= " + String(bounds[idx]) + (w.unit ? " " + w.unit : "")) : "+Inf";
+          return [
+            el("span", "mono num", leLabel),
+            el("span", "num", String(cnt || 0))
+          ];
+        });
+        card.appendChild(buildTable(["分桶上界 (le)", "分桶样本数"], bRows));
+      } else if (w.per_replica && w.per_replica.length > 0) {
+        const rRows = w.per_replica.map(function (r) {
+          return [
+            el("span", "mono", r.replica_id || "-"),
+            el("span", "num", String(r.value)),
+            el("span", "num text-sm", formatTime(r.bucket_start))
+          ];
+        });
+        card.appendChild(buildTable(["Replica ID", "最新值", "采样时间"], rRows));
+      } else if (Array.isArray(w.value)) {
+        const tRows = w.value.map(function (item) {
+          if (item && typeof item === "object") {
+            return [el("span", "mono text-sm", JSON.stringify(item))];
+          }
+          return [el("span", "mono text-sm", String(item))];
+        });
+        card.appendChild(buildTable(["明细项"], tRows));
+      } else if (w.value && typeof w.value === "object") {
+        const oRows = Object.keys(w.value).map(function (k) {
+          return [el("span", "mono", k), el("span", "mono text-sm", typeof w.value[k] === "object" ? JSON.stringify(w.value[k]) : String(w.value[k]))];
+        });
+        card.appendChild(buildTable(["字段", "当前值"], oRows));
+      } else {
+        card.appendChild(el("div", "mono text-sm", String(w.value !== undefined ? w.value : "-")));
+      }
+    }
+
+    const metaRow = el("div", "obs-card-meta");
+    if (w.meta) {
+      if (w.meta.revision !== undefined) metaRow.appendChild(el("span", "", "Revision: #" + w.meta.revision));
+      if (w.meta.release_id) metaRow.appendChild(el("span", "", "Release: " + w.meta.release_id));
+      if (w.meta.updated_by_replica) metaRow.appendChild(el("span", "", "Replica: " + w.meta.updated_by_replica));
+      if (w.meta.updated_at) metaRow.appendChild(el("span", "", "更新: " + formatTime(w.meta.updated_at)));
+      if (w.meta.config_version) metaRow.appendChild(el("span", "", "Config: " + w.meta.config_version));
+      if (w.meta.replica_count !== undefined) metaRow.appendChild(el("span", "", "副本数: " + w.meta.replica_count));
+      if (w.meta.aggregation) metaRow.appendChild(el("span", "", "聚合: " + w.meta.aggregation));
+    }
+    if (metaRow.childNodes.length > 0) {
+      card.appendChild(metaRow);
+    }
+    return card;
+  }
+
+  function openComponentDetailDrawer(opts) {
+    let activeTab = opts.initialTab || "dashboard";
+    let selectedVersion = opts.version || "";
+    let dashSince = "1h";
+    let logFilters = {
+      level: "",
+      source: "",
+      trace_id: opts.traceFilter || "",
+      include_candidate: false
+    };
+
+    openDrawer({
+      title: "组件详情 · " + (opts.component_id || "-"),
+      subtitle: (opts.instance_id ? ("实例: " + opts.instance_id + " · ") : "") +
+        (opts.pipeline_id ? ("Pipeline: " + opts.pipeline_id + " · ") : "") +
+        ("版本: " + (selectedVersion || "active")),
+      renderBody: function (body) {
+        const tabsSlot = el("div");
+        const tabBody = el("div");
+        body.appendChild(tabsSlot);
+        body.appendChild(tabBody);
+
+        function renderHeaderTabs() {
+          clearEl(tabsSlot);
+          tabsSlot.appendChild(buildSegmented([
+            { id: "config", label: "配置" },
+            { id: "logs", label: "组件日志" },
+            { id: "dashboard", label: "运营统计" }
+          ], activeTab, function (next) {
+            activeTab = next;
+            renderHeaderTabs();
+            renderActiveTabBody();
+          }));
+        }
+
+        async function renderConfigTab() {
+          clearEl(tabBody);
+          const desc = opts.desc || getDescriptorMap()[opts.component_id];
+          const inst = opts.inst;
+          const pkg = opts.pkg;
+
+          const metaPanel = el("div", "panel");
+          metaPanel.appendChild(el("div", "panel-title", "组件与运行契约摘要"));
+          const kv = el("div", "kv-grid");
+          [
+            ["组件 ID", opts.component_id || "-"],
+            ["实例 ID", opts.instance_id || "(包级视角)"],
+            ["当前版本", selectedVersion || (desc && desc.version) || "-"],
+            ["包摘要", (pkg && pkg.package_digest) || (desc && desc.digest) || "-"],
+            ["挂载 Hook", ((desc && desc.mounted_hooks) || (pkg && pkg.manifest && pkg.manifest.hooks) || []).join(", ") || "-"]
+          ].forEach(function (pair) {
+            kv.appendChild(el("div", "text-sm muted", pair[0]));
+            kv.appendChild(el("div", "mono text-sm", pair[1]));
+          });
+          metaPanel.appendChild(kv);
+
+          if (inst && isPlatformAdmin() && desc) {
+            const act = el("div", "row-actions");
+            const editBtn = el("button", "btn btn-primary btn-sm", "编辑实例 Schema 配置");
+            editBtn.type = "button";
+            editBtn.addEventListener("click", function () {
+              openComponentDrawer("edit", opts.pipeline_id || state.selectedPipelineId, desc, inst);
+            });
+            act.appendChild(editBtn);
+            metaPanel.appendChild(act);
+          } else if (pkg && isPlatformAdmin() && pkg.status !== "uploaded") {
+            const act = el("div", "row-actions");
+            const defBtn = el("button", "btn btn-secondary btn-sm", "编辑默认配置模板");
+            defBtn.type = "button";
+            defBtn.addEventListener("click", function () { openPackageDefaultConfigDrawer(pkg); });
+            act.appendChild(defBtn);
+            metaPanel.appendChild(act);
+          }
+          tabBody.appendChild(metaPanel);
+
+          const cfgObj = (inst && inst.config) || (pkg && pkg.default_config) || {};
+          const schemaProps = (desc && desc.json_schema && desc.json_schema.properties) || {};
+          const cfgKeys = Object.keys(cfgObj);
+          const cfgPanel = el("div", "panel");
+          cfgPanel.appendChild(el("div", "panel-title", inst ? "当前生效配置 (只读脱敏视图)" : "组件包默认配置"));
+          if (cfgKeys.length === 0) {
+            cfgPanel.appendChild(el("div", "obs-empty-note", "暂无配置字段值"));
+          } else {
+            const cRows = cfgKeys.map(function (k) {
+              const hiddenSecret = isSecretKeyName(k, schemaProps);
+              const valStr = hiddenSecret ? "*** (敏感凭证已脱敏)" : (typeof cfgObj[k] === "object" ? JSON.stringify(cfgObj[k]) : String(cfgObj[k]));
+              return [el("span", "mono", k), el("span", "mono text-sm", valStr)];
+            });
+            cfgPanel.appendChild(buildTable(["配置键", "配置值"], cRows));
+          }
+          tabBody.appendChild(cfgPanel);
+        }
+
+        async function renderLogsTab() {
+          clearEl(tabBody);
+          const filterBar = el("div", "obs-filter-bar");
+
+          const srcSel = el("select", "select-inline");
+          [
+            { v: "", l: "全部来源" },
+            { v: "component", l: "组件业务日志 (component)" },
+            { v: "worker_stdio", l: "Worker Stdio (stdio)" },
+            { v: "worker_lifecycle", l: "Worker 生命周期" }
+          ].forEach(function (it) {
+            const o = el("option", "", it.l);
+            o.value = it.v;
+            srcSel.appendChild(o);
+          });
+          srcSel.value = logFilters.source;
+
+          const lvlSel = el("select", "select-inline");
+          [
+            { v: "", l: "全部级别" },
+            { v: "debug", l: "debug" },
+            { v: "info", l: "info" },
+            { v: "warn", l: "warn" },
+            { v: "error", l: "error" }
+          ].forEach(function (it) {
+            const o = el("option", "", it.l);
+            o.value = it.v;
+            lvlSel.appendChild(o);
+          });
+          lvlSel.value = logFilters.level;
+
+          const traceIn = el("input", "search-input");
+          traceIn.type = "text";
+          traceIn.placeholder = "按 Trace ID / Request ID 过滤";
+          traceIn.value = logFilters.trace_id;
+
+          filterBar.appendChild(srcSel);
+          filterBar.appendChild(lvlSel);
+          filterBar.appendChild(traceIn);
+
+          let candChk = null;
+          if (isPlatformAdmin()) {
+            const candLbl = el("label", "checkbox-row");
+            candChk = el("input");
+            candChk.type = "checkbox";
+            candChk.checked = logFilters.include_candidate;
+            candLbl.appendChild(candChk);
+            candLbl.appendChild(el("span", "text-sm", "含 Candidate 预热日志"));
+            filterBar.appendChild(candLbl);
+          }
+
+          const queryBtn = el("button", "btn btn-primary btn-sm", "刷新日志 (只读)");
+          queryBtn.type = "button";
+          filterBar.appendChild(queryBtn);
+          tabBody.appendChild(filterBar);
+
+          const logsSlot = el("div");
+          const spansSlot = el("div");
+          tabBody.appendChild(logsSlot);
+          tabBody.appendChild(spansSlot);
+
+          async function loadSpansForLog(lg) {
+            clearEl(spansSlot);
+            if (!lg.trace_id && !lg.invocation_id && !lg.request_id) {
+              spansSlot.appendChild(el("div", "obs-span-box", "此日志无请求级 trace_id / invocation_id（非请求级 Stdio 或生命周期事件），无内部 Span。"));
+              return;
+            }
+            const box = el("div", "obs-span-box");
+            box.appendChild(el("div", "panel-title", "关联组件内部 Trace Span（Trace ID: " + (lg.trace_id || lg.request_id || "-") + "）"));
+            const qs = buildQueryString({
+              component_id: lg.component_id || opts.component_id,
+              trace_id: lg.trace_id,
+              request_id: lg.request_id,
+              invocation_id: lg.invocation_id
+            });
+            try {
+              const res = await apiFetch("/api/v1/components/traces" + qs);
+              const spans = res.spans || [];
+              if (spans.length === 0) {
+                box.appendChild(el("div", "obs-empty-note", "未采集 / 无关联内部 Span（组件未开启 Trace 或未采样）。"));
+              } else {
+                const sRows = spans.map(function (sp) {
+                  return [
+                    el("span", "mono text-sm", sp.span_id),
+                    el("span", "mono text-sm", sp.parent_span_id || "-"),
+                    el("span", "mono", sp.name),
+                    el("span", "num", String((sp.duration_micros || 0) + " us")),
+                    buildStatusTag(sp.status || "ok", sp.status === "error" ? "danger" : "ok"),
+                    el("span", "mono text-sm", sp.attrs ? JSON.stringify(sp.attrs) : "-")
+                  ];
+                });
+                box.appendChild(buildTable(["Span ID", "Parent Span", "Span 名称", "内部耗时", "状态", "属性"], sRows));
+              }
+            } catch (err) {
+              box.appendChild(el("div", "alert alert-danger", "加载 Span 失败: " + (err.message || String(err))));
+            }
+            spansSlot.appendChild(box);
+          }
+
+          async function fetchAndRenderLogs() {
+            logFilters.source = srcSel.value;
+            logFilters.level = lvlSel.value;
+            logFilters.trace_id = traceIn.value;
+            logFilters.include_candidate = Boolean(candChk && candChk.checked);
+            clearEl(logsSlot);
+            logsSlot.appendChild(el("div", "obs-empty-note", "加载组件日志中..."));
+            const qs = buildQueryString({
+              component_id: opts.component_id,
+              instance_id: opts.instance_id,
+              version: selectedVersion,
+              source: logFilters.source,
+              level: logFilters.level,
+              trace_id: logFilters.trace_id,
+              include_candidate: logFilters.include_candidate ? "true" : "",
+              since: "24h",
+              limit: 80
+            });
+            try {
+              const res = await apiFetch("/api/v1/components/logs" + qs);
+              clearEl(logsSlot);
+              const logs = res.logs || [];
+              const srcTone = { component: "ok", worker_stdio: "warn", worker_lifecycle: "neutral" };
+              const lvlTone = { error: "danger", warn: "warn", info: "ok", debug: "neutral" };
+              const rows = logs.map(function (lg) {
+                const spanBtn = el("button", "btn btn-secondary btn-sm", "内部 Span");
+                spanBtn.type = "button";
+                spanBtn.addEventListener("click", function (ev) {
+                  ev.stopPropagation();
+                  loadSpansForLog(lg);
+                });
+                const srcWrap = el("div", "row-actions");
+                srcWrap.appendChild(buildStatusTag(lg.source || "component", srcTone[lg.source] || "neutral"));
+                if (lg.candidate) {
+                  srcWrap.appendChild(buildStatusTag("Candidate", "warn"));
+                }
+                const msgBox = el("div");
+                msgBox.appendChild(el("div", "text-sm", lg.message || ""));
+                if (lg.attrs && Object.keys(lg.attrs).length > 0) {
+                  msgBox.appendChild(el("div", "mono text-sm muted", JSON.stringify(lg.attrs)));
+                }
+                return [
+                  el("span", "num text-sm", formatTime(lg.timestamp)),
+                  srcWrap,
+                  buildStatusTag(lg.level || "info", lvlTone[lg.level] || "neutral"),
+                  el("span", "mono text-sm", (lg.component_version || "-") + " · " + (lg.replica_id || "-") + " (gen " + (lg.worker_generation || 0) + ")"),
+                  el("span", "mono text-sm", lg.trace_id || lg.request_id || "-"),
+                  msgBox,
+                  spanBtn
+                ];
+              });
+              logsSlot.appendChild(buildTable(
+                ["时间", "来源", "级别", "版本 / 副本 / 代次", "Trace ID", "日志内容与属性", "链路"],
+                rows,
+                { emptyText: "当前过滤条件下暂无组件日志记录。" }
+              ));
+            } catch (err) {
+              clearEl(logsSlot);
+              logsSlot.appendChild(el("div", "alert alert-danger", "加载组件日志失败: " + (err.message || String(err))));
+            }
+          }
+
+          queryBtn.addEventListener("click", fetchAndRenderLogs);
+          await fetchAndRenderLogs();
+        }
+
+        async function renderDashboardTab() {
+          clearEl(tabBody);
+          const bar = el("div", "obs-filter-bar");
+
+          const verSel = el("select", "select-inline");
+          const optActive = el("option", "", "版本: " + (selectedVersion || "默认当前"));
+          optActive.value = selectedVersion;
+          verSel.appendChild(optActive);
+
+          const sinceSel = el("select", "select-inline");
+          ["15m", "1h", "6h", "24h"].forEach(function (w) {
+            const o = el("option", "", "时间窗: 最近 " + w);
+            o.value = w;
+            sinceSel.appendChild(o);
+          });
+          sinceSel.value = dashSince;
+
+          const refreshBtn = el("button", "btn btn-primary btn-sm", "刷新统计 (只读)");
+          refreshBtn.type = "button";
+
+          bar.appendChild(verSel);
+          bar.appendChild(sinceSel);
+          bar.appendChild(refreshBtn);
+          bar.appendChild(el("span", "text-sm muted", "通用自描述渲染 · 只读查询不写配置、不触发 Reload"));
+          tabBody.appendChild(bar);
+
+          const diagSlot = el("div");
+          const gridSlot = el("div");
+          tabBody.appendChild(diagSlot);
+          tabBody.appendChild(gridSlot);
+
+          async function loadDashboard() {
+            selectedVersion = verSel.value;
+            dashSince = sinceSel.value;
+            clearEl(gridSlot);
+            gridSlot.appendChild(el("div", "obs-empty-note", "加载组件运营统计与状态视图中..."));
+            const qs = buildQueryString({
+              component_id: opts.component_id,
+              pipeline_id: opts.pipeline_id,
+              instance_id: opts.instance_id,
+              version: selectedVersion,
+              since: dashSince
+            });
+            try {
+              const res = await apiFetch("/api/v1/components/dashboard" + qs);
+              // Populate version switcher from persisted descriptors
+              const versions = res.versions || [];
+              if (versions.length > 0) {
+                clearEl(verSel);
+                versions.forEach(function (d) {
+                  const o = el("option", "", "版本: " + d.version);
+                  o.value = d.version;
+                  verSel.appendChild(o);
+                });
+                if (res.version && versions.some(function (d) { return d.version === res.version; })) {
+                  verSel.value = res.version;
+                }
+              }
+
+              clearEl(diagSlot);
+              if (res.diagnostics) {
+                const dg = res.diagnostics;
+                const b = el("div", "obs-diag-banner");
+                b.appendChild(el("span", "", "存储后端: " + (dg.storage_mode || "-")));
+                b.appendChild(el("span", "num", "已刷盘批次: " + (dg.batches_flushed || 0)));
+                b.appendChild(el("span", "num", "丢失(日志/Span/指标): " + (dg.dropped_logs || 0) + "/" + (dg.dropped_spans || 0) + "/" + (dg.dropped_metrics || 0)));
+                b.appendChild(el("span", "num", "过期拒收: " + (dg.late_rejected || 0)));
+                b.appendChild(el("span", "num", "刷盘错误: " + (dg.flush_errors || 0)));
+                diagSlot.appendChild(b);
+              }
+
+              clearEl(gridSlot);
+              const widgets = res.widgets || [];
+              if (widgets.length === 0) {
+                gridSlot.appendChild(el("div", "obs-empty-note", "当前组件包版本未声明 observability.metrics 或 dashboard 视图（仍可查看配置、审计与 Worker 日志）。"));
+                return;
+              }
+              const grid = el("div", "obs-grid");
+              widgets.forEach(function (w) {
+                grid.appendChild(renderResolvedWidgetCard(w));
+              });
+              gridSlot.appendChild(grid);
+            } catch (err) {
+              clearEl(gridSlot);
+              gridSlot.appendChild(el("div", "alert alert-danger", "加载组件 Dashboard 失败: " + (err.message || String(err))));
+            }
+          }
+
+          refreshBtn.addEventListener("click", loadDashboard);
+          verSel.addEventListener("change", loadDashboard);
+          sinceSel.addEventListener("change", loadDashboard);
+          await loadDashboard();
+        }
+
+        function renderActiveTabBody() {
+          if (activeTab === "config") {
+            renderConfigTab();
+          } else if (activeTab === "logs") {
+            renderLogsTab();
+          } else {
+            renderDashboardTab();
+          }
+        }
+
+        renderHeaderTabs();
+        renderActiveTabBody();
+      }
+    });
   }
 
   function openUploadPackageDrawer() {
@@ -5491,17 +6165,19 @@
     });
   }
 
-  // ===== 7. 请求追踪 (搜索 + 点击关联 Request ID 完整时间线抽屉) =====
+  // ===== 7. 请求追踪 (v1.4 网关层 Trace 边界与授权下钻组件日志/Span) =====
   let tracesSearchQuery = "";
   let tracesOnlyError = false;
 
   async function renderTraces() {
-    const [auditRes, attemptRes] = await Promise.all([
+    const [auditRes, attemptRes, traceRes] = await Promise.all([
       apiFetch("/api/v1/audit"),
-      apiFetch("/api/v1/usage/attempts")
+      apiFetch("/api/v1/usage/attempts"),
+      apiFetch("/api/v1/traces?since=24h&limit=100").catch(function () { return { traces: [] }; })
     ]);
     state.auditEvents = auditRes.events || [];
     state.attempts = attemptRes.attempts || [];
+    state.gatewayTraces = traceRes.traces || [];
 
     const content = $("page-content");
     clearEl(content);
@@ -5512,7 +6188,7 @@
 
     const searchInput = el("input", "search-input");
     searchInput.type = "text";
-    searchInput.placeholder = "按 Request ID、模型、渠道或错误码检索";
+    searchInput.placeholder = "按 Trace ID、Request ID、模型、渠道或错误码检索";
     searchInput.value = tracesSearchQuery;
     searchInput.addEventListener("input", function () {
       tracesSearchQuery = searchInput.value;
@@ -5533,16 +6209,50 @@
     grp.appendChild(searchInput);
     grp.appendChild(errLbl);
     toolbar.appendChild(grp);
-    toolbar.appendChild(el("span", "text-sm muted", "点击任意事件可聚合查看该 Request ID 的全链路轨迹"));
+    toolbar.appendChild(el("span", "text-sm muted", "网关层 Trace 仅展示请求边界与 Hook 摘要；点击行可按需下钻组件内部日志与 Span"));
     filterPanel.appendChild(toolbar);
     content.appendChild(filterPanel);
 
+    const gwTracePanel = el("div", "panel");
     const tablePanel = el("div", "panel");
+    content.appendChild(gwTracePanel);
     content.appendChild(tablePanel);
 
     function updateTracesTable() {
+      clearEl(gwTracePanel);
       clearEl(tablePanel);
       const q = tracesSearchQuery.trim().toLowerCase();
+
+      gwTracePanel.appendChild(el("div", "panel-title", "网关层请求轨迹 (Gateway Traces · 入口与 Hook 边界)"));
+      const filteredTraces = (state.gatewayTraces || []).filter(function (tr) {
+        const isErr = Boolean(tr.error_code || (tr.outcome && tr.outcome !== "ok" && tr.outcome !== "succeeded"));
+        if (tracesOnlyError && !isErr) return false;
+        if (!q) return true;
+        return [tr.trace_id, tr.request_id, tr.pipeline_id, tr.model, tr.channel, tr.error_code, tr.tenant_id]
+          .some(function (v) { return String(v || "").toLowerCase().includes(q); });
+      });
+      const trRows = filteredTraces.map(function (tr) {
+        const isErr = Boolean(tr.error_code || (tr.outcome && tr.outcome !== "ok" && tr.outcome !== "succeeded"));
+        return {
+          onClick: function () { openTraceTimelineDrawer(tr.request_id, tr); },
+          cells: [
+            el("span", "num text-sm", formatTime(tr.created_at)),
+            el("span", "mono text-sm", tr.trace_id || tr.request_id || "-"),
+            el("span", "mono text-sm", (tr.pipeline_id || "-") + " @ " + (tr.snapshot_version || "-")),
+            el("span", "mono text-sm", (tr.model || "-") + " / " + (tr.channel || "-")),
+            buildStatusTag(tr.error_code || tr.outcome || "ok", isErr ? "danger" : "ok"),
+            el("span", "num", (tr.duration_ms || 0) + " ms" + (tr.ttft_ms ? (" (TTFT " + tr.ttft_ms + "ms)") : "")),
+            el("span", "num", String((tr.hook_summary && tr.hook_summary.length) || 0) + " Hook 节点")
+          ]
+        };
+      });
+      gwTracePanel.appendChild(buildTable(
+        ["时间", "Trace ID", "Pipeline @ 快照", "模型 / 渠道", "结果 / 错误码", "网关耗时", "Hook 边界"],
+        trRows,
+        { emptyText: "暂无采样网关 Trace 记录。" }
+      ));
+
+      tablePanel.appendChild(el("div", "panel-title", "审计与结算事件明细"));
       const filtered = state.auditEvents.slice().reverse().filter(function (ev) {
         const isErr = Boolean(ev.error_code || ev.outcome === "error" || ev.outcome === "blocked");
         if (tracesOnlyError && !isErr) return false;
@@ -5553,8 +6263,9 @@
 
       const rows = filtered.map(function (ev) {
         const isErr = Boolean(ev.error_code || ev.outcome === "error" || ev.outcome === "blocked");
+        const matchedTrace = (state.gatewayTraces || []).find(function (tr) { return tr.request_id === ev.request_id; }) || null;
         return {
-          onClick: function () { openTraceTimelineDrawer(ev.request_id); },
+          onClick: function () { openTraceTimelineDrawer(ev.request_id, matchedTrace); },
           cells: [
             el("span", "num text-sm", formatTime(ev.timestamp)),
             el("span", "mono", ev.request_id || "-"),
@@ -5577,16 +6288,51 @@
     updateTracesTable();
   }
 
-  function openTraceTimelineDrawer(requestId) {
+  function openTraceTimelineDrawer(requestId, traceObj) {
     const events = state.auditEvents.filter(function (ev) { return ev.request_id === requestId; });
     const relatedAttempts = state.attempts.filter(function (a) {
       return a.intent && a.intent.request_id === requestId;
     });
+    const traceRec = traceObj || (state.gatewayTraces || []).find(function (tr) { return tr.request_id === requestId; }) || null;
 
     openDrawer({
       title: "请求全链路时间线",
-      subtitle: "Request ID: " + (requestId || "-"),
+      subtitle: "Request ID: " + (requestId || "-") + (traceRec && traceRec.trace_id ? (" · Trace ID: " + traceRec.trace_id) : ""),
       renderBody: function (body) {
+        if (traceRec) {
+          body.appendChild(el("div", "panel-title", "网关层 Hook 边界摘要（Kernel 观测边界，非组件内部耗时）"));
+          const hs = traceRec.hook_summary || [];
+          const hRows = hs.map(function (h) {
+            const jumpBtn = h.component_type ? el("button", "btn btn-secondary btn-sm", "下钻组件详情") : el("span", "muted text-sm", "-");
+            if (h.component_type) {
+              jumpBtn.type = "button";
+              jumpBtn.addEventListener("click", function () {
+                openComponentDetailDrawer({
+                  component_id: h.component_type,
+                  instance_id: h.instance_id,
+                  pipeline_id: traceRec.pipeline_id,
+                  version: h.version,
+                  initialTab: "logs",
+                  traceFilter: traceRec.trace_id || requestId
+                });
+              });
+            }
+            return [
+              el("span", "hook-chip", h.hook),
+              el("span", "mono", (h.instance_id || "-") + (h.component_type ? (" (" + h.component_type + ")") : "")),
+              el("span", "num", String(h.count || 1)),
+              el("span", "mono text-sm", h.last_action || "continue"),
+              el("span", "num", String((h.duration_micros || 0) + " us")),
+              jumpBtn
+            ];
+          });
+          body.appendChild(buildTable(
+            ["Hook", "组件实例", "调用次数", "末次 Action", "边界耗时", "组件联动"],
+            hRows,
+            { emptyText: "此请求无 Hook 执行记录。" }
+          ));
+        }
+
         body.appendChild(el("div", "panel-title", "审计事件序列 (" + events.length + ")"));
         const evRows = events.map(function (ev) {
           const isErr = Boolean(ev.error_code || ev.outcome === "error" || ev.outcome === "blocked");
@@ -5612,6 +6358,65 @@
         body.appendChild(buildTable(["Attempt ID", "模型 / 渠道", "账本状态", "结果"], attRows, {
           emptyText: "该请求未进入上游 Attempt 调度（可能在入口安全网关阶段即被拦截）。"
         }));
+
+        // On-demand authorized drilldown into linked Component logs & internal spans
+        const drillHead = el("div", "obs-filter-bar");
+        drillHead.appendChild(el("div", "panel-title", "关联组件日志与内部 Span（独立组件遥测层）"));
+        const loadCompBtn = el("button", "btn btn-secondary btn-sm", "加载关联组件日志 / Span");
+        loadCompBtn.type = "button";
+        drillHead.appendChild(loadCompBtn);
+        body.appendChild(drillHead);
+
+        const compBox = el("div", "obs-span-box");
+        body.appendChild(compBox);
+
+        async function loadLinkedComponentTelemetry() {
+          clearEl(compBox);
+          compBox.appendChild(el("div", "obs-empty-note", "正在按权限查询关联组件日志与 Span..."));
+          const tID = (traceRec && traceRec.trace_id) || "";
+          const qs = buildQueryString({ trace_id: tID, request_id: requestId, limit: 50 });
+          try {
+            const [cLogs, cSpans] = await Promise.all([
+              apiFetch("/api/v1/components/logs" + qs),
+              apiFetch("/api/v1/components/traces" + qs)
+            ]);
+            clearEl(compBox);
+            const logs = cLogs.logs || [];
+            const spans = cSpans.spans || [];
+            if (logs.length === 0 && spans.length === 0) {
+              compBox.appendChild(el("div", "obs-empty-note", "无可用详情 / 未采集（可能原因：组件未采集 Trace/日志，或当前租户无跨平台日志查看权限）。"));
+              return;
+            }
+            if (spans.length > 0) {
+              compBox.appendChild(el("div", "text-sm", "组件内部 Span (" + spans.length + ")"));
+              const sRows = spans.map(function (sp) {
+                return [
+                  el("span", "mono text-sm", sp.component_id + "/" + (sp.instance_id || "-")),
+                  el("span", "mono", sp.name),
+                  el("span", "num", (sp.duration_micros || 0) + " us"),
+                  buildStatusTag(sp.status || "ok", sp.status === "error" ? "danger" : "ok")
+                ];
+              });
+              compBox.appendChild(buildTable(["组件", "Span 名称", "耗时", "状态"], sRows));
+            }
+            if (logs.length > 0) {
+              compBox.appendChild(el("div", "text-sm", "组件关联日志 (" + logs.length + ")"));
+              const lRows = logs.map(function (lg) {
+                return [
+                  el("span", "mono text-sm", lg.component_id + "/" + (lg.instance_id || "-")),
+                  buildStatusTag(lg.level || "info", lg.level === "error" ? "danger" : "neutral"),
+                  el("span", "text-sm", lg.message || "-")
+                ];
+              });
+              compBox.appendChild(buildTable(["组件", "级别", "消息"], lRows));
+            }
+          } catch (err) {
+            clearEl(compBox);
+            compBox.appendChild(el("div", "obs-empty-note", "未采集或无权限查询关联组件详情: " + (err.message || String(err))));
+          }
+        }
+        loadCompBtn.addEventListener("click", loadLinkedComponentTelemetry);
+        loadLinkedComponentTelemetry();
       }
     });
   }

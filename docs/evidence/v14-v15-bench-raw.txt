@@ -1,0 +1,18 @@
+ENV os=darwin/arm64 cpus=14 go=go1.24.3
+
+=== PART 1: HTTP Pipeline Scaling (telemetry_off vs telemetry_on vs telemetry_on+ui_poll) ===
+mode=telemetry_off       workers=00 canary=false rps=10896.3  p50=1.383ms   p95=2.647ms   p99=3.612ms   alloc=104.7KiB/op gcs=34 telemetry=[off]
+mode=telemetry_on        workers=00 canary=false rps=18766.1  p50=648µs     p95=2.059ms   p99=2.841ms   alloc=88.7KiB/op gcs=13 telemetry=[flushed=0 drops=0/0/0 err=0]
+mode=telemetry_off       workers=05 canary=false rps=3109.8   p50=5.017ms   p95=6.376ms   p99=6.876ms   alloc=175.9KiB/op gcs=43 telemetry=[off]
+mode=telemetry_on        workers=05 canary=false rps=3101.2   p50=5.121ms   p95=6.15ms    p99=6.389ms   alloc=176.8KiB/op gcs=27 telemetry=[flushed=1 drops=0/0/0 err=0]
+mode=telemetry_off       workers=10 canary=false rps=1765.0   p50=9.043ms   p95=10.133ms  p99=10.511ms  alloc=238.5KiB/op gcs=31 telemetry=[off]
+mode=telemetry_on        workers=10 canary=false rps=1825.9   p50=8.771ms   p95=9.89ms    p99=10.165ms  alloc=250.4KiB/op gcs=24 telemetry=[flushed=1 drops=0/0/0 err=0]
+mode=telemetry_off       workers=20 canary=false rps=848.0    p50=18.023ms  p95=25.998ms  p99=28.431ms  alloc=378.8KiB/op gcs=35 telemetry=[off]
+mode=telemetry_on        workers=20 canary=false rps=903.5    p50=17.139ms  p95=19.423ms  p99=25.684ms  alloc=393.4KiB/op gcs=24 telemetry=[flushed=1 drops=0/0/0 err=0]
+mode=canary_tel_off      workers=00 canary=true  rps=6953.8   p50=1.39ms    p95=11.117ms  p99=11.564ms  alloc=92.0KiB/op gcs=6 telemetry=[off]
+mode=canary_tel_on       workers=00 canary=true  rps=8477.7   p50=1.845ms   p95=2.767ms   p99=3.079ms   alloc=124.1KiB/op gcs=8 telemetry=[flushed=19 drops=0/0/0 err=0]
+mode=canary_tel_ui_poll  workers=00 canary=true  rps=8157.0   p50=1.903ms   p95=2.908ms   p99=3.437ms   alloc=126.7KiB/op gcs=7 telemetry=[flushed=22 drops=0/0/0 err=0]
+
+=== PART 2: SSE Streaming Telemetry Overhead (sse_buf_worker, telemetry_off vs telemetry_on) ===
+sse telemetry=false streams=80 events=20 errors=0 ttft_p50=12.864ms  ttft_p99=17.817ms  total_p99=29.146ms  heap=21.4MB goroutines=25
+sse telemetry=true  streams=80 events=20 errors=0 ttft_p50=11.225ms  ttft_p99=13.31ms   total_p99=25.892ms  heap=14.5MB goroutines=24

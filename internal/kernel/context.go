@@ -7,9 +7,11 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"llm-gateway/internal/core"
+	"llm-gateway/internal/telemetry"
 )
 
 const (
@@ -44,10 +46,14 @@ type RequestContext struct {
 	ctx             context.Context
 	cancelFn        context.CancelCauseFunc
 	requestID       string
+	traceID         string
 	snapshotVersion string
 	pipelineID      string
 	snap            *Snapshot
 	startedAt       time.Time
+	firstByteMs     atomic.Int64
+	attemptsCount   atomic.Int32
+	lastChannel     string
 	identity        core.Identity
 
 	currentHook core.HookID
@@ -78,10 +84,11 @@ type RequestContext struct {
 
 // HookExecutionRecord captures actual Hook invocations for observability and tests.
 type HookExecutionRecord struct {
-	Hook         core.HookID `json:"hook"`
-	InstanceID   string      `json:"instance_id"`
-	Action       ActionKind  `json:"action"`
-	AttemptIndex int         `json:"attempt_index,omitempty"`
+	Hook           core.HookID `json:"hook"`
+	InstanceID     string      `json:"instance_id"`
+	Action         ActionKind  `json:"action"`
+	AttemptIndex   int         `json:"attempt_index,omitempty"`
+	DurationMicros int64       `json:"duration_micros,omitempty"`
 }
 
 func newRequestContext(ctx context.Context, reqID, snapVersion, pipelineID string, id core.Identity, headers http.Header) *RequestContext {
@@ -90,12 +97,37 @@ func newRequestContext(ctx context.Context, reqID, snapVersion, pipelineID strin
 		ctx:             cctx,
 		cancelFn:        cancel,
 		requestID:       reqID,
+		traceID:         "tr-" + reqID,
 		snapshotVersion: snapVersion,
 		pipelineID:      pipelineID,
 		startedAt:       time.Now(),
 		identity:        id.Clone(),
 		reqHeaders:      headers.Clone(),
 		compState:       make(map[string]map[string]any),
+	}
+}
+
+func (r *RequestContext) TraceID() string {
+	return r.traceID
+}
+
+func (r *RequestContext) MarkFirstByte() {
+	if r == nil || r.startedAt.IsZero() {
+		return
+	}
+	ms := time.Since(r.startedAt).Milliseconds()
+	if ms < 0 {
+		ms = 0
+	}
+	r.firstByteMs.CompareAndSwap(0, ms)
+}
+
+func (r *RequestContext) recordAttemptMeta(channel string) {
+	r.attemptsCount.Add(1)
+	if channel != "" {
+		r.mu.Lock()
+		r.lastChannel = channel
+		r.mu.Unlock()
 	}
 }
 
@@ -260,6 +292,28 @@ func (r *RequestContext) setLogicalRequestInitial(req *core.LogicalRequest) {
 	defer r.mu.Unlock()
 	r.logicalReq = req.Clone()
 	r.contentRevision++
+}
+
+// SetLogicalModel updates ONLY the logical model in H02 without cloning Messages,
+// while still incrementing contentRevision and invalidating prior content guard approvals.
+func (r *RequestContext) SetLogicalModel(model string) *core.GatewayError {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.currentHook != core.H02OnRequestReady {
+		return core.NewError(core.CodeIllegalAction, core.SourceKernel, "logical model may only be modified in H02", false).WithRequestID(r.requestID)
+	}
+	if strings.TrimSpace(model) == "" {
+		return core.NewError(core.CodeInvalidRequest, core.SourceComponent, "cannot set empty logical model", false).WithRequestID(r.requestID)
+	}
+	if r.logicalReq == nil {
+		return core.NewError(core.CodeInvalidRequest, core.SourceKernel, "logical request missing", false).WithRequestID(r.requestID)
+	}
+	r.logicalReq.Model = strings.TrimSpace(model)
+	r.contentRevision++
+	r.approvedContentRev = 0
+	r.approvedPolicyVersion = ""
+	r.approvedContentHash = ""
+	return nil
 }
 
 // SetLogicalRequest updates the logical request in H02 and invalidates prior content approvals.
@@ -431,7 +485,9 @@ func (r *RequestContext) ComponentState(instanceID string) map[string]any {
 func (r *RequestContext) recordHook(rec HookExecutionRecord) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.hookTrace = append(r.hookTrace, rec)
+	if len(r.hookTrace) < 2048 {
+		r.hookTrace = append(r.hookTrace, rec)
+	}
 }
 
 // HookTrace returns a copy of all hook invocations recorded for this request.
@@ -439,6 +495,85 @@ func (r *RequestContext) HookTrace() []HookExecutionRecord {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return append([]HookExecutionRecord(nil), r.hookTrace...)
+}
+
+// BuildGatewayTrace constructs a bounded Gateway-only trace summary (aggregating high-frequency SSE hooks).
+func (r *RequestContext) BuildGatewayTrace() telemetry.GatewayTraceRecord {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	const maxSummary = 128
+	type key struct {
+		hook core.HookID
+		inst string
+	}
+	idxByKey := make(map[key]int)
+	summary := make([]telemetry.HookTraceSummary, 0, minKernelInt(len(r.hookTrace), maxSummary))
+	truncated := len(r.hookTrace) >= 2048
+
+	for _, rec := range r.hookTrace {
+		k := key{hook: rec.Hook, inst: rec.InstanceID}
+		if pos, ok := idxByKey[k]; ok {
+			summary[pos].Count++
+			summary[pos].LastAction = string(rec.Action)
+			summary[pos].DurationMicros += rec.DurationMicros
+			continue
+		}
+		if len(summary) >= maxSummary {
+			truncated = true
+			continue
+		}
+		idxByKey[k] = len(summary)
+		summary = append(summary, telemetry.HookTraceSummary{
+			Hook:           rec.Hook,
+			InstanceID:     rec.InstanceID,
+			Order:          len(summary) + 1,
+			Count:          1,
+			LastAction:     string(rec.Action),
+			DurationMicros: rec.DurationMicros,
+		})
+	}
+
+	model := ""
+	if r.logicalReq != nil {
+		model = r.logicalReq.Model
+	}
+	outcome := "ok"
+	errCode := ""
+	if r.finalErr != nil {
+		outcome = "error"
+		errCode = string(r.finalErr.Code)
+	}
+	durMs := int64(0)
+	if !r.startedAt.IsZero() {
+		durMs = time.Since(r.startedAt).Milliseconds()
+	}
+	return telemetry.GatewayTraceRecord{
+		RequestID:       r.requestID,
+		TraceID:         r.traceID,
+		TenantID:        r.identity.TenantID,
+		APIKeyID:        r.identity.APIKeyID,
+		PipelineID:      r.pipelineID,
+		SnapshotVersion: r.snapshotVersion,
+		Model:           model,
+		Channel:         r.lastChannel,
+		Outcome:         outcome,
+		ErrorCode:       errCode,
+		Attempts:        int(r.attemptsCount.Load()),
+		DurationMs:      durMs,
+		TTFTMs:          r.firstByteMs.Load(),
+		Sampled:         true,
+		Truncated:       truncated,
+		HookSummary:     summary,
+		CreatedAt:       time.Now().UTC(),
+	}
+}
+
+func minKernelInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 func (r *RequestContext) setFinalError(err *core.GatewayError) {

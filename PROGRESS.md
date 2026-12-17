@@ -1,26 +1,25 @@
-# LLM Gateway — 工程进度检查点（v1.1 + v1.2 + v1.3）
+# LLM Gateway — 工程进度检查点（v1.1 – v1.5）
 
-- **当前里程碑**: v1.1（M0–M4）、v1.2（T01–T05）及 **v1.3 架构性能优化（O0–O5 / A13-01–A13-09）** 全部代码实现与本地验证完成（保留外部受限边界声明）
+- **当前里程碑**: **v1.4（组件可观测体系 D73–D80 / A14-01–09）+ v1.5（组件自描述与通用展示 D81–D83 / A15-01–06）** 全部工程开发、本地实机验证、浏览器 E2E、性能压测与全量 PG+Redis `-race` 回归已完成（保留外部受限边界声明）
 - **最后更新**: 2026-12-17
 
-## v1.3 架构优化进度总览（O0–O5 / A13-01–A13-09）
+## v1.4 + v1.5 增量进度总览（D73–D83 / A14-01–09 & A15-01–06）
 
 | 阶段 / 验收组 | 范围 | 状态 | 证据位置 |
 | --- | --- | --- | --- |
-| **O0 (基线冻结)** | 基线 Commit `5cffae7` 下压测基线固化（0/5/10/20 Worker、200 SSE、0B~1MiB 单跳、热重载） | **已完成并固化** | [v13-baseline-raw.txt](file:///Users/lelin/antigravity/llm-gateway/docs/evidence/v13-baseline-raw.txt) |
-| **O1 / D72 (A13-07)** | 多平台 Manifest (`platforms`)、`checksums.sha256`、`default_config` 验证与跨副本同步、`ResolveEffectiveConfig`、制品不可变 & CAS 修订保护、`compctl verify -cross`、多架构打包脚本 | **已完成并验证** | [v13-acceptance.md](file:///Users/lelin/antigravity/llm-gateway/docs/evidence/v13-acceptance.md), [COMPONENT_SDK.md](file:///Users/lelin/antigravity/llm-gateway/docs/COMPONENT_SDK.md) |
-| **O2 / D69 (A13-01/02)** | 5 级不可变子快照增量编译、原子共享 Worker 引用计数（0 无关重启）、`AttemptContext.ModelCatalog()` 动态路由、`compile_stats` 可观测 | **已完成并验证** | [v13-acceptance.md](file:///Users/lelin/antigravity/llm-gateway/docs/evidence/v13-acceptance.md) |
-| **O3 / D70 (A13-04)** | `WithFields` / `WithOptionalFields`、`Declared ∩ ManifestAllowed ∩ HookLegalMask`、零拷贝元数据访问与运行时投影、`secret_guard_worker` 不可绕过 | **已完成并验证** | [v13-acceptance.md](file:///Users/lelin/antigravity/llm-gateway/docs/evidence/v13-acceptance.md) |
-| **O4 / D71 (A13-05/06)** | v2 混合二进制帧（去 Base64 + `sync.Pool` + 严格解码门禁）、v1/v2 握手协商与在线回滚、有界请求级 `EncodeCache`（`H10`/`Cancel` 即时清理） | **已完成并验证（含 V3 变异自检）** | [IPC_PROTOCOL.md](file:///Users/lelin/antigravity/llm-gateway/docs/IPC_PROTOCOL.md), [V13_SECURITY_AND_MIGRATION_REPORT.md](file:///Users/lelin/antigravity/llm-gateway/docs/reports/V13_SECURITY_AND_MIGRATION_REPORT.md) |
-| **O5 (A13-03/08/09)** | 4 示例 Worker 升级、`cmd/bench-v13` 消融与 `1k/10k/100k` 规模压测、全量 17 包 `-race` + 真实 PG/Redis 回归、`127.0.0.1:18080` 存活验证 | **已完成并验证** | [v13-bench-raw.txt](file:///Users/lelin/antigravity/llm-gateway/docs/evidence/v13-bench-raw.txt), [v13-full-test-raw.txt](file:///Users/lelin/antigravity/llm-gateway/docs/evidence/v13-full-test-raw.txt), [V13_PERFORMANCE_REPORT.md](file:///Users/lelin/antigravity/llm-gateway/docs/reports/V13_PERFORMANCE_REPORT.md) |
+| **Phase 1 (Core & Telemetry)** | `observability_spec.go` 描述符与 XSS/JSONPath/基数校验门禁；`internal/telemetry` 双层 `GatewayTrace` + 组件 `Log/Span/Metric/ScopedState CAS/Descriptor` + `PGStore` 隔离连接池（`MaxOpenConns=6`）+ 有界异步 `Ingester`（`batch_id` 去重、失败降级与重试） | **已完成并验证** | [v14-v15-acceptance.md](file:///Users/lelin/antigravity/llm-gateway/docs/evidence/v14-v15-acceptance.md) |
+| **Phase 2 (SDK & IPC & Kernel)** | `MuxConn` 双优先级发送通道、`FrameTelemetryBatch(16)` / `FrameStateReq(17)/Resp(18)`、能力协商门禁、`ctx.Log/Trace/Metrics/Stats/State/SetLogicalModel/GroupIDs`、Master 强归因与 Invocation TTL 注册表、H03 目录安全授权、`stdioTelemetryWriter` + `worker_lifecycle` | **已完成并验证** | [IPC_PROTOCOL.md](file:///Users/lelin/antigravity/llm-gateway/docs/IPC_PROTOCOL.md), [COMPONENT_SDK.md](file:///Users/lelin/antigravity/llm-gateway/docs/COMPONENT_SDK.md) |
+| **Phase 3 (Admin Query APIs)** | `/api/v1/traces`, `/api/v1/traces/detail`, `/api/v1/components/{logs,traces,metrics,dashboard}`, `/api/v1/telemetry/diagnostics`；严格 RBAC / 跨租户隔离、`x-secret-ref` 与敏感状态字段过滤、7 类 Widget 只读服务端解析 | **已完成并验证（含 V3 变异自检）** | [observability_api_test.go](file:///Users/lelin/antigravity/llm-gateway/internal/admin/observability_api_test.go) |
+| **Phase 4 (Generic Web UI)** | 零组件专用 JS 代码的通用 3 Tab 组件详情抽屉（`配置`/`组件日志`+内部 Span 下钻/`运营统计` 7 类 SVG/`<progress>` Widget），Traces 双层视图（网关 Hook 边界 vs 授权组件内部细节）；Chromium 实机验证 0 error/CSP 违规 | **已完成并验证** | [final_step_53.png](file:///Users/lelin/.gemini/antigravity/brain/d20a8e6d-b838-4963-9b83-023b55a17bc0/browser_evidence/fcc8dbea-bdcf-4a2c-9724-9f0cf0e69184/final_step_53.png) |
+| **Phase 5 (Example, Bench & Full Regression)** | `canary_router_worker` 参考 ZIP + 外部动态 `stranger_scorer` 未见 ZIP；`cmd/bench-v14` 开关对比/UI 轮询/SSE 压测；`./scripts/run-m2-tests.sh` 18 包全量 `-race` + PG + Redis（0 FAIL / 0 SKIP）；`DESIGN_CANARY_ROLLOUT.md` 复审修订 | **已完成并验证** | [v14-v15-bench-raw.txt](file:///Users/lelin/antigravity/llm-gateway/docs/evidence/v14-v15-bench-raw.txt), [v14-v15-full-test-raw.txt](file:///Users/lelin/antigravity/llm-gateway/docs/evidence/v14-v15-full-test-raw.txt) |
 
-## 历史里程碑（v1.1 + v1.2）
+## 历史里程碑（v1.1 + v1.2 + v1.3）
 
 - **v1.1 (M0–M4)**：Kernel 11 Hooks、OpenAI/Anthropic 协议栈、AES-GCM 凭证、PG+Redis 双副本配额、P1 组件与 10/10 Eval、Web Console 浏览器实测。
 - **v1.2 (T01–T05)**：Standalone Go Worker UDS IPC、`pkg/componentsdk`、ZIP 安全门禁与审批安装、JSON Schema 动态表单、`secret_guard_worker`、PG+Redis 副本收敛与全量回归。
+- **v1.3 (O0–O5 / A13-01–09)**：5 级增量快照编译、Handler 级字段裁剪、`WithFields`、v2 混合二进制帧去 Base64、请求级序列化复用与多平台 Manifest/默认值。
 
 ## 外部受限与未在当前宿主机执行边界
 
 1. **真实商业模型供应商凭证与付费调用**：未获人类授权前不执行外部付费请求。
-2. **外部自研 Agent 客户端联调 / 独立 SecretGuard 外部服务**：待外部服务对接获取误杀/漏杀质量指标。
-3. **跨架构 Linux 目标节点实机执行 & Kubernetes 2-Pod `4 vCPU / 8 GiB` 15 分钟稳态压测**：当前 macOS (`darwin/arm64`) 无 `kubectl`/`kind`/`helm` 与 Linux 运行时环境，已通过 3 平台 (`linux/amd64`, `linux/arm64`, `darwin/arm64`) 交叉编译打包与 `compctl verify -cross` 及本地 PG+Redis 双副本收敛压测，真机多 Pod 稳态待集群就绪后补测。
+2. **跨架构 Linux 目标节点实机拉起与 Kubernetes 2-Pod `4 vCPU / 8 GiB` 15 分钟稳态压测**：当前 macOS (`darwin/arm64`) 无 `kubectl`/`kind`/Linux 容器运行时，已完成 3 平台交叉编译、本地双副本 + 真实 PostgreSQL 14.18 & Redis 8.0.1 `-race` 全量验证及 `127.0.0.1:18080` 存活实测；K8s 多 Pod 长时间 soak 待集群就绪后补测。

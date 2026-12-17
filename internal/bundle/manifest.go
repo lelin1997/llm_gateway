@@ -18,6 +18,8 @@ var allowedServices = []string{
 	"approved_detector_call",
 	"inc_metric",
 	"record_audit",
+	"telemetry_batch",
+	"scoped_state",
 }
 
 // PlatformEntry declares one precompiled Worker entrypoint for a target OS/Arch pair.
@@ -31,21 +33,25 @@ func (p PlatformEntry) Key() string {
 	return p.OS + "/" + p.Arch
 }
 
-// Manifest declares the packaging, compatibility, Hook, Field, and Service contract inside a component ZIP.
+// Manifest declares the packaging, compatibility, Hook, Field, Service, Observability, State & Dashboard contract inside a component ZIP.
 type Manifest struct {
-	ID                string              `yaml:"id" json:"id"`
-	Version           string              `yaml:"version" json:"version"`
-	SDKProtocol       string              `yaml:"sdk_protocol" json:"sdk_protocol"`
-	Platform          string              `yaml:"platform,omitempty" json:"platform,omitempty"`
-	Entrypoint        string              `yaml:"entrypoint,omitempty" json:"entrypoint,omitempty"`
-	Platforms         []PlatformEntry     `yaml:"platforms,omitempty" json:"platforms,omitempty"`
-	Hooks             []string            `yaml:"hooks" json:"hooks"`
-	Services          []string            `yaml:"services,omitempty" json:"services,omitempty"`
-	RequiresBefore    []string            `yaml:"requires_before,omitempty" json:"requires_before,omitempty"`
-	AllowedFields     map[string][]string `yaml:"allowed_fields,omitempty" json:"allowed_fields,omitempty"`
-	SchemaFile        string              `yaml:"schema" json:"schema"`
-	DefaultConfigFile string              `yaml:"default_config,omitempty" json:"default_config,omitempty"`
-	Description       string              `yaml:"description,omitempty" json:"description,omitempty"`
+	ID                string                  `yaml:"id" json:"id"`
+	Version           string                  `yaml:"version" json:"version"`
+	SDKProtocol       string                  `yaml:"sdk_protocol" json:"sdk_protocol"`
+	Platform          string                  `yaml:"platform,omitempty" json:"platform,omitempty"`
+	Entrypoint        string                  `yaml:"entrypoint,omitempty" json:"entrypoint,omitempty"`
+	Platforms         []PlatformEntry         `yaml:"platforms,omitempty" json:"platforms,omitempty"`
+	Hooks             []string                `yaml:"hooks" json:"hooks"`
+	Services          []string                `yaml:"services,omitempty" json:"services,omitempty"`
+	Capabilities      []core.CapabilityDecl   `yaml:"capabilities,omitempty" json:"capabilities,omitempty"`
+	RequiresBefore    []string                `yaml:"requires_before,omitempty" json:"requires_before,omitempty"`
+	AllowedFields     map[string][]string     `yaml:"allowed_fields,omitempty" json:"allowed_fields,omitempty"`
+	SchemaFile        string                  `yaml:"schema" json:"schema"`
+	DefaultConfigFile string                  `yaml:"default_config,omitempty" json:"default_config,omitempty"`
+	Observability     *core.ObservabilitySpec `yaml:"observability,omitempty" json:"observability,omitempty"`
+	StateViews        []core.StateViewSpec    `yaml:"state_views,omitempty" json:"state_views,omitempty"`
+	Dashboard         *core.DashboardSpec     `yaml:"dashboard,omitempty" json:"dashboard,omitempty"`
+	Description       string                  `yaml:"description,omitempty" json:"description,omitempty"`
 }
 
 func (m *Manifest) NormalizedHooks() ([]core.HookID, error) {

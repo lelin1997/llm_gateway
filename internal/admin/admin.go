@@ -20,6 +20,7 @@ import (
 	"llm-gateway/internal/kernel"
 	"llm-gateway/internal/replica"
 	"llm-gateway/internal/resources"
+	"llm-gateway/internal/telemetry"
 	"llm-gateway/internal/worker"
 )
 
@@ -53,9 +54,11 @@ type Handler struct {
 	bundles      *bundle.Store
 	sup          *worker.Supervisor
 	resources    *resources.Registry
-	replicaStore replica.StateStore
-	reconciler   *replica.Reconciler
-	replicaID    string
+	replicaStore   replica.StateStore
+	reconciler     *replica.Reconciler
+	replicaID      string
+	telemetryStore telemetry.Store
+	telemetryIng   *telemetry.Ingester
 
 	mode      string
 	startedAt time.Time
@@ -299,6 +302,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.handleAudit(w, r, id)
 	case "/api/v1/cluster":
 		h.handleCluster(w, r, id, snap)
+	case "/api/v1/traces":
+		h.handleGatewayTraces(w, r, id)
+	case "/api/v1/traces/detail":
+		h.handleGatewayTraceDetail(w, r, id)
+	case "/api/v1/components/logs":
+		h.handleComponentLogs(w, r, id)
+	case "/api/v1/components/traces":
+		h.handleComponentSpans(w, r, id)
+	case "/api/v1/components/metrics":
+		h.handleComponentMetrics(w, r, id)
+	case "/api/v1/components/dashboard":
+		h.handleComponentDashboard(w, r, id, snap)
+	case "/api/v1/telemetry/diagnostics":
+		h.handleTelemetryDiagnostics(w, r, id)
 	default:
 		writeJSONError(w, http.StatusNotFound, "NOT_FOUND", "endpoint not found")
 	}

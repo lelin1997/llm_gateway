@@ -17,13 +17,14 @@ import (
 
 // ComponentSpec defines a standalone Worker component executable packaged for LLM Gateway v1.2+.
 type ComponentSpec struct {
-	ID             string
-	Version        string
-	Description    string
-	Schema         map[string]any
-	Services       []string
-	RequiresBefore []string
-	Factory        func(instanceID string, cfg map[string]any) (Component, error)
+	ID                   string
+	Version              string
+	Description          string
+	Schema               map[string]any
+	Services             []string
+	RequiredCapabilities []string
+	RequiresBefore       []string
+	Factory              func(instanceID string, cfg map[string]any) (Component, error)
 }
 
 // Component is implemented by independent Worker developers using only pkg/componentsdk.
@@ -67,7 +68,8 @@ type Registrar interface {
 	OnRequestCompleteWith(fn RequestHookFunc, opts ...HandlerOption)
 }
 
-// HookContext gives a Worker handler bounded access to Hook-scoped projection, typed patches, local state, and Core Services.
+// HookContext gives a Worker handler bounded access to Hook-scoped projection, typed patches, local state,
+// Core Services, and v1.4/v1.5 Log / Trace / Metrics / Stats / Scoped State.
 type HookContext struct {
 	ctx     context.Context
 	req     *InvokeHookReq
@@ -76,6 +78,12 @@ type HookContext struct {
 	wireVer uint8
 	state   *stateBucket
 	stream  *stateBucket
+
+	Log     *SDKLogger
+	Trace   *SDKTracer
+	Metrics *SDKMetrics
+	Stats   *SDKMetrics
+	State   *SDKStateClient
 }
 
 func (h *HookContext) Context() context.Context { return h.ctx }
@@ -101,7 +109,10 @@ func (h *HookContext) LogicalModel() string {
 	}
 	return ""
 }
-func (h *HookContext) ElapsedMillis() int64               { return h.req.ElapsedMillis }
+func (h *HookContext) TraceID() string      { return h.req.TraceID }
+func (h *HookContext) InvocationID() string { return h.req.InvocationID }
+func (h *HookContext) AttemptID() string    { return h.req.AttemptID }
+func (h *HookContext) ElapsedMillis() int64 { return h.req.ElapsedMillis }
 func (h *HookContext) LogicalRequest() *LogicalRequest       { return h.req.LogicalRequest }
 func (h *HookContext) Target() (*Target, bool)               { return h.req.Target, h.req.Target != nil }
 func (h *HookContext) NativeRequest() (*NativeRequestView, bool) { return h.req.NativeRequest, h.req.NativeRequest != nil }
@@ -126,6 +137,7 @@ func (h *HookContext) SetRequestHeader(k, v string) {
 func (h *HookContext) DelRequestHeader(k string) {
 	h.patch.DelReqHeaders = append(h.patch.DelReqHeaders, k)
 }
+func (h *HookContext) SetLogicalModel(model string)        { h.patch.SetLogicalModel = model }
 func (h *HookContext) SetLogicalRequest(req *LogicalRequest) { h.patch.LogicalRequest = req }
 func (h *HookContext) ApproveContent(policyVer, digest string) {
 	h.patch.ApproveContent = &ApprovalStamp{PolicyVersion: policyVer, Digest: digest}
@@ -472,6 +484,7 @@ type workerServer struct {
 	activeCall map[uint64]context.CancelFunc
 	inflight   atomic.Int64
 	mux        *MuxConn
+	telemetry  *telemetryCollector
 	shutdownCh chan struct{}
 	once       sync.Once
 }
@@ -489,6 +502,7 @@ func newWorkerServer(spec ComponentSpec, probeHooks []HookID, specs []HandlerFie
 		shutdownCh:   make(chan struct{}),
 	}
 	ws.wireVer.Store(uint32(WireVersion1))
+	ws.telemetry = newTelemetryCollector(func() *MuxConn { return ws.mux }, func() uint8 { return uint8(ws.wireVer.Load()) })
 	return ws
 }
 
@@ -583,16 +597,17 @@ func (ws *workerServer) handleFrame(_ context.Context, frame Frame) (Frame, bool
 		}
 		ws.wireVer.Store(uint32(WireVersionForProtocol(negotiated)))
 		resp := HandshakeResp{
-			ComponentID:     ws.spec.ID,
-			Version:         ws.spec.Version,
-			ProtocolVersion: negotiated,
-			Description:     ws.spec.Description,
-			Hooks:           ws.probeHooks,
-			HandlerSpecs:    append([]HandlerFieldDecl(nil), ws.handlerSpecs...),
-			Services:        append([]string(nil), ws.spec.Services...),
-			RequiresBefore:  append([]string(nil), ws.spec.RequiresBefore...),
-			Schema:          ws.spec.Schema,
-			PID:             os.Getpid(),
+			ComponentID:          ws.spec.ID,
+			Version:              ws.spec.Version,
+			ProtocolVersion:      negotiated,
+			Description:          ws.spec.Description,
+			Hooks:                ws.probeHooks,
+			HandlerSpecs:         append([]HandlerFieldDecl(nil), ws.handlerSpecs...),
+			Services:             append([]string(nil), ws.spec.Services...),
+			RequiredCapabilities: append([]string(nil), ws.spec.RequiredCapabilities...),
+			RequiresBefore:       append([]string(nil), ws.spec.RequiresBefore...),
+			Schema:               ws.spec.Schema,
+			PID:                  os.Getpid(),
 		}
 		b, _ := MarshalPayload(resp)
 		return Frame{Type: FrameHandshakeResp, Payload: b}, true, nil
@@ -653,6 +668,9 @@ func (ws *workerServer) handleFrame(_ context.Context, frame Frame) (Frame, bool
 		return Frame{}, false, nil
 
 	case FrameShutdownReq:
+		if ws.telemetry != nil {
+			ws.telemetry.Drain(sdkDrainTimeout)
+		}
 		b, _ := MarshalPayload(ShutdownResp{OK: true})
 		ws.once.Do(func() { close(ws.shutdownCh) })
 		return Frame{Type: FrameShutdownResp, Payload: b}, true, nil
@@ -700,13 +718,48 @@ func (ws *workerServer) handleFrame(_ context.Context, frame Frame) (Frame, bool
 			ws.callsMu.Unlock()
 		}()
 
+		hWireVer := uint8(ws.wireVer.Load())
+		metClient := &SDKMetrics{
+			tc:          ws.telemetry,
+			instanceID:  req.InstanceID,
+			tenantScope: req.Identity.TenantID,
+			candidate:   req.Candidate,
+		}
 		hctx := &HookContext{
 			ctx:     cctx,
 			req:     &req,
 			mux:     ws.mux,
-			wireVer: uint8(ws.wireVer.Load()),
+			wireVer: hWireVer,
 			state:   ws.getOrCreateReqState(ikey, req.RequestID),
 			stream:  ws.getOrCreateStreamState(ikey, req.StreamID),
+			Log: &SDKLogger{
+				tc:           ws.telemetry,
+				reqID:        req.RequestID,
+				traceID:      req.TraceID,
+				invocationID: req.InvocationID,
+				attemptID:    req.AttemptID,
+				instanceID:   req.InstanceID,
+				candidate:    req.Candidate,
+			},
+			Trace: &SDKTracer{
+				tc:           ws.telemetry,
+				reqID:        req.RequestID,
+				traceID:      req.TraceID,
+				invocationID: req.InvocationID,
+				attemptID:    req.AttemptID,
+				instanceID:   req.InstanceID,
+				parentSpanID: req.ParentSpanID,
+			},
+			Metrics: metClient,
+			Stats:   metClient,
+			State: &SDKStateClient{
+				ctx:        cctx,
+				mux:        ws.mux,
+				wireVer:    hWireVer,
+				instanceID: req.InstanceID,
+				requestID:  req.RequestID,
+				tenantID:   req.Identity.TenantID,
+			},
 		}
 		act := ws.dispatchHook(inst, hctx, &req)
 		if req.Hook == H10OnRequestComplete {
@@ -871,6 +924,9 @@ func Serve(spec ComponentSpec) {
 
 	select {
 	case <-sig:
+		if ws.telemetry != nil {
+			ws.telemetry.Drain(sdkDrainTimeout)
+		}
 	case <-ws.shutdownCh:
 	case <-mux.Done():
 	}

@@ -1,0 +1,123 @@
+id: canary_router_worker
+version: "1.0.0"
+sdk_protocol: "2"
+entrypoint: bin/canary_router_worker
+hooks:
+  - OnRequestReady
+  - BeforeUpstreamAttempt
+services:
+  - inc_metric
+  - telemetry_batch
+  - scoped_state
+capabilities:
+  - name: telemetry_batch
+    version: "1"
+    required: true
+  - name: scoped_state
+    version: "1"
+    required: true
+schema: config.schema.json
+description: Independent model/channel canary rollout router using GroupIDs, sticky hashing, zero-body patches, Metrics/Logs/Trace, and ScopedState CAS
+
+observability:
+  metrics:
+    - name: canary_requests_total
+      title: 灰度分流请求量
+      category: business
+      type: counter
+      unit: req
+      aggregation: sum
+      dimensions:
+        - name: cohort
+          allowed_values: ["canary", "baseline"]
+        - name: outcome
+          allowed_values: ["routed", "paused_fallback", "excluded"]
+    - name: observed_canary_percent
+      title: 实测灰度占比
+      category: business
+      type: gauge
+      unit: "%"
+      aggregation: avg
+    - name: canary_decision_latency_ms
+      title: 灰度判定耗时分布
+      category: runtime
+      type: histogram
+      unit: ms
+      aggregation: bucket_merge
+      buckets: [0.5, 1, 5, 10, 25, 50]
+
+state_views:
+  - name: release_view
+    description: 灰度发布进度与阶段状态视图 (Master ScopedState CAS)
+    schema_version: v1
+    tenant_scoped: false
+    fields:
+      - name: status
+        type: status
+      - name: validation_progress
+        type: progress
+      - name: steps
+        type: steps
+      - name: canary_hits
+        type: number
+      - name: total_hits
+        type: number
+
+dashboard:
+  version: 1
+  widgets:
+    - id: target_pct
+      title: 配置目标灰度比例
+      type: number
+      unit: "%"
+      source:
+        kind: config
+        ref: canary_percent
+    - id: release_status
+      title: 当前灰度阶段状态
+      type: status
+      status_map:
+        validating: warn
+        completed: ok
+        paused: neutral
+        rolled_back: danger
+      source:
+        kind: state
+        ref: release_view
+        field: status
+    - id: release_progress
+      title: 当前阶段放量验证进度
+      type: progress
+      unit: req
+      source:
+        kind: state
+        ref: release_view
+        field: validation_progress
+    - id: rollout_steps
+      title: 灰度发布阶段流水线
+      type: steps
+      source:
+        kind: state
+        ref: release_view
+        field: steps
+    - id: obs_pct_trend
+      title: 实测灰度流量占比走势
+      type: timeseries
+      unit: "%"
+      source:
+        kind: metric
+        ref: observed_canary_percent
+    - id: cohort_dist
+      title: Canary vs Baseline 分流占比
+      type: distribution
+      unit: req
+      source:
+        kind: metric
+        ref: canary_requests_total
+    - id: decision_latency
+      title: 灰度判定耗时直方图与分位
+      type: table
+      unit: ms
+      source:
+        kind: metric
+        ref: canary_decision_latency_ms

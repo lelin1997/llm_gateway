@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"llm-gateway/internal/core"
+	"llm-gateway/internal/telemetry"
 	sdk "llm-gateway/pkg/componentsdk"
 )
 
@@ -25,10 +26,14 @@ type WorkerSpec struct {
 	ComponentID       string
 	Version           string
 	Digest            string // SHA-256 of entrypoint binary
+	PackageDigest     string // SHA-256 of entire ZIP bundle
 	BinaryPath        string
 	PreferredProtocol string // "1" or "2" (default "2")
 	DeclaredHooks     []core.HookID
 	DeclaredServices  []string
+	Capabilities      []core.CapabilityDecl
+	StateViews        []core.StateViewSpec
+	Descriptor        *telemetry.PackageDescriptorSnapshot
 	RequiresBefore    []string
 	AllowedFields     map[core.HookID][]sdk.FieldID
 	Schema            map[string]any
@@ -445,11 +450,19 @@ func (w *ManagedWorker) startProcess(ctx context.Context) error {
 		"LLMGW_WORKER_VERSION=" + w.spec.Version,
 	}
 	bootErr := &cappedBuffer{max: 4096}
-	cmd.Stderr = bootErr
+	stdioCap := &stdioTelemetryWriter{
+		bootErr: bootErr,
+		deps:    w.deps,
+		spec:    w.spec,
+		gen:     w.generation,
+	}
+	cmd.Stdout = &stdioTelemetryWriter{deps: w.deps, spec: w.spec, gen: w.generation, level: "info"}
+	cmd.Stderr = stdioCap
 
 	if err := cmd.Start(); err != nil {
 		_ = ln.Close()
 		_ = os.Remove(w.sockPath)
+		emitLifecycleLog(w.deps, w.spec, w.generation, "error", fmt.Sprintf("worker binary start failed: %v", err))
 		return fmt.Errorf("start worker binary %s: %w", binPath, err)
 	}
 
@@ -505,8 +518,12 @@ func (w *ManagedWorker) startProcess(ctx context.Context) error {
 		_, _ = cmd.Process.Wait()
 		_ = ln.Close()
 		_ = os.Remove(w.sockPath)
+		emitLifecycleLog(w.deps, w.spec, w.generation, "error", fmt.Sprintf("worker handshake verification failed: %v", err))
 		return err
 	}
+
+	client.SetWorkerMeta(buildWorkerMeta(w.spec, w.generation))
+	emitLifecycleLog(w.deps, w.spec, w.generation, "info", fmt.Sprintf("worker ready pid=%d protocol=%s", cmd.Process.Pid, hs.ProtocolVersion))
 
 	w.mu.Lock()
 	w.cmd = cmd
@@ -539,6 +556,7 @@ func (w *ManagedWorker) startProcess(ctx context.Context) error {
 				} else {
 					w.lastErr = "worker exited unexpectedly"
 				}
+				emitLifecycleLog(w.deps, w.spec, w.generation, "error", "worker exited unexpectedly: "+w.lastErr)
 			}
 			w.client = nil
 		}
@@ -754,6 +772,18 @@ func verifyHandshakeAgainstSpec(hs sdk.HandshakeResp, spec WorkerSpec) (map[core
 			}
 		}
 	}
+	if len(hs.RequiredCapabilities) > 0 {
+		allowedCaps := buildAllowedCapabilities(spec)
+		for _, rc := range hs.RequiredCapabilities {
+			base := strings.Split(rc, "@")[0]
+			if !core.SupportedHostCapabilities[rc] && !core.SupportedHostCapabilities[base] {
+				return nil, false, fmt.Errorf("worker requires unsupported host capability %q", rc)
+			}
+			if !allowedCaps[rc] && !allowedCaps[base] {
+				return nil, false, fmt.Errorf("worker required capability %q not approved in manifest", rc)
+			}
+		}
+	}
 
 	// Compile Handler-level field projections: Declared ∩ ManifestAllowed ∩ HookLegalFields.
 	masks := make(map[core.HookID]sdk.FieldMask, len(hs.Hooks))
@@ -824,4 +854,139 @@ func (c *cappedBuffer) String() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.buf.String()
+}
+
+func buildAllowedCapabilities(spec WorkerSpec) map[string]bool {
+	out := map[string]bool{
+		"telemetry_batch@1": true,
+		"telemetry_batch":   true,
+	}
+	for _, s := range spec.DeclaredServices {
+		out[s] = true
+		out[s+"@1"] = true
+	}
+	for _, c := range spec.Capabilities {
+		out[c.Key()] = true
+		out[c.Name] = true
+	}
+	return out
+}
+
+func buildWorkerMeta(spec WorkerSpec, gen uint64) WorkerMeta {
+	svMap := make(map[string]core.StateViewSpec, len(spec.StateViews))
+	for _, sv := range spec.StateViews {
+		svMap[sv.Name] = sv
+	}
+	return WorkerMeta{
+		ComponentID:       spec.ComponentID,
+		Version:           spec.Version,
+		PackageDigest:     spec.PackageDigest,
+		Generation:        gen,
+		AllowedCaps:       buildAllowedCapabilities(spec),
+		Descriptor:        spec.Descriptor,
+		AllowedStateViews: svMap,
+	}
+}
+
+func emitLifecycleLog(deps ServiceDeps, spec WorkerSpec, gen uint64, level, msg string) {
+	if deps.Telemetry == nil || spec.ComponentID == "" {
+		return
+	}
+	repID := deps.ReplicaID
+	if repID == "" {
+		repID = "local"
+	}
+	deps.Telemetry.Enqueue(telemetry.TelemetryBatch{
+		BatchID:          fmt.Sprintf("lc-%s-%d-%d", spec.ComponentID, gen, time.Now().UnixNano()),
+		ComponentID:      spec.ComponentID,
+		ComponentVersion: spec.Version,
+		PackageDigest:    spec.PackageDigest,
+		WorkerGeneration: gen,
+		ReplicaID:        repID,
+		Logs: []telemetry.ComponentLogRecord{{
+			ID:               fmt.Sprintf("lc-%d", time.Now().UnixNano()),
+			Source:           "worker_lifecycle",
+			ComponentID:      spec.ComponentID,
+			ComponentVersion: spec.Version,
+			PackageDigest:    spec.PackageDigest,
+			WorkerGeneration: gen,
+			ReplicaID:        repID,
+			TenantScope:      "", // strictly platform_admin scoped (D79)
+			Level:            level,
+			Message:          msg,
+			Timestamp:        time.Now().UTC(),
+		}},
+	}, spec.Descriptor)
+}
+
+type stdioTelemetryWriter struct {
+	mu      sync.Mutex
+	bootErr *cappedBuffer
+	deps    ServiceDeps
+	spec    WorkerSpec
+	gen     uint64
+	level   string
+	winAt   time.Time
+	winCnt  int
+}
+
+func (w *stdioTelemetryWriter) Write(p []byte) (int, error) {
+	if w.bootErr != nil {
+		_, _ = w.bootErr.Write(p)
+	}
+	if w.deps.Telemetry == nil || w.spec.ComponentID == "" {
+		return len(p), nil
+	}
+	lvl := w.level
+	if lvl == "" {
+		lvl = "warn"
+	}
+	repID := w.deps.ReplicaID
+	if repID == "" {
+		repID = "local"
+	}
+	lines := strings.Split(strings.TrimSpace(string(p)), "\n")
+	var logs []telemetry.ComponentLogRecord
+	w.mu.Lock()
+	now := time.Now().UTC()
+	if w.winAt.IsZero() || now.Sub(w.winAt) >= time.Second {
+		w.winAt = now
+		w.winCnt = 0
+	}
+	for _, ln := range lines {
+		ln = strings.TrimSpace(ln)
+		if ln == "" {
+			continue
+		}
+		if w.winCnt >= 20 { // rate-limit worker stdio log flooding
+			break
+		}
+		w.winCnt++
+		logs = append(logs, telemetry.ComponentLogRecord{
+			ID:               fmt.Sprintf("io-%d-%d", now.UnixNano(), w.winCnt),
+			Source:           "worker_stdio",
+			ComponentID:      w.spec.ComponentID,
+			ComponentVersion: w.spec.Version,
+			PackageDigest:    w.spec.PackageDigest,
+			WorkerGeneration: w.gen,
+			ReplicaID:        repID,
+			TenantScope:      "", // strictly platform_admin only
+			Level:            lvl,
+			Message:          ln,
+			Timestamp:        now,
+		})
+	}
+	w.mu.Unlock()
+	if len(logs) > 0 {
+		w.deps.Telemetry.Enqueue(telemetry.TelemetryBatch{
+			BatchID:          fmt.Sprintf("io-%s-%d-%d", w.spec.ComponentID, w.gen, time.Now().UnixNano()),
+			ComponentID:      w.spec.ComponentID,
+			ComponentVersion: w.spec.Version,
+			PackageDigest:    w.spec.PackageDigest,
+			WorkerGeneration: w.gen,
+			ReplicaID:        repID,
+			Logs:             logs,
+		}, w.spec.Descriptor)
+	}
+	return len(p), nil
 }

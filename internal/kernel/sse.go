@@ -2,6 +2,7 @@ package kernel
 
 import (
 	"fmt"
+	"time"
 
 	"llm-gateway/internal/core"
 )
@@ -57,14 +58,17 @@ func (p *StreamProcessor) PushEvent(sctx *StreamContext, ev core.StreamEvent, st
 			if err := rctx.Context().Err(); err != nil {
 				return Cancel("request canceled during H08 stage")
 			}
+			hSt := time.Now()
 			out, act, panicked := safeCallStreamData(fn, sctx, item.Clone(), rctx.RequestID())
 			if panicked {
 				return act
 			}
+			rctx.MarkFirstByte()
 			rctx.recordHook(HookExecutionRecord{
-				Hook:       core.H08OnResponseData,
-				InstanceID: stage.InstanceID,
-				Action:     act.Kind,
+				Hook:           core.H08OnResponseData,
+				InstanceID:     stage.InstanceID,
+				Action:         act.Kind,
+				DurationMicros: time.Since(hSt).Microseconds(),
 			})
 			if verr := ValidateAction(core.H08OnResponseData, act, sctx.Committed()); verr != nil {
 				return Reject(verr.WithRequestID(rctx.RequestID()))
@@ -105,14 +109,16 @@ func (p *StreamProcessor) FlushEOF(sctx *StreamContext) Action {
 
 		var flushedAll []core.StreamEvent
 		for _, fn := range stage.OnEnd {
+			hSt := time.Now()
 			out, act, panicked := safeCallStreamEnd(fn, sctx, rctx.RequestID())
 			if panicked {
 				return act
 			}
 			rctx.recordHook(HookExecutionRecord{
-				Hook:       core.H09OnResponseEnd,
-				InstanceID: stage.InstanceID,
-				Action:     act.Kind,
+				Hook:           core.H09OnResponseEnd,
+				InstanceID:     stage.InstanceID,
+				Action:         act.Kind,
+				DurationMicros: time.Since(hSt).Microseconds(),
 			})
 			if verr := ValidateAction(core.H09OnResponseEnd, act, sctx.Committed()); verr != nil {
 				return Reject(verr.WithRequestID(rctx.RequestID()))
@@ -139,14 +145,16 @@ func (p *StreamProcessor) FlushEOF(sctx *StreamContext) Action {
 		}
 		rctx.setCurrentHook(core.H09OnResponseEnd)
 		for _, fn := range obs.h09 {
+			hSt := time.Now()
 			out, act, panicked := safeCallStreamEnd(fn, sctx, rctx.RequestID())
 			if panicked {
 				return act
 			}
 			rctx.recordHook(HookExecutionRecord{
-				Hook:       core.H09OnResponseEnd,
-				InstanceID: obs.id,
-				Action:     act.Kind,
+				Hook:           core.H09OnResponseEnd,
+				InstanceID:     obs.id,
+				Action:         act.Kind,
+				DurationMicros: time.Since(hSt).Microseconds(),
 			})
 			if verr := ValidateAction(core.H09OnResponseEnd, act, sctx.Committed()); verr != nil {
 				return Reject(verr.WithRequestID(rctx.RequestID()))

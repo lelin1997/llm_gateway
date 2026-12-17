@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "title": "模型/渠道灰度路由组件配置",
+  "additionalProperties": false,
+  "required": ["mode", "baseline_target", "canary_target", "canary_percent"],
+  "properties": {
+    "mode": {
+      "type": "string",
+      "title": "灰度作用域模式",
+      "description": "model 模式在 H02 重写逻辑模型；channel 模式在 H03 按目录映射选择上游渠道",
+      "enum": ["model", "channel"],
+      "default": "model"
+    },
+    "baseline_target": {
+      "type": "string",
+      "title": "基线目标 (Baseline)",
+      "description": "基线逻辑模型名或基线渠道 ID",
+      "default": "gpt-4o-mini"
+    },
+    "canary_target": {
+      "type": "string",
+      "title": "灰度目标 (Canary)",
+      "description": "灰度逻辑模型名或灰度渠道 ID",
+      "default": "gpt-4o-canary"
+    },
+    "canary_percent": {
+      "type": "integer",
+      "title": "灰度流量比例 (%)",
+      "minimum": 0,
+      "maximum": 100,
+      "default": 20
+    },
+    "rollout_state": {
+      "type": "string",
+      "title": "人工发布控制状态",
+      "enum": ["validating", "paused", "rolled_back", "completed"],
+      "default": "validating"
+    },
+    "release_id": {
+      "type": "string",
+      "title": "发布批次 ID",
+      "default": "rel-canary-001"
+    },
+    "required_requests": {
+      "type": "integer",
+      "title": "阶段放量验证样本目标数",
+      "minimum": 1,
+      "maximum": 1000000,
+      "default": 50
+    },
+    "target_groups": {
+      "type": "array",
+      "title": "优先灰度用户组",
+      "items": { "type": "string" }
+    },
+    "target_users": {
+      "type": "array",
+      "title": "优先灰度用户白名单",
+      "items": { "type": "string" }
+    },
+    "exclude_users": {
+      "type": "array",
+      "title": "灰度排除名单",
+      "items": { "type": "string" }
+    },
+    "sticky_by": {
+      "type": "string",
+      "title": "会话粘性分流键",
+      "enum": ["session", "user", "request"],
+      "default": "session"
+    }
+  }
+}

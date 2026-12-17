@@ -14,6 +14,7 @@ import (
 
 	"llm-gateway/internal/core"
 	"llm-gateway/internal/provider"
+	"llm-gateway/internal/telemetry"
 	"llm-gateway/internal/transport"
 )
 
@@ -33,6 +34,7 @@ type Engine struct {
 	audit         core.AuditSink
 	ledger        core.AttemptLedger
 	requireLedger bool
+	traceStore    telemetry.Store
 	reqSeq        atomic.Uint64
 
 	activeMu    sync.Mutex
@@ -122,6 +124,11 @@ func (e *Engine) Snapshots() *SnapshotManager {
 func (e *Engine) SetLedger(ledger core.AttemptLedger, required bool) {
 	e.ledger = ledger
 	e.requireLedger = required
+}
+
+// SetTraceStore attaches the v1.4 Gateway-layer trace persistence sink (non-blocking, best-effort).
+func (e *Engine) SetTraceStore(store telemetry.Store) {
+	e.traceStore = store
 }
 
 // Close drains active snapshots and closes idle outbound transport connections.
@@ -300,6 +307,11 @@ func (e *Engine) executeSingleAttempt(
 
 	// Guarantee durable settlement (or pending_reconcile) and H06 OnUpstreamAttemptEnd for every started attempt.
 	defer func() {
+		if chTarget, ok := actx.Target(); ok {
+			rctx.recordAttemptMeta(chTarget.Channel)
+		} else {
+			rctx.recordAttemptMeta("")
+		}
 		if e.ledger != nil && intentPersisted {
 			u := actx.AttemptUsage()
 			outcome := actx.Outcome()
@@ -493,6 +505,7 @@ func (e *Engine) executeSingleAttempt(
 
 	commitAndWrite := func(sc *StreamContext, ev core.StreamEvent) error {
 		if !sc.Committed() {
+			rctx.MarkFirstByte()
 			sink.WriteHeaders(sc.ResponseStatus(), sc.ResponseHeaders())
 			sc.markCommitted()
 		}
@@ -764,10 +777,13 @@ func writeErrorResponseWithHeaders(sink ResponseWriterSink, err *core.GatewayErr
 
 func (e *Engine) runH01(rctx *RequestContext, pipeline *CompiledPipeline) Action {
 	for _, inst := range pipeline.HookChains[core.H01OnRequestHeaders] {
+		st := time.Now()
 		rctx.setCurrentHook(core.H01OnRequestHeaders)
 		for _, fn := range inst.h01 {
+			hSt := time.Now()
 			act := safeCallReq(func() Action { return fn(rctx) }, rctx.RequestID())
-			rctx.recordHook(HookExecutionRecord{Hook: core.H01OnRequestHeaders, InstanceID: inst.id, Action: act.Kind})
+			rctx.recordHook(HookExecutionRecord{Hook: core.H01OnRequestHeaders, InstanceID: inst.id, Action: act.Kind, DurationMicros: time.Since(hSt).Microseconds()})
+			_ = st
 			if verr := ValidateAction(core.H01OnRequestHeaders, act, false); verr != nil {
 				return Reject(verr.WithRequestID(rctx.RequestID()))
 			}
@@ -783,8 +799,9 @@ func (e *Engine) runH02(rctx *RequestContext, pipeline *CompiledPipeline) Action
 	for _, inst := range pipeline.HookChains[core.H02OnRequestReady] {
 		rctx.setCurrentHook(core.H02OnRequestReady)
 		for _, fn := range inst.h02 {
+			hSt := time.Now()
 			act := safeCallReq(func() Action { return fn(rctx) }, rctx.RequestID())
-			rctx.recordHook(HookExecutionRecord{Hook: core.H02OnRequestReady, InstanceID: inst.id, Action: act.Kind})
+			rctx.recordHook(HookExecutionRecord{Hook: core.H02OnRequestReady, InstanceID: inst.id, Action: act.Kind, DurationMicros: time.Since(hSt).Microseconds()})
 			if verr := ValidateAction(core.H02OnRequestReady, act, false); verr != nil {
 				return Reject(verr.WithRequestID(rctx.RequestID()))
 			}
@@ -801,8 +818,9 @@ func (e *Engine) runH03(actx *AttemptContext, pipeline *CompiledPipeline) Action
 	for _, inst := range pipeline.HookChains[core.H03BeforeUpstreamAttempt] {
 		rctx.setCurrentHook(core.H03BeforeUpstreamAttempt)
 		for _, fn := range inst.h03 {
+			hSt := time.Now()
 			act := safeCallReq(func() Action { return fn(actx) }, rctx.RequestID())
-			rctx.recordHook(HookExecutionRecord{Hook: core.H03BeforeUpstreamAttempt, InstanceID: inst.id, Action: act.Kind, AttemptIndex: actx.AttemptIndex()})
+			rctx.recordHook(HookExecutionRecord{Hook: core.H03BeforeUpstreamAttempt, InstanceID: inst.id, Action: act.Kind, AttemptIndex: actx.AttemptIndex(), DurationMicros: time.Since(hSt).Microseconds()})
 			if verr := ValidateAction(core.H03BeforeUpstreamAttempt, act, false); verr != nil {
 				return Reject(verr.WithRequestID(rctx.RequestID()))
 			}
@@ -819,8 +837,9 @@ func (e *Engine) runH11(actx *AttemptContext, pipeline *CompiledPipeline) Action
 	for _, inst := range pipeline.HookChains[core.H11OnUpstreamRequestReady] {
 		rctx.setCurrentHook(core.H11OnUpstreamRequestReady)
 		for _, fn := range inst.h11 {
+			hSt := time.Now()
 			act := safeCallReq(func() Action { return fn(actx) }, rctx.RequestID())
-			rctx.recordHook(HookExecutionRecord{Hook: core.H11OnUpstreamRequestReady, InstanceID: inst.id, Action: act.Kind, AttemptIndex: actx.AttemptIndex()})
+			rctx.recordHook(HookExecutionRecord{Hook: core.H11OnUpstreamRequestReady, InstanceID: inst.id, Action: act.Kind, AttemptIndex: actx.AttemptIndex(), DurationMicros: time.Since(hSt).Microseconds()})
 			if verr := ValidateAction(core.H11OnUpstreamRequestReady, act, false); verr != nil {
 				return Reject(verr.WithRequestID(rctx.RequestID()))
 			}
@@ -837,8 +856,9 @@ func (e *Engine) runH04(actx *AttemptContext, pipeline *CompiledPipeline) Action
 	for _, inst := range pipeline.HookChains[core.H04OnUpstreamHeaders] {
 		rctx.setCurrentHook(core.H04OnUpstreamHeaders)
 		for _, fn := range inst.h04 {
+			hSt := time.Now()
 			act := safeCallReq(func() Action { return fn(actx) }, rctx.RequestID())
-			rctx.recordHook(HookExecutionRecord{Hook: core.H04OnUpstreamHeaders, InstanceID: inst.id, Action: act.Kind, AttemptIndex: actx.AttemptIndex()})
+			rctx.recordHook(HookExecutionRecord{Hook: core.H04OnUpstreamHeaders, InstanceID: inst.id, Action: act.Kind, AttemptIndex: actx.AttemptIndex(), DurationMicros: time.Since(hSt).Microseconds()})
 			if verr := ValidateAction(core.H04OnUpstreamHeaders, act, false); verr != nil {
 				return Reject(verr.WithRequestID(rctx.RequestID()))
 			}
@@ -855,8 +875,9 @@ func (e *Engine) runH05(actx *AttemptContext, pipeline *CompiledPipeline, ev cor
 	for _, inst := range pipeline.HookChains[core.H05OnUpstreamData] {
 		rctx.setCurrentHook(core.H05OnUpstreamData)
 		for _, fn := range inst.h05 {
+			hSt := time.Now()
 			act := safeCallReq(func() Action { return fn(actx, ev.Clone()) }, rctx.RequestID())
-			rctx.recordHook(HookExecutionRecord{Hook: core.H05OnUpstreamData, InstanceID: inst.id, Action: act.Kind, AttemptIndex: actx.AttemptIndex()})
+			rctx.recordHook(HookExecutionRecord{Hook: core.H05OnUpstreamData, InstanceID: inst.id, Action: act.Kind, AttemptIndex: actx.AttemptIndex(), DurationMicros: time.Since(hSt).Microseconds()})
 			if verr := ValidateAction(core.H05OnUpstreamData, act, false); verr != nil {
 				return Reject(verr.WithRequestID(rctx.RequestID()))
 			}
@@ -875,8 +896,9 @@ func (e *Engine) runH06(actx *AttemptContext, pipeline *CompiledPipeline) bool {
 	for _, inst := range pipeline.HookChains[core.H06OnUpstreamAttemptEnd] {
 		rctx.setCurrentHook(core.H06OnUpstreamAttemptEnd)
 		for _, fn := range inst.h06 {
+			hSt := time.Now()
 			act := safeCallReq(func() Action { return fn(actx) }, rctx.RequestID())
-			rctx.recordHook(HookExecutionRecord{Hook: core.H06OnUpstreamAttemptEnd, InstanceID: inst.id, Action: act.Kind, AttemptIndex: actx.AttemptIndex()})
+			rctx.recordHook(HookExecutionRecord{Hook: core.H06OnUpstreamAttemptEnd, InstanceID: inst.id, Action: act.Kind, AttemptIndex: actx.AttemptIndex(), DurationMicros: time.Since(hSt).Microseconds()})
 			if verr := ValidateAction(core.H06OnUpstreamAttemptEnd, act, false); verr != nil {
 				// Cleanup errors are recorded, never skip subsequent cleanup handlers.
 				continue
@@ -894,8 +916,9 @@ func (e *Engine) runH07(sctx *StreamContext, pipeline *CompiledPipeline) Action 
 	for _, inst := range pipeline.HookChains[core.H07OnResponseHeaders] {
 		rctx.setCurrentHook(core.H07OnResponseHeaders)
 		for _, fn := range inst.h07 {
+			hSt := time.Now()
 			act := safeCallReq(func() Action { return fn(sctx) }, rctx.RequestID())
-			rctx.recordHook(HookExecutionRecord{Hook: core.H07OnResponseHeaders, InstanceID: inst.id, Action: act.Kind})
+			rctx.recordHook(HookExecutionRecord{Hook: core.H07OnResponseHeaders, InstanceID: inst.id, Action: act.Kind, DurationMicros: time.Since(hSt).Microseconds()})
 			if verr := ValidateAction(core.H07OnResponseHeaders, act, sctx.Committed()); verr != nil {
 				return Reject(verr.WithRequestID(rctx.RequestID()))
 			}
@@ -913,12 +936,17 @@ func (e *Engine) runH10Complete(rctx *RequestContext, pipeline *CompiledPipeline
 	for _, inst := range pipeline.HookChains[core.H10OnRequestComplete] {
 		rctx.setCurrentHook(core.H10OnRequestComplete)
 		for _, fn := range inst.h10 {
+			hSt := time.Now()
 			act := safeCallReq(func() Action { return fn(rctx) }, rctx.RequestID())
-			rctx.recordHook(HookExecutionRecord{Hook: core.H10OnRequestComplete, InstanceID: inst.id, Action: act.Kind})
+			rctx.recordHook(HookExecutionRecord{Hook: core.H10OnRequestComplete, InstanceID: inst.id, Action: act.Kind, DurationMicros: time.Since(hSt).Microseconds()})
 			if verr := ValidateAction(core.H10OnRequestComplete, act, true); verr != nil {
 				e.recordBaseAudit(context.Background(), rctx.RequestID(), rctx.Identity().TenantID, rctx.Identity().APIKeyID, rctx.PipelineID(), rctx.SnapshotVersion(), "h10_illegal_action", verr.Code)
 			}
 		}
+	}
+	if e.traceStore != nil {
+		rec := rctx.BuildGatewayTrace()
+		_ = e.traceStore.SaveGatewayTrace(context.Background(), rec)
 	}
 }
 

@@ -25,6 +25,7 @@ import (
 	"llm-gateway/internal/quota"
 	"llm-gateway/internal/replica"
 	"llm-gateway/internal/resources"
+	"llm-gateway/internal/telemetry"
 	"llm-gateway/internal/transport"
 	"llm-gateway/internal/web"
 	"llm-gateway/internal/worker"
@@ -168,11 +169,33 @@ func main() {
 		Enabled:       true,
 	})
 
+	var telStore telemetry.Store
+	if *pgDSN != "" {
+		pgTel, err := telemetry.NewPGStore(context.Background(), *pgDSN)
+		if err != nil {
+			log.Fatalf("init telemetry pg store: %v", err)
+		}
+		defer pgTel.Close()
+		telStore = pgTel
+		log.Printf("using PostgreSQL telemetry & scoped state store")
+	} else {
+		telStore = telemetry.NewMemoryStore()
+	}
+	telIngester := telemetry.NewIngester(telStore, 256, 24*time.Hour)
+	defer func() {
+		dctx, dcancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = telIngester.Close(dctx)
+		dcancel()
+	}()
+
 	sup, err := worker.NewSupervisor(filepath.Join(*bundlesDir, "sockets"), worker.ServiceDeps{
-		Metrics:   metrics,
-		Audit:     audit,
-		AuxClient: tr,
-		Resources: resReg,
+		Metrics:        metrics,
+		Audit:          audit,
+		AuxClient:      tr,
+		Resources:      resReg,
+		Telemetry:      telIngester,
+		TelemetryStore: telStore,
+		ReplicaID:      *replicaID,
 	})
 	if err != nil {
 		log.Fatalf("init worker supervisor: %v", err)
@@ -183,6 +206,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("init bundle store: %v", err)
 	}
+	bundleStore.SetTelemetryStore(telStore)
 	if err := bundleStore.RestoreOnStartup(context.Background()); err != nil {
 		log.Printf("WARNING: restore installed component packages: %v", err)
 	}
@@ -228,6 +252,7 @@ func main() {
 	}
 	engine := kernel.NewEngine(mgr, providers, tr, metrics, audit)
 	engine.SetLedger(ledger, true)
+	engine.SetTraceStore(telStore)
 
 	reloadFn := func() error {
 		newCfg, err := loadConfig()
@@ -251,6 +276,7 @@ func main() {
 	controlHandler.SetMode(*mode)
 	controlHandler.SetCredentialStore(creds)
 	controlHandler.SetV12Services(engine, bundleStore, sup, resReg, repStore, rec, *replicaID)
+	controlHandler.SetObservability(telStore, telIngester)
 	webHandler := web.Handler()
 
 	mux := http.NewServeMux()

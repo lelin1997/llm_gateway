@@ -22,6 +22,7 @@ import (
 
 	"llm-gateway/internal/core"
 	"llm-gateway/internal/kernel"
+	"llm-gateway/internal/telemetry"
 	"llm-gateway/internal/worker"
 	sdk "llm-gateway/pkg/componentsdk"
 )
@@ -79,6 +80,7 @@ type Store struct {
 	baseDir  string
 	reg      *kernel.Registry
 	sup      *worker.Supervisor
+	tel      telemetry.Store
 	syncHook ArtifactSyncHook
 
 	mu       sync.Mutex
@@ -109,6 +111,12 @@ func NewStore(baseDir string, reg *kernel.Registry, sup *worker.Supervisor) (*St
 func (s *Store) SetArtifactSyncHook(fn ArtifactSyncHook) {
 	s.mu.Lock()
 	s.syncHook = fn
+	s.mu.Unlock()
+}
+
+func (s *Store) SetTelemetryStore(st telemetry.Store) {
+	s.mu.Lock()
+	s.tel = st
 	s.mu.Unlock()
 }
 
@@ -362,6 +370,11 @@ func (s *Store) UploadZIPWithOptions(rawZip []byte, actor string, crossVerify bo
 		return PackageRecord{}, err
 	}
 
+	// Validate optional v1.4/v1.5 capabilities, observability metrics, state_views, and dashboard descriptor.
+	if err := core.ValidateComponentDescriptors(manifest.Capabilities, manifest.Observability, manifest.StateViews, manifest.Dashboard, jsonSchema); err != nil {
+		return PackageRecord{}, fmt.Errorf("invalid component observability/dashboard descriptor: %w", err)
+	}
+
 	// Verify optional checksums.sha256 entries against ZIP contents.
 	if csRaw, hasCS := files["checksums.sha256"]; hasCS {
 		if err := verifyChecksumsManifest(csRaw, files); err != nil {
@@ -531,14 +544,37 @@ func (s *Store) Install(ctx context.Context, id, version, actor string) (Package
 		return PackageRecord{}, err
 	}
 
+	descSnap := &telemetry.PackageDescriptorSnapshot{
+		ComponentID:   rec.ID,
+		Version:       rec.Version,
+		PackageDigest: rec.PackageDigest,
+		Schema:        rec.JSONSchema,
+		Capabilities:  append([]core.CapabilityDecl(nil), rec.Manifest.Capabilities...),
+		Observability: rec.Manifest.Observability,
+		StateViews:    append([]core.StateViewSpec(nil), rec.Manifest.StateViews...),
+		Dashboard:     rec.Manifest.Dashboard,
+	}
+	s.mu.Lock()
+	telStore := s.tel
+	s.mu.Unlock()
+	if telStore != nil {
+		if err := telStore.SaveDescriptor(ctx, *descSnap); err != nil {
+			return PackageRecord{}, fmt.Errorf("persist package descriptor %s: %w", key, err)
+		}
+	}
+
 	wSpec := worker.WorkerSpec{
 		ComponentID:       rec.ID,
 		Version:           rec.Version,
 		Digest:            rec.EntrypointDigest,
+		PackageDigest:     rec.PackageDigest,
 		BinaryPath:        entrypointPath,
 		PreferredProtocol: rec.Manifest.SDKProtocol,
 		DeclaredHooks:     hooks,
 		DeclaredServices:  append([]string(nil), rec.Manifest.Services...),
+		Capabilities:      append([]core.CapabilityDecl(nil), rec.Manifest.Capabilities...),
+		StateViews:        append([]core.StateViewSpec(nil), rec.Manifest.StateViews...),
+		Descriptor:        descSnap,
 		RequiresBefore:    append([]string(nil), rec.Manifest.RequiresBefore...),
 		AllowedFields:     allowedFields,
 		Schema:            rec.JSONSchema,

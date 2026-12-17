@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"llm-gateway/internal/core"
@@ -24,8 +25,9 @@ type WorkerComponent struct {
 	timeout    time.Duration
 	failClosed bool
 
-	mu     sync.RWMutex
-	handle *InstanceHandle
+	mu      sync.RWMutex
+	handle  *InstanceHandle
+	invSeq  atomic.Uint64
 }
 
 func NewWorkerComponent(instanceID string, spec WorkerSpec, cfg map[string]any, desc core.ComponentDescriptor, sup *Supervisor) *WorkerComponent {
@@ -208,9 +210,12 @@ func (w *WorkerComponent) invokeReq(rctx *kernel.RequestContext, hook core.HookI
 	id := rctx.Identity()
 	mask := h.HookMask(hook)
 	lRev, nRev := rctx.ContentRevisions()
+	invID := fmt.Sprintf("inv-%s-%d", rctx.RequestID(), w.invSeq.Add(1))
 	req := sdk.InvokeHookReq{
 		Hook:              sdk.HookID(hook),
 		RequestID:         rctx.RequestID(),
+		TraceID:           rctx.TraceID(),
+		InvocationID:      invID,
 		DeadlineUnixMilli: dlMs,
 		Identity:          toSDKIdentity(id),
 		ContentRevision:   lRev,
@@ -261,9 +266,14 @@ func (w *WorkerComponent) invokeAttempt(actx *kernel.AttemptContext, hook core.H
 
 	mask := h.HookMask(hook)
 	lRev, nRev := rctx.ContentRevisions()
+	invID := fmt.Sprintf("inv-%s-%d", rctx.RequestID(), w.invSeq.Add(1))
+	attemptID := fmt.Sprintf("%s:%d", rctx.RequestID(), actx.AttemptIndex())
 	req := sdk.InvokeHookReq{
 		Hook:              sdk.HookID(hook),
 		RequestID:         rctx.RequestID(),
+		TraceID:           rctx.TraceID(),
+		InvocationID:      invID,
+		AttemptID:         attemptID,
 		AttemptIndex:      actx.AttemptIndex(),
 		DeadlineUnixMilli: dlMs,
 		Identity:          toSDKIdentity(rctx.Identity()),
@@ -438,7 +448,7 @@ func applyRequestPatch(rctx *kernel.RequestContext, hook core.HookID, patch *sdk
 	if hook != core.H01OnRequestHeaders && (len(patch.SetReqHeaders) > 0 || len(patch.DelReqHeaders) > 0) {
 		return core.NewError(core.CodeIllegalAction, core.SourceKernel, fmt.Sprintf("request headers patch forbidden at %s", hook), false).WithRequestID(reqID)
 	}
-	if hook != core.H02OnRequestReady && patch.LogicalRequest != nil {
+	if hook != core.H02OnRequestReady && (patch.LogicalRequest != nil || patch.SetLogicalModel != "") {
 		return core.NewError(core.CodeIllegalAction, core.SourceKernel, fmt.Sprintf("logical request patch forbidden at %s", hook), false).WithRequestID(reqID)
 	}
 	if hook != core.H02OnRequestReady && patch.ApproveContent != nil {
@@ -473,6 +483,10 @@ func applyRequestPatch(rctx *kernel.RequestContext, hook core.HookID, patch *sdk
 			if err := rctx.SetLogicalRequest(fromSDKLogicalReq(patch.LogicalRequest)); err != nil {
 				return err
 			}
+		} else if patch.SetLogicalModel != "" {
+			if err := rctx.SetLogicalModel(patch.SetLogicalModel); err != nil {
+				return err
+			}
 		}
 		if patch.ApproveContent != nil {
 			rctx.ApproveContent(patch.ApproveContent.PolicyVersion, patch.ApproveContent.Digest)
@@ -497,14 +511,66 @@ func applyAttemptPatch(actx *kernel.AttemptContext, hook core.HookID, patch *sdk
 	}
 
 	if hook == core.H03BeforeUpstreamAttempt && patch.Target != nil {
-		// Merge with existing target if Worker didn't have transport details, preventing arbitrary URL override unless explicitly authorized via catalog
-		cur, _ := actx.Target()
-		cur.LogicalModel = patch.Target.LogicalModel
-		cur.Model = patch.Target.Model
-		cur.Channel = patch.Target.Channel
-		cur.Provider = patch.Target.Provider
-		if err := actx.SetTarget(cur); err != nil {
-			return err
+		cur, hasCur := actx.Target()
+		wantLogical := patch.Target.LogicalModel
+		if wantLogical == "" {
+			wantLogical = actx.Request().LogicalModel()
+		}
+		wantChannel := patch.Target.Channel
+		// When Worker switches channel or no upstream endpoint has been resolved yet, resolve strictly from Kernel's authorized ModelCatalog().
+		if wantChannel != "" && (!hasCur || cur.EndpointURL == "" || cur.Channel != wantChannel) {
+			catalog := actx.ModelCatalog()
+			var matched *core.ModelCatalogEntry
+			for i := range catalog {
+				e := &catalog[i]
+				if e.Channel != wantChannel {
+					continue
+				}
+				if e.LogicalModel == wantLogical {
+					matched = e
+					break
+				}
+				if matched == nil && e.LogicalModel == "*" {
+					matched = e
+				}
+			}
+			if matched == nil {
+				return core.NewError(core.CodePolicyViolation, core.SourceComponent, fmt.Sprintf("worker selected unauthorized or unknown channel %q for model %q", wantChannel, wantLogical), false).WithRequestID(reqID)
+			}
+			id := actx.Request().Identity()
+			if !id.AllowsModel(matched.Model) || !id.AllowsChannel(matched.Channel) {
+				return core.NewError(core.CodeModelUnauthorized, core.SourceComponent, fmt.Sprintf("tenant %q not authorized for channel %q / model %q", id.TenantID, matched.Channel, matched.Model), false).WithRequestID(reqID)
+			}
+			cur = core.Target{
+				LogicalModel:           wantLogical,
+				Model:                  matched.Model,
+				Channel:                matched.Channel,
+				Provider:               matched.Provider,
+				EndpointURL:            matched.EndpointURL,
+				CredentialRef:          matched.CredentialRef,
+				AuthHeader:             matched.AuthHeader,
+				AuthPrefix:             matched.AuthPrefix,
+				AllowPrivateAuthorized: matched.AllowPrivate,
+			}
+			if err := actx.SetTarget(cur); err != nil {
+				return err
+			}
+			// Re-establish target authorization strictly from Kernel's authorized ModelCatalog entry; quota reservation still requires downstream ModelRateLimit.
+			actx.MarkTargetAuthorized()
+		} else {
+			cur.LogicalModel = wantLogical
+			if patch.Target.Model != "" {
+				cur.Model = patch.Target.Model
+			}
+			if patch.Target.Channel != "" {
+				cur.Channel = patch.Target.Channel
+			}
+			if patch.Target.Provider != "" {
+				cur.Provider = patch.Target.Provider
+			}
+			if err := actx.SetTarget(cur); err != nil {
+				return err
+			}
 		}
 	}
 	if hook == core.H11OnUpstreamRequestReady {
@@ -628,6 +694,7 @@ func toSDKIdentity(id core.Identity) sdk.Identity {
 		SubjectID:         id.SubjectID,
 		APIKeyID:          id.APIKeyID,
 		Role:              string(id.Role),
+		GroupIDs:          append([]string(nil), id.GroupIDs...),
 		DefaultPipelineID: id.DefaultPipelineID,
 		AllowedModels:     append([]string(nil), id.AllowedModels...),
 		AllowedChannels:   append([]string(nil), id.AllowedChannels...),

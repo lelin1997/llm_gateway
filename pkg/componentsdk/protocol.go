@@ -18,6 +18,8 @@ const (
 
 	// MaxFramePayloadBytes caps any single IPC frame at 4 MiB to prevent unbounded memory growth.
 	MaxFramePayloadBytes = 4 << 20
+	// MaxTelemetryFrameBytes caps background Worker->Master telemetry batch frames so they never monopolize UDS writes.
+	MaxTelemetryFrameBytes = 128 << 10
 
 	frameHeaderSize       = 16
 	frameMagic0           = 'L'
@@ -51,8 +53,11 @@ const (
 	FrameCancel        FrameType = 11
 	FrameServiceReq    FrameType = 12
 	FrameServiceResp   FrameType = 13
-	FrameShutdownReq   FrameType = 14
-	FrameShutdownResp  FrameType = 15
+	FrameShutdownReq    FrameType = 14
+	FrameShutdownResp   FrameType = 15
+	FrameTelemetryBatch FrameType = 16 // Worker -> Master async low-priority telemetry batch (D78)
+	FrameStateReq       FrameType = 17 // Worker -> Master scoped business state read / CAS (D81, D83)
+	FrameStateResp      FrameType = 18
 )
 
 // HookID identifies one of the 11 Gateway Kernel Hooks.
@@ -221,21 +226,23 @@ func UnmarshalPayload(data []byte, dst any) error {
 type HandshakeReq struct {
 	ProtocolVersion    string   `json:"protocol_version"`
 	SupportedProtocols []string `json:"supported_protocols,omitempty"`
+	HostCapabilities   []string `json:"host_capabilities,omitempty"`
 	Generation         uint64   `json:"generation"`
 }
 
-// HandshakeResp returns the Worker's true compile-time metadata, mounted Hooks, and Handler field declarations.
+// HandshakeResp returns the Worker's true compile-time metadata, mounted Hooks, capabilities, and Handler field declarations.
 type HandshakeResp struct {
-	ComponentID     string             `json:"component_id"`
-	Version         string             `json:"version"`
-	ProtocolVersion string             `json:"protocol_version"`
-	Description     string             `json:"description"`
-	Hooks           []HookID           `json:"hooks"`
-	HandlerSpecs    []HandlerFieldDecl `json:"handler_specs,omitempty"`
-	Services        []string           `json:"services,omitempty"`
-	RequiresBefore  []string           `json:"requires_before,omitempty"`
-	Schema          map[string]any     `json:"schema,omitempty"`
-	PID             int                `json:"pid"`
+	ComponentID          string             `json:"component_id"`
+	Version              string             `json:"version"`
+	ProtocolVersion      string             `json:"protocol_version"`
+	Description          string             `json:"description"`
+	Hooks                []HookID           `json:"hooks"`
+	HandlerSpecs         []HandlerFieldDecl `json:"handler_specs,omitempty"`
+	Services             []string           `json:"services,omitempty"`
+	RequiredCapabilities []string           `json:"required_capabilities,omitempty"`
+	RequiresBefore       []string           `json:"requires_before,omitempty"`
+	Schema               map[string]any     `json:"schema,omitempty"`
+	PID                  int                `json:"pid"`
 }
 
 type HealthReq struct{}
@@ -305,6 +312,7 @@ type Identity struct {
 	SubjectID         string   `json:"subject_id"`
 	APIKeyID          string   `json:"api_key_id"`
 	Role              string   `json:"role"`
+	GroupIDs          []string `json:"group_ids,omitempty"`
 	DefaultPipelineID string   `json:"default_pipeline_id,omitempty"`
 	AllowedModels     []string `json:"allowed_models,omitempty"`
 	AllowedChannels   []string `json:"allowed_channels,omitempty"`
@@ -478,6 +486,11 @@ type InvokeHookReq struct {
 	InstanceID        string              `json:"instance_id"`
 	Generation        uint64              `json:"generation"`
 	RequestID         string              `json:"request_id"`
+	TraceID           string              `json:"trace_id,omitempty"`
+	InvocationID      string              `json:"invocation_id,omitempty"`
+	AttemptID         string              `json:"attempt_id,omitempty"`
+	ParentSpanID      string              `json:"parent_span_id,omitempty"`
+	Candidate         bool                `json:"candidate,omitempty"`
 	AttemptIndex      int                 `json:"attempt_index,omitempty"`
 	StreamID          string              `json:"stream_id,omitempty"`
 	DeadlineUnixMilli int64               `json:"deadline_unix_ms,omitempty"`
@@ -519,6 +532,7 @@ type ApprovalStamp struct {
 type HookPatch struct {
 	SetReqHeaders    map[string]string `json:"set_req_headers,omitempty"`
 	DelReqHeaders    []string          `json:"del_req_headers,omitempty"`
+	SetLogicalModel  string            `json:"set_logical_model,omitempty"`
 	LogicalRequest   *LogicalRequest   `json:"logical_request,omitempty"`
 	ApproveContent   *ApprovalStamp    `json:"approve_content,omitempty"`
 	Target           *Target           `json:"target,omitempty"`
@@ -539,6 +553,88 @@ type InvokeHookResp struct {
 type CancelCallMsg struct {
 	TargetCallID uint64 `json:"target_call_id"`
 	Reason       string `json:"reason,omitempty"`
+}
+
+// TelemetryLogItem represents one SDK-emitted structured component log over FrameTelemetryBatch.
+type TelemetryLogItem struct {
+	ID           string            `json:"id"`
+	Level        string            `json:"level"`
+	Message      string            `json:"message"`
+	Attrs        map[string]string `json:"attrs,omitempty"`
+	RequestID    string            `json:"request_id,omitempty"`
+	TraceID      string            `json:"trace_id,omitempty"`
+	InvocationID string            `json:"invocation_id,omitempty"`
+	AttemptID    string            `json:"attempt_id,omitempty"`
+	InstanceID   string            `json:"instance_id,omitempty"`
+	Candidate    bool              `json:"candidate,omitempty"`
+	TimestampMS  int64             `json:"ts_ms"`
+}
+
+// TelemetrySpanItem represents one SDK-emitted internal trace span linked by InvocationID/TraceID.
+type TelemetrySpanItem struct {
+	SpanID         string            `json:"span_id"`
+	ParentSpanID   string            `json:"parent_span_id,omitempty"`
+	Name           string            `json:"name"`
+	RequestID      string            `json:"request_id,omitempty"`
+	TraceID        string            `json:"trace_id,omitempty"`
+	InvocationID   string            `json:"invocation_id,omitempty"`
+	AttemptID      string            `json:"attempt_id,omitempty"`
+	InstanceID     string            `json:"instance_id,omitempty"`
+	StartUnixNano  int64             `json:"start_ns"`
+	DurationMicros int64             `json:"duration_us"`
+	Status         string            `json:"status"` // ok | error
+	StatusMessage  string            `json:"status_message,omitempty"`
+	Attrs          map[string]string `json:"attrs,omitempty"`
+}
+
+// TelemetryMetricItem represents one locally aggregated Counter/Gauge/Histogram point emitted over FrameTelemetryBatch.
+type TelemetryMetricItem struct {
+	MetricName    string            `json:"metric_name"`
+	MetricType    string            `json:"metric_type"` // counter | gauge | histogram
+	InstanceID    string            `json:"instance_id"`
+	TenantScope   string            `json:"tenant_scope,omitempty"`
+	Dimensions    map[string]string `json:"dimensions,omitempty"`
+	BucketUnixSec int64             `json:"bucket_sec"`
+	Count         int64             `json:"count"`
+	Value         float64           `json:"value"`
+	Min           float64           `json:"min"`
+	Max           float64           `json:"max"`
+	HistBounds    []float64         `json:"hist_bounds,omitempty"`
+	HistCounts    []int64           `json:"hist_counts,omitempty"`
+	Candidate     bool              `json:"candidate,omitempty"`
+}
+
+// TelemetryBatchMsg is the asynchronous low-priority Worker -> Master telemetry payload (max 128 KiB).
+type TelemetryBatchMsg struct {
+	BatchID    string                `json:"batch_id"`
+	InstanceID string                `json:"instance_id,omitempty"`
+	Logs       []TelemetryLogItem    `json:"logs,omitempty"`
+	Spans      []TelemetrySpanItem   `json:"spans,omitempty"`
+	Metrics    []TelemetryMetricItem `json:"metrics,omitempty"`
+}
+
+// StateOpReq executes a scoped business state read or CompareAndSet via Core Services State (D81, D83).
+type StateOpReq struct {
+	Op            string         `json:"op"` // get | cas
+	InstanceID    string         `json:"instance_id"`
+	RequestID     string         `json:"request_id,omitempty"`
+	TenantScope   string         `json:"tenant_scope,omitempty"`
+	StateKey      string         `json:"state_key"`
+	ReleaseID     string         `json:"release_id,omitempty"`
+	SchemaVersion string         `json:"schema_version,omitempty"`
+	ExpectedRev   int64          `json:"expected_rev,omitempty"`
+	Payload       map[string]any `json:"payload,omitempty"`
+}
+
+// StateOpResp returns the scoped state payload, monotonic revision, or conflict/error details.
+type StateOpResp struct {
+	OK        bool           `json:"ok"`
+	Found     bool           `json:"found,omitempty"`
+	Revision  int64          `json:"revision,omitempty"`
+	Payload   map[string]any `json:"payload,omitempty"`
+	Conflict  bool           `json:"conflict,omitempty"`
+	ErrorCode string         `json:"error_code,omitempty"`
+	Error     string         `json:"error,omitempty"`
 }
 
 // ServiceCallReq executes a bounded Core Service reverse RPC from Worker -> Master.

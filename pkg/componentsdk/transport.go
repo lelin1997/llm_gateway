@@ -13,26 +13,36 @@ import (
 type RequestHandler func(ctx context.Context, frame Frame) (Frame, bool, error)
 
 // MuxConn runs full-duplex multiplexed RPC over a single persistent stream connection (UDS).
-// Both sides may initiate correlated RPCs concurrently (e.g. Master Hook call + Worker Reverse Service RPC).
+// Both sides may initiate correlated RPCs concurrently; a dedicated single writer enforces strict
+// priority so Control / Hook / State RPCs always take precedence over background Telemetry batches.
+type writeReq struct {
+	frame Frame
+	errCh chan error
+}
+
 type MuxConn struct {
-	conn     net.Conn
-	handler  RequestHandler
-	writeMu  sync.Mutex
-	pendMu   sync.Mutex
-	pending  map[uint64]chan Frame
-	nextID   atomic.Uint64
-	closeCh  chan struct{}
-	closeErr atomic.Value
-	once     sync.Once
+	conn        net.Conn
+	handler     RequestHandler
+	highWriteCh chan writeReq
+	lowWriteCh  chan Frame
+	pendMu      sync.Mutex
+	pending     map[uint64]chan Frame
+	nextID      atomic.Uint64
+	closeCh     chan struct{}
+	closeErr    atomic.Value
+	once        sync.Once
 }
 
 func NewMuxConn(conn net.Conn, handler RequestHandler) *MuxConn {
 	m := &MuxConn{
-		conn:    conn,
-		handler: handler,
-		pending: make(map[uint64]chan Frame),
-		closeCh: make(chan struct{}),
+		conn:        conn,
+		handler:     handler,
+		highWriteCh: make(chan writeReq, 256),
+		lowWriteCh:  make(chan Frame, 64),
+		pending:     make(map[uint64]chan Frame),
+		closeCh:     make(chan struct{}),
 	}
+	go m.writeLoop()
 	go m.readLoop()
 	return m
 }
@@ -61,10 +71,72 @@ func (m *MuxConn) closeWithErr(err error) {
 	})
 }
 
+func (m *MuxConn) writeLoop() {
+	for {
+		// Always drain high-priority Control / Hook / State frames first.
+		select {
+		case <-m.closeCh:
+			return
+		case req := <-m.highWriteCh:
+			err := WriteFrame(m.conn, req.frame)
+			req.errCh <- err
+			if err != nil {
+				m.closeWithErr(err)
+				return
+			}
+		default:
+			select {
+			case <-m.closeCh:
+				return
+			case req := <-m.highWriteCh:
+				err := WriteFrame(m.conn, req.frame)
+				req.errCh <- err
+				if err != nil {
+					m.closeWithErr(err)
+					return
+				}
+			case lf := <-m.lowWriteCh:
+				if err := WriteFrame(m.conn, lf); err != nil {
+					m.closeWithErr(err)
+					return
+				}
+			}
+		}
+	}
+}
+
 func (m *MuxConn) writeFrame(f Frame) error {
-	m.writeMu.Lock()
-	defer m.writeMu.Unlock()
-	return WriteFrame(m.conn, f)
+	req := writeReq{frame: f, errCh: make(chan error, 1)}
+	select {
+	case <-m.closeCh:
+		return errors.New("ipc connection closed")
+	case m.highWriteCh <- req:
+	}
+	select {
+	case err := <-req.errCh:
+		return err
+	case <-m.closeCh:
+		return errors.New("ipc connection closed")
+	}
+}
+
+// NotifyLowPriority queues a background telemetry frame without blocking callers or starving business RPCs.
+// Returns false immediately when the low-priority channel is saturated or connection is closed.
+func (m *MuxConn) NotifyLowPriority(ftype FrameType, ver uint8, payload []byte) bool {
+	if m == nil || len(payload) > MaxTelemetryFrameBytes {
+		return false
+	}
+	select {
+	case <-m.closeCh:
+		return false
+	default:
+	}
+	select {
+	case m.lowWriteCh <- Frame{Type: ftype, Version: ver, CallID: 0, Payload: payload}:
+		return true
+	default:
+		return false
+	}
 }
 
 // Call sends reqType with reqPayload and blocks until correlated response or ctx cancellation.
@@ -224,7 +296,7 @@ func (m *MuxConn) readLoop() {
 
 func isResponseFrame(t FrameType) bool {
 	switch t {
-	case FrameHandshakeResp, FrameHealthResp, FrameConfigureResp, FrameReleaseResp, FrameHookResp, FrameServiceResp, FrameShutdownResp:
+	case FrameHandshakeResp, FrameHealthResp, FrameConfigureResp, FrameReleaseResp, FrameHookResp, FrameServiceResp, FrameShutdownResp, FrameStateResp:
 		return true
 	default:
 		return false

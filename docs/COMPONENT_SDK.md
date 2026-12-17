@@ -62,3 +62,18 @@ CI automation helper: [build-component-multiarch.sh](file:///Users/lelin/antigra
 2. [secret_guard_worker](file:///Users/lelin/antigravity/llm-gateway/examples/components/secret_guard_worker/main.go): Fail-closed SecretGuard Worker (`sdk_protocol: "2"`, `H02` `FieldLogicalRequestBody` + `H11` `FieldNativeRequestBody`).
 3. [sse_buf_worker](file:///Users/lelin/antigravity/llm-gateway/examples/components/sse_buf_worker/main.go): Cascading `H08`/`H09` SSE filter Worker declaring `FieldResponseEventMeta` + `FieldResponseEventRaw`.
 4. [noop_bench_worker](file:///Users/lelin/antigravity/llm-gateway/examples/components/noop_bench_worker/main.go): Multi-mode ablation benchmark Worker (`meta` / `body` / `legacy` controlled via `-ldflags "-X main.noopFieldMode=..."`).
+5. [canary_router_worker](file:///Users/lelin/antigravity/llm-gateway/examples/components/canary_router_worker/main.go): Full v1.4/v1.5 reference Component ZIP implementing `model` (`ctx.SetLogicalModel` at H02) & `channel` (`ctx.SetTarget` at H03), `GroupIDs`/allowlist/exclude/sticky session split, `ctx.Log`, `ctx.Trace`, `ctx.Metrics` (Counter/Gauge/Histogram), `ctx.State.Get`/`CompareAndSet("release_view", ...)`, and all 7 generic Dashboard widgets.
+
+## 6. v1.4 / v1.5 Observability, Capabilities & ScopedState SDK (`D73`–`D83`)
+
+1. **HookContext Telemetry & State API (`pkg/componentsdk/observability.go`)**:
+   - `ctx.Log.Debug/Info/Warn/Error(msg, kv...)`: Structured logs sanitized via `SanitizeSDKString` (secrets redacted, newlines stripped) and buffered in bounded async queue (`512` logs, flushed every `500ms` or `64` items, drained gracefully via `Drain(800ms)`).
+   - `sp := ctx.Trace.Start(name, kv...)` -> `sp.SetAttr(k, v)`, `sp.RecordError(err)`, `sp.End()`: Nested Worker-internal spans linked to Master `TraceID`/`InvocationID`/`AttemptID`, measured with Go monotonic clocks inside the Worker.
+   - `ctx.Metrics` (aliased as `ctx.Stats`): `Counter(name).With(kv...).Add(v)`, `Gauge(name).Set(v)`, `Histogram(name, bounds...).Observe(v)`. Aggregates per-minute in-process, filters high-cardinality/secret label keys (`request_id`, `trace_id`, `authorization`, `api_key`, etc.), and discards `NaN`/`Inf`.
+   - `ctx.State.Get(stateKey)` / `ctx.State.CompareAndSet(stateKey, expectedRev, releaseID, schemaVersion, payload)`: Authoritative optimistic-CAS scoped state persisted by Master (`MemoryStore` / PostgreSQL `gateway_component_states`); returns `sdk.ErrStateRevisionConflict` on stale revision.
+   - `ctx.SetLogicalModel(model)`: Lightweight H02 model rewrite without cloning request messages; `ctx.Identity().GroupIDs` exposes caller groups.
+2. **Self-Describing `manifest.yaml` Descriptors**:
+   - `capabilities`: `[{name, version, required}]` (`telemetry_batch@1`, `scoped_state@1`, ...).
+   - `observability.metrics`: `counter|gauge|histogram` descriptors, `unit`, `semantic_version`, `aggregation` (`sum|latest|max|min|avg|per_replica|bucket_merge`), `buckets`, and bounded `dimensions`.
+   - `state_views`: `[name, schema_version, tenant_scoped, fields]` (`secret: true` fields rejected for UI display).
+   - `dashboard`: Up to 32 read-only generic widgets of types `number|timeseries|distribution|table|progress|status|steps` backed strictly by `config`, `metric`, or `state` (`ValidateComponentDescriptors` blocks HTML/XSS/`$.`/SQL/undeclared refs).
