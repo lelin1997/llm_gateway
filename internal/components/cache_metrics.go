@@ -17,7 +17,7 @@ func CacheMetricsDescriptor() core.ComponentDescriptor {
 	return core.ComponentDescriptor{
 		Type:         CacheMetricsType,
 		Version:      "1.0.0",
-		Description:  "Records provider-reported prompt/cached token metrics and cache hit ratio",
+		Description:  "缓存命中统计器，记录上游返回的 Prompt 缓存命中 Token 数与缓存命中率",
 		Schema:       core.ConfigSchema{},
 		MountedHooks: []core.HookID{core.H06OnUpstreamAttemptEnd, core.H10OnRequestComplete},
 	}

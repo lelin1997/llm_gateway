@@ -23,11 +23,11 @@ func MandatoryGuardDescriptor() core.ComponentDescriptor {
 	return core.ComponentDescriptor{
 		Type:        MandatoryGuardType,
 		Version:     "1.0.0",
-		Description: "Mandatory safety guard validating request and streaming output content",
+		Description: "强制安全护栏，对请求入参和流式输出执行敏感规则拦截（不可移除或绕过）",
 		Schema: core.ConfigSchema{
 			Fields: []core.FieldSchema{
-				{Name: "policy_version", Type: core.FieldString, Default: "v1", Description: "Active security policy version"},
-				{Name: "blocked_patterns", Type: core.FieldStringSlice, Default: []string{"BLOCK_ME"}, Description: "Forbidden content patterns"},
+				{Name: "policy_version", Type: core.FieldString, Default: "v1", Description: "当前生效的安全策略版本"},
+				{Name: "blocked_patterns", Type: core.FieldStringSlice, Default: []string{"BLOCK_ME"}, Description: "需要拦截的禁用内容关键词或模式列表"},
 			},
 		},
 		MountedHooks: []core.HookID{

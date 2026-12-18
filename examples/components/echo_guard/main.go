@@ -167,7 +167,7 @@ func main() {
 	sdk.Serve(sdk.ComponentSpec{
 		ID:          "echo_guard",
 		Version:     componentVersion,
-		Description: "Independent Worker component demonstrating multi-hook IPC, JSON Schema forms, detector RPC, and v1/v2 upgrades",
+		Description: "多 Hook 示例 Worker 组件：演示独立进程 IPC、Schema 自动表单、外部检测调用与热升级流程",
 		Schema:      schema,
 		Services:    []string{"approved_detector_call", "inc_metric", "record_audit"},
 		Factory: func(instanceID string, cfg map[string]any) (sdk.Component, error) {

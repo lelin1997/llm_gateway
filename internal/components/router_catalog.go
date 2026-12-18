@@ -43,7 +43,7 @@ func RouterCatalogDescriptor() core.ComponentDescriptor {
 	return core.ComponentDescriptor{
 		Type:        RouterCatalogType,
 		Version:     "1.1.0",
-		Description: "Logical-model to channel/endpoint catalog router with priority, round_robin, weighted, lowest_cost, and circuit breaker",
+		Description: "模型目录路由器，按优先级、加权、轮询或最低成本将逻辑模型调度到上游渠道，并内置熔断保护",
 		Schema: core.ConfigSchema{
 			Fields: []core.FieldSchema{
 				{
@@ -51,7 +51,7 @@ func RouterCatalogDescriptor() core.ComponentDescriptor {
 					Type:        core.FieldString,
 					Default:     "priority",
 					Enum:        []string{"priority", "round_robin", "weighted", "lowest_cost"},
-					Description: "Candidate selection strategy",
+					Description: "上游候选渠道选择策略（优先级 / 轮询 / 加权 / 最低成本）",
 				},
 				{
 					Name:        "cooldown_seconds",
@@ -59,7 +59,7 @@ func RouterCatalogDescriptor() core.ComponentDescriptor {
 					Default:     10,
 					Min:         core.PtrFloat64(1),
 					Max:         core.PtrFloat64(3600),
-					Description: "Circuit breaker open cooldown duration in seconds",
+					Description: "熔断器触发后的冷却恢复时长（秒）",
 				},
 				{
 					Name:        "failure_threshold",
@@ -67,7 +67,7 @@ func RouterCatalogDescriptor() core.ComponentDescriptor {
 					Default:     2,
 					Min:         core.PtrFloat64(1),
 					Max:         core.PtrFloat64(100),
-					Description: "Consecutive failures before opening circuit breaker",
+					Description: "连续失败多少次后触发渠道熔断",
 				},
 				{
 					Name:        "half_open_probes",
@@ -75,13 +75,13 @@ func RouterCatalogDescriptor() core.ComponentDescriptor {
 					Default:     1,
 					Min:         core.PtrFloat64(1),
 					Max:         core.PtrFloat64(10),
-					Description: "Concurrent probe requests allowed in half-open state",
+					Description: "半开探测阶段允许放行的并发试探请求数",
 				},
 				{
 					Name:        "routes",
 					Type:        core.FieldObject,
 					Required:    false,
-					Description: "Optional pipeline-local overrides (map of logical_model -> []CatalogCandidate); global model_catalog entries are loaded automatically",
+					Description: "可选 Pipeline 局部路由覆盖；全局模型目录会自动加载",
 				},
 			},
 		},

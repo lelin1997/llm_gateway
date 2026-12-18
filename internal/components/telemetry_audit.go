@@ -19,7 +19,7 @@ func TelemetryAuditDescriptor() core.ComponentDescriptor {
 	return core.ComponentDescriptor{
 		Type:        TelemetryAuditType,
 		Version:     "1.0.0",
-		Description: "Sanitized request/attempt metrics and audit logger",
+		Description: "遥测与审计记录器，脱敏采集请求指标、耗时与安全审计事件",
 		Schema: core.ConfigSchema{
 			Fields: []core.FieldSchema{},
 		},

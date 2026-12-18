@@ -10,4 +10,4 @@ services:
   - inc_metric
   - record_audit
 schema: config.schema.json
-description: Independent Worker SecretGuard using approved detector resources and H02->H11 revision check
+description: 独立进程敏感信息检测组件：通过受信外部检测服务拦截请求与响应中的敏感内容，并执行 H02→H11 篡改复核

@@ -143,7 +143,7 @@ func main() {
 	sdk.Serve(sdk.ComponentSpec{
 		ID:          "secret_guard_worker",
 		Version:     "1.0.0",
-		Description: "Independent Worker SecretGuard consuming approved detector resources with H02->H11 revision check",
+		Description: "独立进程敏感信息检测组件：通过受信外部检测服务拦截请求与响应中的敏感内容，并执行 H02→H11 篡改复核",
 		Schema:      schema,
 		Services:    []string{"approved_detector_call", "inc_metric", "record_audit"},
 		Factory: func(instanceID string, cfg map[string]any) (sdk.Component, error) {

@@ -24,11 +24,11 @@ func TrafficCanaryDescriptor() core.ComponentDescriptor {
 	return core.ComponentDescriptor{
 		Type:        TrafficCanaryType,
 		Version:     "1.0.0",
-		Description: "Deterministic percentage and tenant allowlist canary model router",
+		Description: "内置轻量灰度分流器，按固定比例或租户白名单将指定模型流量切分到灰度目标",
 		Schema: core.ConfigSchema{
 			Fields: []core.FieldSchema{
-				{Name: "source_model", Type: core.FieldString, Required: true, Description: "Baseline model eligible for canary split"},
-				{Name: "canary_model", Type: core.FieldString, Required: true, Description: "Target canary model"},
+				{Name: "source_model", Type: core.FieldString, Required: true, Description: "参与灰度分流的入口基础模型名"},
+				{Name: "canary_model", Type: core.FieldString, Required: true, Description: "命中灰度后切换到的新目标模型名"},
 				{Name: "canary_percent", Type: core.FieldInt, Default: 10, Min: core.PtrFloat64(0), Max: core.PtrFloat64(100)},
 				{Name: "canary_tenants", Type: core.FieldStringSlice, Default: []string{}},
 			},

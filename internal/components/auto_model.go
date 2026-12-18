@@ -30,10 +30,10 @@ func AutoModelDescriptor() core.ComponentDescriptor {
 	return core.ComponentDescriptor{
 		Type:        AutoModelType,
 		Version:     "1.0.0",
-		Description: "Rule-based request classifier and capability/permission-aware Auto Model selector",
+		Description: "智能模型选择器，按规则分类请求并结合模型能力与租户权限自动匹配合适模型",
 		Schema: core.ConfigSchema{
 			Fields: []core.FieldSchema{
-				{Name: "trigger_model", Type: core.FieldString, Default: "auto", Description: "Logical model alias triggering Auto Model selection"},
+				{Name: "trigger_model", Type: core.FieldString, Default: "auto", Description: "触发自动选型的入口逻辑模型别名"},
 				{Name: "long_context_chars", Type: core.FieldInt, Default: 4000, Min: core.PtrFloat64(100), Max: core.PtrFloat64(1000000)},
 				{Name: "simple_models", Type: core.FieldStringSlice, Default: []string{"gpt-4o-mini"}},
 				{Name: "code_models", Type: core.FieldStringSlice, Default: []string{"claude-3-5-sonnet", "gpt-4o-mini"}},

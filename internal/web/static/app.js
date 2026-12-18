@@ -112,6 +112,32 @@
     caller: "调用方"
   };
 
+  const COMPONENT_TITLES_ZH = {
+    mandatory_guard: "强制安全护栏",
+    router_catalog: "模型目录路由",
+    router_basic: "基础候选路由",
+    request_cost_predictor: "请求成本预估",
+    model_ratelimit: "模型限流保护",
+    quota_guard: "分布式配额守卫",
+    telemetry_audit: "遥测与审计日志",
+    secret_guard: "敏感信息检测 (DLP)",
+    secret_guard_worker: "敏感信息检测 Worker",
+    auto_model: "智能模型选择",
+    task_interrupt: "长任务超时中断",
+    traffic_canary: "内置灰度分流",
+    canary_router_worker: "多模型灰度路由",
+    cache_metrics: "缓存命中统计",
+    cache_mock: "模拟响应缓存",
+    sse_buffer_filter: "SSE 流式缓冲过滤",
+    echo_guard: "多 Hook 示例组件",
+    sse_buf_worker: "SSE 流式缓冲 Worker",
+    noop_bench_worker: "IPC 基准测试组件"
+  };
+
+  function componentDisplayName(compType) {
+    return COMPONENT_TITLES_ZH[compType] || compType || "-";
+  }
+
   // ===== DOM 工具（严格禁止危险 HTML 注入，仅使用受控 DOM API）=====
   function $(id) {
     return document.getElementById(id);
@@ -1970,7 +1996,7 @@
       actionCell.appendChild(detailBtn);
 
       if (isPlatformAdmin()) {
-        const editBtn = el("button", "btn btn-secondary btn-sm", "配置");
+        const editBtn = el("button", "btn btn-secondary btn-sm", "修改");
         editBtn.type = "button";
         editBtn.addEventListener("click", function () {
           if (!desc) {
@@ -1991,11 +2017,11 @@
           });
         }
 
-        const delBtn = el("button", "btn btn-danger-outline btn-sm", "移除");
+        const delBtn = el("button", "btn btn-danger-outline btn-sm", "删除");
         delBtn.type = "button";
         delBtn.disabled = isMandatory;
         if (isMandatory) {
-          delBtn.title = "平台强制组件不可移除";
+          delBtn.title = "平台强制组件不可删除";
         } else {
           delBtn.addEventListener("click", function () {
             confirmDeleteComponent(state.selectedPipelineId, inst);
@@ -2007,16 +2033,20 @@
         actionCell.appendChild(delBtn);
       }
 
+      const compCell = el("div", "cell-stack");
+      compCell.appendChild(el("span", "", componentDisplayName(inst.type)));
+      compCell.appendChild(el("span", "mono text-sm muted", inst.type));
+
       return [
         el("span", "mono", inst.id),
-        el("span", "mono", inst.type),
+        compCell,
         statusCell,
         el("span", "mono text-sm muted", hookText),
         actionCell
       ];
     });
 
-    panel.appendChild(buildTable(["实例 ID", "组件类型", "状态", "挂载 Hook", "操作"], rows, {
+    panel.appendChild(buildTable(["实例 ID", "组件", "状态", "挂载 Hook", "操作"], rows, {
       emptyText: "当前 Pipeline 暂无匹配的组件实例，可前往「插件市场」接入新组件。"
     }));
     container.appendChild(panel);
@@ -2030,61 +2060,122 @@
       if (componentCategoryFilter !== "全部" && cat !== componentCategoryFilter) return false;
       if (!q) return true;
       return String(d.type || "").toLowerCase().includes(q) ||
+        componentDisplayName(d.type).toLowerCase().includes(q) ||
         String(d.description || "").toLowerCase().includes(q) ||
         cat.toLowerCase().includes(q);
     });
 
     if (filtered.length === 0) {
-      container.appendChild(el("div", "panel empty-state", "没有匹配当前筛选条件的编译期组件。"));
+      container.appendChild(el("div", "panel empty-state", "没有匹配当前筛选条件的组件。"));
       return;
     }
+
+    let pipeInsts = [];
+    if (state.activeConfig && state.activeConfig.pipelines) {
+      const p = state.activeConfig.pipelines.find(function (it) { return it.id === state.selectedPipelineId; });
+      pipeInsts = (p && p.components) || [];
+    } else {
+      const ch = (state.pipelinesData && state.pipelinesData.chains || []).find(function (it) { return it.pipeline_id === state.selectedPipelineId; });
+      pipeInsts = (ch && ch.components) || [];
+    }
+
+    const pkgByID = {};
+    (state.packages || []).forEach(function (pkg) {
+      if (!pkgByID[pkg.id] || pkg.status === "installed") {
+        pkgByID[pkg.id] = pkg;
+      }
+    });
 
     const grid = el("div", "plugin-grid");
     filtered.forEach(function (d) {
       const card = el("div", "plugin-card");
       const top = el("div");
+      const mountedInsts = pipeInsts.filter(function (it) { return it.type === d.type; });
+      const isMandatory = mandatoryList.includes(d.type);
+      const matchedPkg = d.source === "worker_zip" ? pkgByID[d.type] : null;
 
       const head = el("div", "plugin-head");
       const titleBox = el("div");
-      titleBox.appendChild(el("h4", "plugin-name", d.type));
+      titleBox.appendChild(el("h4", "plugin-name", componentDisplayName(d.type)));
       const srcLabel = d.source === "worker_zip" ? "Worker ZIP" : "内置";
-      titleBox.appendChild(el("div", "plugin-type", "v" + (d.version || "1") + " · " + categorizeComponent(d) + " · " + srcLabel));
+      titleBox.appendChild(el("div", "plugin-type", d.type + " · v" + (d.version || "1") + " · " + categorizeComponent(d) + " · " + srcLabel));
       head.appendChild(titleBox);
-      if (mandatoryList.includes(d.type)) {
+      if (isMandatory) {
         head.appendChild(buildStatusTag("强制组件", "mandatory"));
+      } else if (mountedInsts.length > 0) {
+        head.appendChild(buildStatusTag("已挂载 " + mountedInsts.length, "ok"));
       } else if (d.source === "worker_zip") {
-        head.appendChild(buildStatusTag("ZIP Worker", "ok"));
+        head.appendChild(buildStatusTag("ZIP Worker", "neutral"));
       }
       top.appendChild(head);
 
-      top.appendChild(el("p", "plugin-desc", d.description || "无描述"));
+      top.appendChild(el("p", "plugin-desc", d.description || "暂无组件说明"));
 
       const hookList = (d.mounted_hooks || []).map(function (hk) {
         return HOOK_NAMES[hk] || hk;
       });
       top.appendChild(el("div", "hook-line", "Hook: " + (hookList.length ? hookList.join(" · ") : "-")));
+      if (mountedInsts.length > 0) {
+        top.appendChild(el("div", "text-sm muted", "当前 Pipeline 实例: " + mountedInsts.map(function (it) { return it.id; }).join(", ")));
+      }
       card.appendChild(top);
 
       const foot = el("div", "plugin-foot");
       const jsProps = (d.json_schema && d.json_schema.properties) || {};
       const fieldCount = Object.keys(jsProps).length || ((d.schema && d.schema.fields && d.schema.fields.length) || 0);
-      const hasRequired = Boolean((d.json_schema && Array.isArray(d.json_schema.required) && d.json_schema.required.length > 0) ||
-        ((d.schema && d.schema.fields) || []).some(function (f) { return Boolean(f.required); }));
-      foot.appendChild(el("span", "text-sm muted", "配置项: " + fieldCount + " 个字段" + (hasRequired ? " · 含外部/必填配置" : "")));
+      foot.appendChild(el("span", "text-sm muted", fieldCount > 0 ? ("配置项 " + fieldCount + " 个") : "无额外配置项"));
 
       const btns = el("div", "row-actions");
-      const schemaBtn = el("button", "btn btn-secondary btn-sm", "查看 Schema");
+      const schemaBtn = el("button", "btn btn-secondary btn-sm", "Schema");
       schemaBtn.type = "button";
       schemaBtn.addEventListener("click", function () { openSchemaDrawer(d); });
       btns.appendChild(schemaBtn);
 
       if (isPlatformAdmin()) {
-        const addBtn = el("button", "btn btn-primary btn-sm", "接入到 Pipeline");
-        addBtn.type = "button";
-        addBtn.addEventListener("click", function () {
-          openComponentDrawer("add", state.selectedPipelineId, d, null);
-        });
-        btns.appendChild(addBtn);
+        if (mountedInsts.length > 0) {
+          const primaryInst = mountedInsts[0];
+          const editBtn = el("button", "btn btn-secondary btn-sm", "修改");
+          editBtn.type = "button";
+          editBtn.addEventListener("click", function () {
+            openComponentDrawer("edit", state.selectedPipelineId, d, primaryInst);
+          });
+          btns.appendChild(editBtn);
+
+          if (!isMandatory) {
+            const delBtn = el("button", "btn btn-danger-outline btn-sm", "删除");
+            delBtn.type = "button";
+            delBtn.addEventListener("click", function () {
+              confirmDeleteComponent(state.selectedPipelineId, primaryInst);
+            });
+            btns.appendChild(delBtn);
+          }
+
+          const addMoreBtn = el("button", "btn btn-secondary btn-sm", "+ 新增");
+          addMoreBtn.type = "button";
+          addMoreBtn.addEventListener("click", function () {
+            openComponentDrawer("add", state.selectedPipelineId, d, null);
+          });
+          btns.appendChild(addMoreBtn);
+        } else {
+          const addBtn = el("button", "btn btn-primary btn-sm", "接入到 Pipeline");
+          addBtn.type = "button";
+          addBtn.addEventListener("click", function () {
+            openComponentDrawer("add", state.selectedPipelineId, d, null);
+          });
+          btns.appendChild(addBtn);
+        }
+
+        if (matchedPkg) {
+          const defBtn = el("button", "btn btn-secondary btn-sm", "默认配置");
+          defBtn.type = "button";
+          defBtn.addEventListener("click", function () { openPackageDefaultConfigDrawer(matchedPkg); });
+          btns.appendChild(defBtn);
+
+          const uninstBtn = el("button", "btn btn-danger-outline btn-sm", "卸载包");
+          uninstBtn.type = "button";
+          uninstBtn.addEventListener("click", function () { confirmUninstallPackage(matchedPkg); });
+          btns.appendChild(uninstBtn);
+        }
       }
 
       foot.appendChild(btns);
@@ -2094,11 +2185,28 @@
     container.appendChild(grid);
   }
 
+  async function confirmUninstallPackage(pkg) {
+    const ok = await showConfirm({
+      title: "卸载组件安装包",
+      message: "确定卸载组件包「" + pkg.id + "@" + pkg.version + "」吗？若当前快照仍在引用此包，操作将被安全拒绝。",
+      confirmText: "确认卸载",
+      danger: true
+    });
+    if (!ok) return;
+    try {
+      await apiFetch("/api/v1/packages/uninstall", { method: "POST", json: { id: pkg.id, version: pkg.version } });
+      showToast("组件包 " + pkg.id + "@" + pkg.version + " 已卸载", "success");
+      await renderComponents();
+    } catch (err) {
+      showToast("卸载失败: " + (err.message || String(err)), "error");
+    }
+  }
+
   function renderPackagesView(container) {
     const q = componentSearchQuery.trim().toLowerCase();
     const list = (state.packages || []).filter(function (p) {
       if (!q) return true;
-      return [p.id, p.version, p.package_digest, p.status].some(function (v) {
+      return [p.id, p.version, p.package_digest, p.status, p.manifest && p.manifest.description].some(function (v) {
         return String(v || "").toLowerCase().includes(q);
       });
     });
@@ -2107,7 +2215,7 @@
     const header = el("div", "panel-header");
     const hLeft = el("div");
     hLeft.appendChild(el("h3", "panel-title", "组件安装包仓库 (.zip)"));
-    hLeft.appendChild(el("p", "panel-desc", "上传预编译 SDK Worker 组件包 -> 平台管理员安全审批 -> UDS 握手安装后进入市场。上传包不会自动执行，且受引用保护不可误删。"));
+    hLeft.appendChild(el("p", "panel-desc", "上传组件包 → 审批 → 安装后即可在插件市场挂载；未被引用的包支持随时卸载删除。"));
     header.appendChild(hLeft);
     if (isPlatformAdmin()) {
       const upBtn = el("button", "btn btn-primary btn-sm", "上传组件包 (.zip)");
@@ -2119,13 +2227,10 @@
 
     const rows = list.map(function (pkg) {
       const stTag = pkg.status === "installed"
-        ? buildStatusTag("已安装 (installed)", "ok")
-        : (pkg.status === "approved" ? buildStatusTag("已批准待安装", "warn") : buildStatusTag("待审批 (uploaded)", "neutral"));
+        ? buildStatusTag("已安装", "ok")
+        : (pkg.status === "approved" ? buildStatusTag("待安装", "warn") : buildStatusTag("待审批", "neutral"));
 
-      const hooksEl = el("div", "hook-list");
-      ((pkg.manifest && pkg.manifest.hooks) || []).forEach(function (hk) {
-        hooksEl.appendChild(el("span", "hook-chip", hk));
-      });
+      const hooksText = ((pkg.manifest && pkg.manifest.hooks) || []).join(" · ") || "-";
 
       const act = el("div", "row-actions");
       const inspectBtn = el("button", "btn btn-secondary btn-sm", "详情 / 监控");
@@ -2157,13 +2262,13 @@
           act.appendChild(appBtn);
         }
         if (pkg.status === "approved") {
-          const instBtn = el("button", "btn btn-primary btn-sm", "安装并握手");
+          const instBtn = el("button", "btn btn-primary btn-sm", "安装");
           instBtn.type = "button";
           instBtn.addEventListener("click", async function () {
             instBtn.disabled = true;
             try {
               await apiFetch("/api/v1/packages/install", { method: "POST", json: { id: pkg.id, version: pkg.version } });
-              showToast("组件包 " + pkg.id + "@" + pkg.version + " 安装并握手验证成功，下一步：挂载到 Pipeline", "success");
+              showToast("组件包 " + pkg.id + "@" + pkg.version + " 安装成功", "success");
               state.installNotice = { id: pkg.id, version: pkg.version };
               await renderComponents();
             } catch (err) {
@@ -2175,49 +2280,36 @@
           act.appendChild(instBtn);
         }
         if (pkg.status !== "uploaded") {
-          const defBtn = el("button", "btn btn-secondary btn-sm", pkg.default_config ? "默认配置 ✓" : "默认配置");
+          const defBtn = el("button", "btn btn-secondary btn-sm", pkg.default_config ? "修改默认配置 ✓" : "修改默认配置");
           defBtn.type = "button";
-          defBtn.title = "设置挂载新实例时的默认配置模板";
           defBtn.addEventListener("click", function () { openPackageDefaultConfigDrawer(pkg); });
           act.appendChild(defBtn);
         }
-        const delBtn = el("button", "btn btn-danger-outline btn-sm", "卸载");
+        const delBtn = el("button", "btn btn-danger-outline btn-sm", "卸载删除");
         delBtn.type = "button";
-        delBtn.addEventListener("click", async function () {
-          const ok = await showConfirm({
-            title: "卸载组件安装包",
-            message: "确定卸载组件包「" + pkg.id + "@" + pkg.version + "」吗？若当前快照或排空中快照仍在引用此包，操作将被安全拒绝。",
-            confirmText: "确认卸载",
-            danger: true
-          });
-          if (!ok) return;
-          try {
-            await apiFetch("/api/v1/packages/uninstall", { method: "POST", json: { id: pkg.id, version: pkg.version } });
-            showToast("组件包 " + pkg.id + "@" + pkg.version + " 已卸载", "success");
-            await renderComponents();
-          } catch (err) {
-            showToast("卸载失败: " + (err.message || String(err)), "error");
-          }
-        });
+        delBtn.addEventListener("click", function () { confirmUninstallPackage(pkg); });
         act.appendChild(delBtn);
-      } else {
-        // tenant_admin still gets the 详情/监控 button appended above
+      }
+
+      const pkgCell = el("div", "cell-stack");
+      pkgCell.appendChild(el("span", "mono", componentDisplayName(pkg.id) + " (" + pkg.id + "@" + pkg.version + ")"));
+      if (pkg.manifest && pkg.manifest.description) {
+        pkgCell.appendChild(el("span", "text-sm muted", pkg.manifest.description));
       }
 
       return [
-        el("span", "mono", pkg.id + "@" + pkg.version),
+        pkgCell,
         stTag,
         el("span", "mono text-sm", (pkg.manifest && pkg.manifest.platform) || "-"),
-        el("span", "mono text-sm", pkg.package_digest ? pkg.package_digest.slice(0, 12) + "..." : "-"),
-        hooksEl,
+        el("span", "mono text-sm muted", hooksText),
         act
       ];
     });
 
     panel.appendChild(buildTable(
-      ["组件包 @ 版本", "状态", "平台", "SHA-256 摘要", "声明 Hook", "操作"],
+      ["组件包", "状态", "平台", "声明 Hook", "操作"],
       rows,
-      { emptyText: "尚未上传任何 ZIP 组件包，可点击右上角「上传组件包 (.zip)」导入第三方或自研组件。" }
+      { emptyText: "尚未上传任何 ZIP 组件包，可点击右上角「上传组件包 (.zip)」导入组件。" }
     ));
     container.appendChild(panel);
   }

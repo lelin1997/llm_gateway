@@ -580,7 +580,7 @@ func main() {
 	sdk.Serve(sdk.ComponentSpec{
 		ID:                   "canary_router_worker",
 		Version:              componentVersion,
-		Description:          "Multi-model pass-through canary rollout router powered by v1.4/v1.5 SDK",
+		Description:          "多模型渐进灰度路由组件：支持按模型集中配置多条规则、未命中透传默认路由、白名单/染色/粘性哈希分流及自动熔断回滚",
 		Services:             []string{"inc_metric", "telemetry_batch", "scoped_state"},
 		RequiredCapabilities: []string{"telemetry_batch@1", "scoped_state@1"},
 		Factory:              newCanaryRouter,

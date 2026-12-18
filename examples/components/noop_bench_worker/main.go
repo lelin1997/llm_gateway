@@ -44,7 +44,7 @@ func main() {
 	sdk.Serve(sdk.ComponentSpec{
 		ID:          "noop_bench_worker",
 		Version:     "1.0.0",
-		Description: "Lightweight multi-hook Worker for IPC scaling, D70 projection & D71 framing benchmarking",
+		Description: "轻量级多 Hook 基准测试 Worker 组件（用于 IPC 延迟与字段裁剪压测）",
 		Schema:      schema,
 		Factory: func(instanceID string, _ map[string]any) (sdk.Component, error) {
 			return &noopBenchWorker{instanceID: instanceID}, nil

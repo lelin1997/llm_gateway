@@ -22,12 +22,12 @@ func CacheMockDescriptor() core.ComponentDescriptor {
 	return core.ComponentDescriptor{
 		Type:           CacheMockType,
 		Version:        "1.0.0",
-		Description:    "Mock cache component returning RespondLocal on configured prompt prefix",
+		Description:    "本地模拟缓存，匹配指定提示词前缀时直接短路返回预设响应（常用于联调测试）",
 		RequiresBefore: []string{MandatoryGuardType},
 		Schema: core.ConfigSchema{
 			Fields: []core.FieldSchema{
-				{Name: "hit_prefix", Type: core.FieldString, Default: "CACHE_HIT:", Description: "Prompt prefix triggering local cached response"},
-				{Name: "cached_content", Type: core.FieldString, Default: "cached-response-ok", Description: "Response content returned on cache hit"},
+				{Name: "hit_prefix", Type: core.FieldString, Default: "CACHE_HIT:", Description: "触发本地缓存命中的提示词前缀"},
+				{Name: "cached_content", Type: core.FieldString, Default: "cached-response-ok", Description: "命中缓存时直接返回的响应内容"},
 			},
 		},
 		MountedHooks: []core.HookID{core.H02OnRequestReady},

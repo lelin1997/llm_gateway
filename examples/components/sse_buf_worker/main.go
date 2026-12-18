@@ -77,7 +77,7 @@ func main() {
 	sdk.Serve(sdk.ComponentSpec{
 		ID:          "sse_buf_worker",
 		Version:     "1.0.0",
-		Description: "Streaming SSE buffering and cascading H08/H09 EOF filter Worker",
+		Description: "独立进程流式 SSE 缓冲与逐级 EOF 过滤组件",
 		Schema:      schema,
 		Factory: func(instanceID string, cfg map[string]any) (sdk.Component, error) {
 			bufChars := 6

@@ -23,13 +23,13 @@ func SSEBufferFilterDescriptor() core.ComponentDescriptor {
 	return core.ComponentDescriptor{
 		Type:        SSEBufferFilterType,
 		Version:     "1.0.0",
-		Description: "Configurable SSE buffering & 0/1/N transform filter for H08/H09 validation",
+		Description: "流式 SSE 缓冲过滤器，支持按条缓冲、拆分转换与关键词拦截（用于流式治理校验）",
 		Schema: core.ConfigSchema{
 			Fields: []core.FieldSchema{
-				{Name: "buffer_size", Type: core.FieldInt, Default: 2, Min: core.PtrFloat64(1), Max: core.PtrFloat64(100), Description: "Number of events buffered before flushing"},
-				{Name: "split_factor", Type: core.FieldInt, Default: 1, Min: core.PtrFloat64(1), Max: core.PtrFloat64(10), Description: "Number of output events emitted per input event"},
-				{Name: "tag", Type: core.FieldString, Default: "", Description: "Optional tag appended to transformed event content"},
-				{Name: "block_word", Type: core.FieldString, Default: "", Description: "Optional forbidden word rejected during H08/H09"},
+				{Name: "buffer_size", Type: core.FieldInt, Default: 2, Min: core.PtrFloat64(1), Max: core.PtrFloat64(100), Description: "向客户端刷新前缓冲的事件条数"},
+				{Name: "split_factor", Type: core.FieldInt, Default: 1, Min: core.PtrFloat64(1), Max: core.PtrFloat64(10), Description: "每条输入事件拆分为多少条输出事件"},
+				{Name: "tag", Type: core.FieldString, Default: "", Description: "可选附加到流式内容上的标签文本"},
+				{Name: "block_word", Type: core.FieldString, Default: "", Description: "流式输出中遇到该禁用词时立即终止响应"},
 			},
 		},
 		MountedHooks: []core.HookID{core.H08OnResponseData, core.H09OnResponseEnd},

@@ -13,4 +13,4 @@ services:
   - inc_metric
   - record_audit
 schema: config.schema.json
-description: Multi-hook example Worker with JSON Schema form, detector RPC, and H08/H09 support
+description: 多 Hook 示例 Worker 组件：演示独立进程 IPC、Schema 自动表单、外部检测调用与热升级流程

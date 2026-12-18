@@ -30,7 +30,7 @@ func QuotaGuardDescriptor() core.ComponentDescriptor {
 	return core.ComponentDescriptor{
 		Type:           QuotaGuardType,
 		Version:        "1.0.0",
-		Description:    "Distributed atomic RPM, TPM reserve/settle, concurrency lease, and daily budget guard (fail-closed)",
+		Description:    "分布式配额守卫，基于原子计数执行 RPM、TPM 预占结算、并发租约与日预算控制",
 		RequiresBefore: []string{RouterBasicType + "|" + RouterCatalogType},
 		Schema: core.ConfigSchema{
 			Fields: []core.FieldSchema{

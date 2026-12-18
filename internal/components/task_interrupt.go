@@ -25,7 +25,7 @@ func TaskInterruptDescriptor() core.ComponentDescriptor {
 	return core.ComponentDescriptor{
 		Type:        TaskInterruptType,
 		Version:     "1.0.0",
-		Description: "Monitors long-running tasks for max duration, idle silence, and attempt token budget with clean shutdown",
+		Description: "长任务中断保护，监控最大耗时、流式静默超时与 Token 预算并安全终止异常任务",
 		Schema: core.ConfigSchema{
 			Fields: []core.FieldSchema{
 				{Name: "max_duration_ms", Type: core.FieldInt, Default: 60000, Min: core.PtrFloat64(20), Max: core.PtrFloat64(3600000)},

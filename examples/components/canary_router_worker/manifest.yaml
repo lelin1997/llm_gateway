@@ -18,7 +18,7 @@ capabilities:
     version: "1"
     required: true
 schema: config.schema.json
-description: Multi-model pass-through canary router with basis-point monotonic sticky hash, ACL targeting, H06 upstream SLA telemetry, and throttled ScopedState sync
+description: 多模型渐进灰度路由组件：支持按模型集中配置多条规则、未命中透传默认路由、白名单/染色/粘性哈希分流及自动熔断回滚
 
 observability:
   metrics:

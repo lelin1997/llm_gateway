@@ -24,13 +24,13 @@ func RequestCostPredictorDescriptor() core.ComponentDescriptor {
 	return core.ComponentDescriptor{
 		Type:        RequestCostPredictorType,
 		Version:     "1.0.0",
-		Description: "Predicts request cost before upstream dispatch, enforces budget cap, and reports prediction metrics",
+		Description: "请求成本预估器，在上游调度前估算本次费用并强制执行单次预算上限",
 		Schema: core.ConfigSchema{
 			Fields: []core.FieldSchema{
-				{Name: "price_per_1k_input_tokens", Type: core.FieldFloat, Default: 0.002, Min: core.PtrFloat64(0), Max: core.PtrFloat64(1000), Description: "USD per 1K prompt tokens"},
-				{Name: "price_per_1k_output_tokens", Type: core.FieldFloat, Default: 0.006, Min: core.PtrFloat64(0), Max: core.PtrFloat64(1000), Description: "USD per 1K completion tokens"},
-				{Name: "max_estimated_cost_usd", Type: core.FieldFloat, Default: 1.0, Min: core.PtrFloat64(0.0001), Max: core.PtrFloat64(10000), Description: "Maximum permitted estimated cost per request in USD"},
-				{Name: "default_output_tokens", Type: core.FieldInt, Default: 256, Min: core.PtrFloat64(1), Max: core.PtrFloat64(128000), Description: "Fallback expected output tokens when max_tokens is omitted"},
+				{Name: "price_per_1k_input_tokens", Type: core.FieldFloat, Default: 0.002, Min: core.PtrFloat64(0), Max: core.PtrFloat64(1000), Description: "每 1K 输入 Token 单价（美元）"},
+				{Name: "price_per_1k_output_tokens", Type: core.FieldFloat, Default: 0.006, Min: core.PtrFloat64(0), Max: core.PtrFloat64(1000), Description: "每 1K 输出 Token 单价（美元）"},
+				{Name: "max_estimated_cost_usd", Type: core.FieldFloat, Default: 1.0, Min: core.PtrFloat64(0.0001), Max: core.PtrFloat64(10000), Description: "单次请求允许的最高预估费用上限（美元）"},
+				{Name: "default_output_tokens", Type: core.FieldInt, Default: 256, Min: core.PtrFloat64(1), Max: core.PtrFloat64(128000), Description: "未传 max_tokens 时的默认预估输出 Token 数"},
 			},
 		},
 		MountedHooks: []core.HookID{
