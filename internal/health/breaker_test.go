@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
-	"llm-gateway/internal/core"
-	"llm-gateway/internal/health"
-	"llm-gateway/internal/provider"
-	"llm-gateway/internal/transport"
+	"github.com/lelin1997/llm_gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/health"
+	"github.com/lelin1997/llm_gateway/internal/provider"
+	"github.com/lelin1997/llm_gateway/internal/transport"
 )
 
 func TestCircuitBreakerTransitionsAndActiveProbe(t *testing.T) {

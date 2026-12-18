@@ -8,7 +8,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
-	"llm-gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/core"
 )
 
 // RedisQuotaEngine implements core.QuotaService using atomic Redis Lua scripts.

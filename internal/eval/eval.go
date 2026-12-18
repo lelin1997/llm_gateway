@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"llm-gateway/internal/core"
-	"llm-gateway/internal/kernel"
+	"github.com/lelin1997/llm_gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/kernel"
 )
 
 // EvalCase defines a reproducible evaluation scenario.

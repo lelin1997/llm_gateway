@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	"llm-gateway/internal/core"
-	"llm-gateway/internal/kernel"
-	"llm-gateway/internal/telemetry"
+	"github.com/lelin1997/llm_gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/kernel"
+	"github.com/lelin1997/llm_gateway/internal/telemetry"
 )
 
 func (h *Handler) SetObservability(store telemetry.Store, ing *telemetry.Ingester) {

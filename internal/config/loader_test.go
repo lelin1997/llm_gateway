@@ -3,10 +3,10 @@ package config_test
 import (
 	"testing"
 
-	"llm-gateway/internal/components"
-	"llm-gateway/internal/config"
-	"llm-gateway/internal/core"
-	"llm-gateway/internal/kernel"
+	"github.com/lelin1997/llm_gateway/internal/components"
+	"github.com/lelin1997/llm_gateway/internal/config"
+	"github.com/lelin1997/llm_gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/kernel"
 )
 
 func TestParseGatewayConfigYAMLAndJSON(t *testing.T) {

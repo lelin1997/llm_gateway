@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:14-alpine
+        env:
+          POSTGRES_USER: gwtest
+          POSTGRES_PASSWORD: gwtest_password
+          POSTGRES_DB: llmgw_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U gwtest -d llmgw_test"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Vet and build
+        run: |
+          go vet ./...
+          go build ./...
+
+      - name: Run full test suite with race detector
+        env:
+          TEST_PG_DSN: postgres://gwtest:gwtest_password@127.0.0.1:5432/llmgw_test?sslmode=disable
+          TEST_REDIS_ADDR: 127.0.0.1:6379
+        run: go test -race -count=1 ./...

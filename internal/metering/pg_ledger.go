@@ -9,7 +9,7 @@ import (
 
 	_ "github.com/lib/pq"
 
-	"llm-gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/core"
 )
 
 // PGLedger implements core.AttemptLedger backed by PostgreSQL with strictly parameterized SQL.

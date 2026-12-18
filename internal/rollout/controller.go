@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"llm-gateway/internal/telemetry"
+	"github.com/lelin1997/llm_gateway/internal/telemetry"
 )
 
 // ConfigPatcher atomically updates target Component's Config inside a Pipeline via SnapshotManager.Reload (0 Worker restarts).

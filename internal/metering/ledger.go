@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"llm-gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/core"
 )
 
 type ledgerEventKind string

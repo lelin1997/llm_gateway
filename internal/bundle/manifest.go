@@ -8,8 +8,8 @@ import (
 	"slices"
 	"strings"
 
-	"llm-gateway/internal/core"
-	sdk "llm-gateway/pkg/componentsdk"
+	"github.com/lelin1997/llm_gateway/internal/core"
+	sdk "github.com/lelin1997/llm_gateway/pkg/componentsdk"
 )
 
 var validComponentIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{1,62}$`)

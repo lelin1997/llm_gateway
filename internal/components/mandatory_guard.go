@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"strings"
 
-	"llm-gateway/internal/core"
-	"llm-gateway/internal/kernel"
+	"github.com/lelin1997/llm_gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/kernel"
 )
 
 const MandatoryGuardType = "mandatory_guard"

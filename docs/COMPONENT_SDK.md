@@ -48,7 +48,7 @@ go build -o ./bin/compctl ./cmd/compctl
 ./bin/compctl verify -zip ./bin/component-multiarch.zip -cross
 ```
 
-CI automation helper: [build-component-multiarch.sh](file:///Users/lelin/antigravity/llm-gateway/scripts/build-component-multiarch.sh).
+CI automation helper: [build-component-multiarch.sh](../scripts/build-component-multiarch.sh).
 
 ### Immutability & Security Gates (`internal/bundle/store.go`, `internal/replica/store.go`)
 
@@ -58,11 +58,11 @@ CI automation helper: [build-component-multiarch.sh](file:///Users/lelin/antigra
 
 ## 5. Reference Examples (`examples/components/`)
 
-1. [echo_guard](file:///Users/lelin/antigravity/llm-gateway/examples/components/echo_guard/main.go): Multi-hook Worker (`sdk_protocol: "2"`, explicit `WithFields`).
-2. [secret_guard_worker](file:///Users/lelin/antigravity/llm-gateway/examples/components/secret_guard_worker/main.go): Fail-closed SecretGuard Worker (`sdk_protocol: "2"`, `H02` `FieldLogicalRequestBody` + `H11` `FieldNativeRequestBody`).
-3. [sse_buf_worker](file:///Users/lelin/antigravity/llm-gateway/examples/components/sse_buf_worker/main.go): Cascading `H08`/`H09` SSE filter Worker declaring `FieldResponseEventMeta` + `FieldResponseEventRaw`.
-4. [noop_bench_worker](file:///Users/lelin/antigravity/llm-gateway/examples/components/noop_bench_worker/main.go): Multi-mode ablation benchmark Worker (`meta` / `body` / `legacy` controlled via `-ldflags "-X main.noopFieldMode=..."`).
-5. [canary_router_worker](file:///Users/lelin/antigravity/llm-gateway/examples/components/canary_router_worker/main.go): Full v1.4/v1.5 reference Component ZIP implementing `model` (`ctx.SetLogicalModel` at H02) & `channel` (`ctx.SetTarget` at H03), `GroupIDs`/allowlist/exclude/sticky session split, `ctx.Log`, `ctx.Trace`, `ctx.Metrics` (Counter/Gauge/Histogram), `ctx.State.Get`/`CompareAndSet("release_view", ...)`, and all 7 generic Dashboard widgets.
+1. [echo_guard](../examples/components/echo_guard/main.go): Multi-hook Worker (`sdk_protocol: "2"`, explicit `WithFields`).
+2. [secret_guard_worker](../examples/components/secret_guard_worker/main.go): Fail-closed SecretGuard Worker (`sdk_protocol: "2"`, `H02` `FieldLogicalRequestBody` + `H11` `FieldNativeRequestBody`).
+3. [sse_buf_worker](../examples/components/sse_buf_worker/main.go): Cascading `H08`/`H09` SSE filter Worker declaring `FieldResponseEventMeta` + `FieldResponseEventRaw`.
+4. [noop_bench_worker](../examples/components/noop_bench_worker/main.go): Multi-mode ablation benchmark Worker (`meta` / `body` / `legacy` controlled via `-ldflags "-X main.noopFieldMode=..."`).
+5. [canary_router_worker](../examples/components/canary_router_worker/main.go): Full v1.4/v1.5 reference Component ZIP implementing `model` (`ctx.SetLogicalModel` at H02) & `channel` (`ctx.SetTarget` at H03), `GroupIDs`/allowlist/exclude/sticky session split, `ctx.Log`, `ctx.Trace`, `ctx.Metrics` (Counter/Gauge/Histogram), `ctx.State.Get`/`CompareAndSet("release_view", ...)`, and all 7 generic Dashboard widgets.
 
 ## 6. v1.4 / v1.5 Observability, Capabilities & ScopedState SDK (`D73`–`D83`)
 

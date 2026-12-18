@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	sdk "llm-gateway/pkg/componentsdk"
+	sdk "github.com/lelin1997/llm_gateway/pkg/componentsdk"
 )
 
 var componentVersion = "1.0.0"

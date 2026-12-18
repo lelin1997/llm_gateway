@@ -1,8 +1,8 @@
 # LLM Gateway v1.3 性能测试与消融对比报告
 
 - **测试平台**: Apple M4 Pro (14 cores, `GOMAXPROCS=14`) · Go `1.24.3 darwin/arm64`
-- **基线数据来源 (v1.2 Commit `5cffae7`)**: [v13-baseline-raw.txt](file:///Users/lelin/antigravity/llm-gateway/docs/evidence/v13-baseline-raw.txt)
-- **优化后数据来源 (v1.3 `cmd/bench-v13`)**: [v13-bench-raw.txt](file:///Users/lelin/antigravity/llm-gateway/docs/evidence/v13-bench-raw.txt)
+- **基线数据来源 (v1.2 Commit `5cffae7`)**: [v13-baseline-raw.txt](../../docs/evidence/v13-baseline-raw.txt)
+- **优化后数据来源 (v1.3 `cmd/bench-v13`)**: [v13-bench-raw.txt](../../docs/evidence/v13-bench-raw.txt)
 
 ## 1. 核心消融对比：D70 裁剪 + D71 二进制帧 + 请求级编码复用
 

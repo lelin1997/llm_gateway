@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	sdk "llm-gateway/pkg/componentsdk"
+	sdk "github.com/lelin1997/llm_gateway/pkg/componentsdk"
 )
 
 type secretGuardWorker struct {

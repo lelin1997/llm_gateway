@@ -3,6 +3,7 @@ package transport
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -13,12 +14,16 @@ import (
 	"strings"
 	"time"
 
-	"llm-gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/core"
 )
 
 type ctxKey string
 
-const allowPrivateCtxKey ctxKey = "allow_private_authorized"
+const (
+	allowPrivateCtxKey ctxKey = "allow_private_authorized"
+	tenantCtxKey       ctxKey = "credential_tenant_id"
+	authHeaderCtxKey   ctxKey = "target_auth_header"
+)
 
 // ContextWithAllowPrivate marks whether the Kernel explicitly authorized a private endpoint for this target.
 func ContextWithAllowPrivate(ctx context.Context, allow bool) context.Context {
@@ -30,12 +35,33 @@ func isPrivateAllowed(ctx context.Context) bool {
 	return v
 }
 
+// ContextWithTenant binds the caller's tenant ID to the outbound transport context for credential isolation.
+func ContextWithTenant(ctx context.Context, tenantID string) context.Context {
+	return context.WithValue(ctx, tenantCtxKey, tenantID)
+}
+
+func tenantFromContext(ctx context.Context) string {
+	v, _ := ctx.Value(tenantCtxKey).(string)
+	return v
+}
+
+func contextWithAuthHeader(ctx context.Context, hdr string) context.Context {
+	return context.WithValue(ctx, authHeaderCtxKey, hdr)
+}
+
+func authHeaderFromContext(ctx context.Context) string {
+	v, _ := ctx.Value(authHeaderCtxKey).(string)
+	return v
+}
+
 // Config configures SafeTransport timeouts and limits.
 type Config struct {
-	ConnectTimeout   time.Duration
-	TTFBTimeout      time.Duration
-	IdleTimeout      time.Duration
-	MaxResponseBytes int64
+	ConnectTimeout          time.Duration
+	TTFBTimeout             time.Duration
+	IdleTimeout             time.Duration
+	MaxResponseBytes        int64
+	AllowInsecurePublicHTTP bool
+	AllowedPrivateCIDRs     []netip.Prefix
 }
 
 // SealedRequest is an immutable snapshot of an UpstreamRequest approved after H11 & PreDispatch checks.
@@ -79,14 +105,18 @@ func NewSafeTransport(creds core.CredentialStore, cfg Config) *SafeTransport {
 		KeepAlive: 30 * time.Second,
 	}
 
+	allowedCIDRs := append([]netip.Prefix(nil), cfg.AllowedPrivateCIDRs...)
 	rt := &http.Transport{
 		Proxy:                 nil, // Never silently bypass SSRF policy via ambient proxy env vars.
 		MaxIdleConns:          128,
 		IdleConnTimeout:       cfg.IdleTimeout,
 		ResponseHeaderTimeout: cfg.TTFBTimeout,
 		TLSHandshakeTimeout:   cfg.ConnectTimeout,
+		TLSClientConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+		},
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return ssrfSafeDialContext(ctx, dialer, network, addr)
+			return ssrfSafeDialContext(ctx, dialer, network, addr, allowedCIDRs)
 		},
 	}
 
@@ -94,6 +124,7 @@ func NewSafeTransport(creds core.CredentialStore, cfg Config) *SafeTransport {
 		creds: creds,
 		cfg:   cfg,
 	}
+	st.cfg.AllowedPrivateCIDRs = allowedCIDRs
 	st.client = &http.Client{
 		Transport: rt,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -118,6 +149,9 @@ func (t *SafeTransport) Do(ctx context.Context, req core.AuxiliaryHTTPRequest) (
 	}
 	actx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	if strings.TrimSpace(req.TenantID) != "" {
+		actx = ContextWithTenant(actx, strings.TrimSpace(req.TenantID))
+	}
 
 	method := req.Method
 	if method == "" {
@@ -184,11 +218,17 @@ func (t *SafeTransport) Dispatch(ctx context.Context, sealed *SealedRequest, ori
 	if err != nil {
 		return nil, core.NewError(core.CodeInvalidRequest, core.SourceKernel, "invalid sealed URL", false)
 	}
-	if err := validateTargetHost(ctx, parsed.Hostname(), allowPrivate); err != nil {
+	if err := validateTargetHost(ctx, parsed.Hostname(), allowPrivate, t.cfg.AllowedPrivateCIDRs); err != nil {
 		return nil, err
+	}
+	if parsed.Scheme == "http" && !allowPrivate && !t.cfg.AllowInsecurePublicHTTP {
+		return nil, core.NewError(core.CodeSSRFBlocked, core.SourceKernel, "plaintext HTTP to public upstream is forbidden; use HTTPS", false)
 	}
 
 	reqCtx := ContextWithAllowPrivate(ctx, allowPrivate)
+	if hdr := strings.TrimSpace(sealed.snapshot.Target.AuthHeader); hdr != "" {
+		reqCtx = contextWithAuthHeader(reqCtx, hdr)
+	}
 	httpReq, err := http.NewRequestWithContext(reqCtx, sealed.snapshot.Method, sealed.snapshot.URL, bytes.NewReader(sealed.snapshot.Body))
 	if err != nil {
 		return nil, core.NewError(core.CodeInvalidRequest, core.SourceKernel, "failed to construct outbound request", false).WithCause(err)
@@ -200,9 +240,23 @@ func (t *SafeTransport) Dispatch(ctx context.Context, sealed *SealedRequest, ori
 		if t.creds == nil {
 			return nil, core.NewError(core.CodeAuthFailed, core.SourceKernel, "credential store unavailable", false)
 		}
-		secret, err := t.creds.Resolve(ref)
-		if err != nil {
-			return nil, core.NewError(core.CodeAuthFailed, core.SourceKernel, "failed to resolve upstream credential", false).WithCause(err)
+		var secret string
+		var cerr error
+		if tenantID := tenantFromContext(ctx); tenantID != "" {
+			if tcs, ok := t.creds.(core.TenantCredentialStore); ok {
+				secret, cerr = tcs.ResolveForTenant(tenantID, ref)
+			} else {
+				secret, cerr = t.creds.Resolve(ref)
+			}
+		} else {
+			secret, cerr = t.creds.Resolve(ref)
+		}
+		if cerr != nil {
+			var gwErr *core.GatewayError
+			if errors.As(cerr, &gwErr) && gwErr.Code == core.CodePolicyViolation {
+				return nil, gwErr
+			}
+			return nil, core.NewError(core.CodeAuthFailed, core.SourceKernel, "failed to resolve upstream credential", false).WithCause(cerr)
 		}
 		hdr := sealed.snapshot.Target.AuthHeader
 		if hdr == "" {
@@ -242,19 +296,31 @@ func (t *SafeTransport) checkRedirect(req *http.Request, via []*http.Request) er
 	if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
 		return core.NewError(core.CodeSSRFBlocked, core.SourceKernel, "redirect to disallowed scheme blocked", false)
 	}
+	if len(via) > 0 && via[0].URL.Scheme == "https" && req.URL.Scheme == "http" {
+		return core.NewError(core.CodeSSRFBlocked, core.SourceKernel, "redirect downgrade from https to http blocked", false)
+	}
 	ctx := req.Context()
-	if err := validateTargetHost(ctx, req.URL.Hostname(), isPrivateAllowed(ctx)); err != nil {
+	allowPrivate := isPrivateAllowed(ctx)
+	if err := validateTargetHost(ctx, req.URL.Hostname(), allowPrivate, t.cfg.AllowedPrivateCIDRs); err != nil {
 		return err
 	}
-	// Never forward Authorization or API-key credentials to a redirected host.
+	if req.URL.Scheme == "http" && !allowPrivate && !t.cfg.AllowInsecurePublicHTTP {
+		return core.NewError(core.CodeSSRFBlocked, core.SourceKernel, "redirect to plaintext public HTTP blocked", false)
+	}
+	// Never forward Authorization, cookies, or API-key credentials to a redirected host.
 	if len(via) > 0 && req.URL.Host != via[0].URL.Host {
 		req.Header.Del("Authorization")
 		req.Header.Del("x-api-key")
+		req.Header.Del("Proxy-Authorization")
+		req.Header.Del("Cookie")
+		if customHdr := authHeaderFromContext(ctx); customHdr != "" {
+			req.Header.Del(customHdr)
+		}
 	}
 	return nil
 }
 
-func ssrfSafeDialContext(ctx context.Context, dialer *net.Dialer, network, addr string) (net.Conn, error) {
+func ssrfSafeDialContext(ctx context.Context, dialer *net.Dialer, network, addr string, allowedPrivateCIDRs []netip.Prefix) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, core.NewError(core.CodeSSRFBlocked, core.SourceKernel, "invalid upstream host:port", false).WithCause(err)
@@ -274,7 +340,7 @@ func ssrfSafeDialContext(ctx context.Context, dialer *net.Dialer, network, addr 
 			continue
 		}
 		ip = ip.Unmap()
-		if isBlockedIP(ip, allowPrivate) {
+		if isBlockedIP(ip, allowPrivate, allowedPrivateCIDRs) {
 			return nil, core.NewError(core.CodeSSRFBlocked, core.SourceKernel, fmt.Sprintf("SSRF blocked target IP %s", ip.String()), false)
 		}
 		allowedIPs = append(allowedIPs, ipAddr)
@@ -282,17 +348,25 @@ func ssrfSafeDialContext(ctx context.Context, dialer *net.Dialer, network, addr 
 	if len(allowedIPs) == 0 {
 		return nil, core.NewError(core.CodeSSRFBlocked, core.SourceKernel, "no permitted IP addresses for target", false)
 	}
-	// Dial the validated literal IP directly to prevent DNS rebinding TOCTOU.
-	dialAddr := net.JoinHostPort(allowedIPs[0].IP.String(), port)
-	return dialer.DialContext(ctx, network, dialAddr)
+	// Dial validated literal IPs directly to prevent DNS rebinding TOCTOU while allowing multi-IP fallback.
+	var lastErr error
+	for _, ipAddr := range allowedIPs {
+		dialAddr := net.JoinHostPort(ipAddr.IP.String(), port)
+		conn, derr := dialer.DialContext(ctx, network, dialAddr)
+		if derr == nil {
+			return conn, nil
+		}
+		lastErr = derr
+	}
+	return nil, lastErr
 }
 
-func validateTargetHost(ctx context.Context, hostname string, allowPrivate bool) error {
+func validateTargetHost(ctx context.Context, hostname string, allowPrivate bool, allowedPrivateCIDRs []netip.Prefix) error {
 	if hostname == "" {
 		return core.NewError(core.CodeSSRFBlocked, core.SourceKernel, "empty target hostname", false)
 	}
 	if ip, err := netip.ParseAddr(hostname); err == nil {
-		if isBlockedIP(ip.Unmap(), allowPrivate) {
+		if isBlockedIP(ip.Unmap(), allowPrivate, allowedPrivateCIDRs) {
 			return core.NewError(core.CodeSSRFBlocked, core.SourceKernel, fmt.Sprintf("SSRF blocked target IP %s", ip.String()), false)
 		}
 		return nil
@@ -306,24 +380,31 @@ func validateTargetHost(ctx context.Context, hostname string, allowPrivate bool)
 		if !ok {
 			continue
 		}
-		if isBlockedIP(ip.Unmap(), allowPrivate) {
+		if isBlockedIP(ip.Unmap(), allowPrivate, allowedPrivateCIDRs) {
 			return core.NewError(core.CodeSSRFBlocked, core.SourceKernel, fmt.Sprintf("SSRF blocked resolved IP %s", ip.String()), false)
 		}
 	}
 	return nil
 }
 
-func isBlockedIP(ip netip.Addr, allowPrivate bool) bool {
+func isBlockedIP(ip netip.Addr, allowPrivate bool, allowedPrivateCIDRs []netip.Prefix) bool {
 	if !ip.IsValid() || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalMulticast() || ip.IsLinkLocalUnicast() {
 		return true
 	}
-	if ip.IsLoopback() || ip.IsPrivate() {
-		return !allowPrivate
-	}
-	// Block CGNAT 100.64.0.0/10 unless private authorized.
 	cgnat := netip.MustParsePrefix("100.64.0.0/10")
-	if cgnat.Contains(ip) {
-		return !allowPrivate
+	if ip.IsLoopback() || ip.IsPrivate() || cgnat.Contains(ip) {
+		if !allowPrivate {
+			return true
+		}
+		if len(allowedPrivateCIDRs) > 0 {
+			for _, prefix := range allowedPrivateCIDRs {
+				if prefix.Contains(ip) {
+					return false
+				}
+			}
+			return true
+		}
+		return false
 	}
 	return false
 }

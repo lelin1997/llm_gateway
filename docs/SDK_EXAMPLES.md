@@ -2,7 +2,7 @@
 
 ## 1. 新增治理组件示例（不修改 Kernel）
 
-以已验收组件 `RequestCostPredictor`（[cost_predictor.go](file:///Users/lelin/antigravity/llm-gateway/internal/components/cost_predictor.go)）为例，新增组件只需 3 步：
+以已验收组件 `RequestCostPredictor`（[cost_predictor.go](../internal/components/cost_predictor.go)）为例，新增组件只需 3 步：
 
 ### Step 1：声明 Schema、描述与构建器
 

@@ -16,9 +16,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"llm-gateway/internal/core"
-	"llm-gateway/internal/telemetry"
-	sdk "llm-gateway/pkg/componentsdk"
+	"github.com/lelin1997/llm_gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/telemetry"
+	sdk "github.com/lelin1997/llm_gateway/pkg/componentsdk"
 )
 
 // WorkerSpec describes a precompiled local Worker executable bound to an immutable digest.
@@ -60,6 +60,7 @@ type WorkerStatus struct {
 	InflightCalls    int       `json:"inflight_calls"`
 	Restarts         int       `json:"restarts"`
 	SocketPath       string    `json:"socket_path"`
+	SandboxMode      string    `json:"sandbox_mode,omitempty"`
 	LastError        string    `json:"last_error,omitempty"`
 	StartedAt        time.Time `json:"started_at"`
 }
@@ -122,6 +123,7 @@ type Supervisor struct {
 	ownedSockDir bool
 	workBaseDir  string
 	deps         ServiceDeps
+	sandbox      SandboxConfig
 
 	mu       sync.Mutex
 	workers  map[string]*ManagedWorker
@@ -181,6 +183,18 @@ func NewSupervisor(socketDir string, deps ServiceDeps) (*Supervisor, error) {
 	}, nil
 }
 
+// SetSandboxConfig validates and applies the OS sandbox policy for future Worker processes.
+func (s *Supervisor) SetSandboxConfig(cfg SandboxConfig) error {
+	resolved, err := ValidateSandboxConfig(cfg)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.sandbox = resolved
+	s.mu.Unlock()
+	return nil
+}
+
 // ProbeBinary launches a short-lived Worker process solely to verify protocol handshake,
 // declared hooks vs real registered hooks, and services during T02 Install before approving execution.
 func (s *Supervisor) ProbeBinary(ctx context.Context, spec WorkerSpec) (sdk.HandshakeResp, error) {
@@ -211,9 +225,10 @@ func (s *Supervisor) AcquireInstance(ctx context.Context, spec WorkerSpec, insta
 		s.mu.Unlock()
 		return nil, fmt.Errorf("worker supervisor closed")
 	}
+	sb := s.sandbox
 	mw, exists := s.workers[spec.Key()]
 	if !exists {
-		mw = s.newManagedWorker(spec, gen)
+		mw = s.newManagedWorkerWithSandbox(spec, gen, sb)
 		s.workers[spec.Key()] = mw
 	}
 	mw.addRef()
@@ -328,15 +343,26 @@ func (s *Supervisor) Shutdown() {
 }
 
 func (s *Supervisor) newManagedWorker(spec WorkerSpec, gen uint64) *ManagedWorker {
+	s.mu.Lock()
+	sb := s.sandbox
+	s.mu.Unlock()
+	return s.newManagedWorkerWithSandbox(spec, gen, sb)
+}
+
+func (s *Supervisor) newManagedWorkerWithSandbox(spec WorkerSpec, gen uint64, sb SandboxConfig) *ManagedWorker {
 	seq := s.sockSeq.Add(1)
 	sockPath := filepath.Join(s.socketDir, fmt.Sprintf("w-%d-%d.sock", seq, time.Now().UnixNano()%100000))
 	workDir := filepath.Join(s.workBaseDir, fmt.Sprintf("work-%d", seq))
+	if sb.Mode == "" {
+		sb.Mode = SandboxModeNone
+	}
 	return &ManagedWorker{
 		spec:       spec,
 		generation: gen,
 		sockPath:   sockPath,
 		workDir:    workDir,
 		deps:       s.deps,
+		sandbox:    sb,
 		state:      "starting",
 		configs:    make(map[string]configuredGen),
 		stopCh:     make(chan struct{}),
@@ -355,6 +381,7 @@ type ManagedWorker struct {
 	sockPath   string
 	workDir    string
 	deps       ServiceDeps
+	sandbox    SandboxConfig
 
 	startMu sync.Mutex
 	mu      sync.RWMutex
@@ -436,19 +463,16 @@ func (w *ManagedWorker) startProcess(ctx context.Context) error {
 	if prefProto == "" {
 		prefProto = sdk.SDKProtocolV2
 	}
-	// Direct process exec (no shell), scrubbed environment (zero Master secrets / PG / Redis credentials!).
-	cmd := exec.Command(binPath,
-		"--socket", w.sockPath,
-		"--protocol", prefProto,
-	)
-	cmd.Dir = w.workDir
-	cmd.Env = []string{
-		"PATH=" + os.Getenv("PATH"),
-		"HOME=" + w.workDir,
-		"TMPDIR=" + w.workDir,
-		"LLMGW_WORKER_COMPONENT=" + w.spec.ComponentID,
-		"LLMGW_WORKER_VERSION=" + w.spec.Version,
+	// Direct process exec or OS sandbox wrapper (no shell), scrubbed environment (zero Master secrets!).
+	prog, args, env, dir, berr := BuildWorkerCommand(w.sandbox, binPath, w.sockPath, w.workDir, prefProto, w.spec.ComponentID, w.spec.Version)
+	if berr != nil {
+		_ = ln.Close()
+		_ = os.Remove(w.sockPath)
+		return fmt.Errorf("build worker command: %w", berr)
 	}
+	cmd := exec.Command(prog, args...)
+	cmd.Dir = dir
+	cmd.Env = env
 	bootErr := &cappedBuffer{max: 4096}
 	stdioCap := &stdioTelemetryWriter{
 		bootErr: bootErr,
@@ -711,6 +735,7 @@ func (w *ManagedWorker) status() WorkerStatus {
 		ActiveInstances:  len(w.configs),
 		Restarts:        w.restarts,
 		SocketPath:      w.sockPath,
+		SandboxMode:     string(w.sandbox.Mode),
 		LastError:       w.lastErr,
 		StartedAt:       w.startedAt,
 	}

@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"llm-gateway/internal/core"
-	"llm-gateway/internal/kernel"
+	"github.com/lelin1997/llm_gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/kernel"
 )
 
 const (
@@ -132,7 +132,7 @@ func (s *SecretGuard) onRequestReady(rctx *kernel.RequestContext) kernel.Action 
 		sb.WriteString(": ")
 		sb.WriteString(fmt.Sprintf("%v\n", m.Content))
 	}
-	act := s.inspect(rctx.Context(), rctx.RequestID(), sb.String())
+	act := s.inspect(rctx.Context(), rctx.RequestID(), rctx.Identity().TenantID, sb.String())
 	if act.Kind != kernel.ActionContinue {
 		return act
 	}
@@ -164,7 +164,7 @@ func (s *SecretGuard) onUpstreamRequestReady(actx *kernel.AttemptContext) kernel
 	if err != nil {
 		return kernel.Reject(err)
 	}
-	act := s.inspect(rctx.Context(), rctx.RequestID(), string(nativeReq.Body))
+	act := s.inspect(rctx.Context(), rctx.RequestID(), rctx.Identity().TenantID, string(nativeReq.Body))
 	if act.Kind != kernel.ActionContinue {
 		return act
 	}
@@ -177,7 +177,7 @@ func (s *SecretGuard) onUpstreamRequestReady(actx *kernel.AttemptContext) kernel
 	return kernel.Continue()
 }
 
-func (s *SecretGuard) inspect(ctx context.Context, reqID, content string) kernel.Action {
+func (s *SecretGuard) inspect(ctx context.Context, reqID, tenantID, content string) kernel.Action {
 	if s.deps.AuxClient == nil {
 		if s.failClosed {
 			return kernel.Reject(core.NewError(core.CodeServiceUnavailable, core.SourceComponent, "secret_guard transport unavailable (fail closed)", false).WithRequestID(reqID))
@@ -205,6 +205,7 @@ func (s *SecretGuard) inspect(ctx context.Context, reqID, content string) kernel
 	hdrs.Set("Content-Type", "application/json")
 
 	status, body, err := s.deps.AuxClient.Do(ctx, core.AuxiliaryHTTPRequest{
+		TenantID:               tenantID,
 		Method:                 http.MethodPost,
 		URL:                    s.endpointURL,
 		Headers:                hdrs,

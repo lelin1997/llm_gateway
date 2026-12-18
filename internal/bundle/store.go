@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -20,11 +21,11 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"llm-gateway/internal/core"
-	"llm-gateway/internal/kernel"
-	"llm-gateway/internal/telemetry"
-	"llm-gateway/internal/worker"
-	sdk "llm-gateway/pkg/componentsdk"
+	"github.com/lelin1997/llm_gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/kernel"
+	"github.com/lelin1997/llm_gateway/internal/telemetry"
+	"github.com/lelin1997/llm_gateway/internal/worker"
+	sdk "github.com/lelin1997/llm_gateway/pkg/componentsdk"
 )
 
 const (
@@ -46,10 +47,11 @@ const (
 type PackageRecord struct {
 	ID               string            `json:"id"`
 	Version          string            `json:"version"`
-	PackageDigest    string            `json:"package_digest"`
-	EntrypointDigest string            `json:"entrypoint_digest,omitempty"`
-	PlatformDigests  map[string]string `json:"platform_digests,omitempty"`
-	Status           PackageStatus     `json:"status"`
+	PackageDigest     string            `json:"package_digest"`
+	EntrypointDigest  string            `json:"entrypoint_digest,omitempty"`
+	PlatformDigests   map[string]string `json:"platform_digests,omitempty"`
+	SignatureVerified bool              `json:"signature_verified,omitempty"`
+	Status            PackageStatus     `json:"status"`
 	Manifest         Manifest          `json:"manifest"`
 	JSONSchema       map[string]any    `json:"json_schema"`
 	ZipPath          string            `json:"zip_path"`
@@ -77,14 +79,41 @@ func PackageKey(id, version string) string {
 type ArtifactSyncHook func(ctx context.Context, rec PackageRecord, rawZip []byte) error
 
 type Store struct {
-	baseDir  string
-	reg      *kernel.Registry
-	sup      *worker.Supervisor
-	tel      telemetry.Store
-	syncHook ArtifactSyncHook
+	baseDir        string
+	reg            *kernel.Registry
+	sup            *worker.Supervisor
+	tel            telemetry.Store
+	syncHook       ArtifactSyncHook
+	trustedPubKeys []ed25519.PublicKey
 
 	mu       sync.Mutex
 	packages map[string]PackageRecord // keyed by id + "@" + version
+}
+
+// SetTrustedPublicKeys configures Ed25519 public keys required to sign uploaded component ZIPs.
+// Passing nil/empty disables mandatory signature enforcement (dev/unsigned mode).
+func (s *Store) SetTrustedPublicKeys(keys []ed25519.PublicKey) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(keys) == 0 {
+		s.trustedPubKeys = nil
+		return
+	}
+	cp := make([]ed25519.PublicKey, 0, len(keys))
+	for _, k := range keys {
+		if len(k) == ed25519.PublicKeySize {
+			kcp := append(ed25519.PublicKey(nil), k...)
+			cp = append(cp, kcp)
+		}
+	}
+	s.trustedPubKeys = cp
+}
+
+// SignatureRequired reports whether uploaded packages must carry a valid Ed25519 signature.
+func (s *Store) SignatureRequired() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.trustedPubKeys) > 0
 }
 
 func NewStore(baseDir string, reg *kernel.Registry, sup *worker.Supervisor) (*Store, error) {
@@ -375,11 +404,42 @@ func (s *Store) UploadZIPWithOptions(rawZip []byte, actor string, crossVerify bo
 		return PackageRecord{}, fmt.Errorf("invalid component observability/dashboard descriptor: %w", err)
 	}
 
-	// Verify optional checksums.sha256 entries against ZIP contents.
-	if csRaw, hasCS := files["checksums.sha256"]; hasCS {
-		if err := verifyChecksumsManifest(csRaw, files); err != nil {
+	s.mu.Lock()
+	pubKeys := make([]ed25519.PublicKey, len(s.trustedPubKeys))
+	copy(pubKeys, s.trustedPubKeys)
+	s.mu.Unlock()
+
+	// Verify optional checksums.sha256 entries against ZIP contents, and enforce Ed25519 signature if configured.
+	csRaw, hasCS := files[ChecksumsFilename]
+	var covered map[string]bool
+	if hasCS {
+		var cerr error
+		covered, cerr = verifyChecksumsManifest(csRaw, files)
+		if cerr != nil {
+			return PackageRecord{}, cerr
+		}
+	}
+	signatureVerified := false
+	if len(pubKeys) > 0 {
+		if !hasCS {
+			return PackageRecord{}, fmt.Errorf("signed package required: missing %s", ChecksumsFilename)
+		}
+		sigRaw, hasSig := files[ChecksumsSigFilename]
+		if !hasSig {
+			return PackageRecord{}, fmt.Errorf("signed package required: missing %s", ChecksumsSigFilename)
+		}
+		if err := VerifyChecksumsSignature(pubKeys, csRaw, sigRaw); err != nil {
 			return PackageRecord{}, err
 		}
+		for relPath := range files {
+			if relPath == ChecksumsFilename || relPath == ChecksumsSigFilename {
+				continue
+			}
+			if !covered[relPath] {
+				return PackageRecord{}, fmt.Errorf("signed package contains uncovered file %q not listed in %s", relPath, ChecksumsFilename)
+			}
+		}
+		signatureVerified = true
 	}
 
 	// Verify every declared platform entrypoint binary is present, non-empty, and record SHA-256 digests.
@@ -432,6 +492,7 @@ func (s *Store) UploadZIPWithOptions(rawZip []byte, actor string, crossVerify bo
 		PackageDigest:        pkgDigest,
 		EntrypointDigest:     epDigest,
 		PlatformDigests:      platDigests,
+		SignatureVerified:    signatureVerified,
 		Status:               StatusUploaded,
 		Manifest:             manifest,
 		JSONSchema:           jsonSchema,
@@ -816,7 +877,8 @@ func parseManifestAllowedFields(raw map[string][]string) (map[core.HookID][]sdk.
 	return out, nil
 }
 
-func verifyChecksumsManifest(csRaw []byte, files map[string][]byte) error {
+func verifyChecksumsManifest(csRaw []byte, files map[string][]byte) (map[string]bool, error) {
+	covered := make(map[string]bool, len(files))
 	lines := strings.Split(string(csRaw), "\n")
 	for _, line := range lines {
 		line = strings.TrimSpace(line)
@@ -825,20 +887,21 @@ func verifyChecksumsManifest(csRaw []byte, files map[string][]byte) error {
 		}
 		fields := strings.Fields(line)
 		if len(fields) != 2 {
-			return fmt.Errorf("invalid checksums.sha256 line %q", line)
+			return nil, fmt.Errorf("invalid checksums.sha256 line %q", line)
 		}
 		wantHex := strings.ToLower(strings.TrimSpace(fields[0]))
 		relPath := strings.TrimPrefix(path.Clean(strings.TrimPrefix(fields[1], "*")), "./")
 		data, ok := files[relPath]
 		if !ok {
-			return fmt.Errorf("checksums.sha256 references missing file %q", relPath)
+			return nil, fmt.Errorf("checksums.sha256 references missing file %q", relPath)
 		}
 		sum := sha256.Sum256(data)
 		if hex.EncodeToString(sum[:]) != wantHex {
-			return fmt.Errorf("checksum mismatch for %q in checksums.sha256", relPath)
+			return nil, fmt.Errorf("checksum mismatch for %q in checksums.sha256", relPath)
 		}
+		covered[relPath] = true
 	}
-	return nil
+	return covered, nil
 }
 
 func makeTreeWritable(dir string) error {

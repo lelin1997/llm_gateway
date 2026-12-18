@@ -5,11 +5,11 @@ import (
 	"net/http"
 	"sync"
 
-	"llm-gateway/internal/components"
-	"llm-gateway/internal/core"
-	"llm-gateway/internal/kernel"
-	"llm-gateway/internal/provider"
-	"llm-gateway/internal/transport"
+	"github.com/lelin1997/llm_gateway/internal/components"
+	"github.com/lelin1997/llm_gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/kernel"
+	"github.com/lelin1997/llm_gateway/internal/provider"
+	"github.com/lelin1997/llm_gateway/internal/transport"
 )
 
 type memoryResponseSink struct {

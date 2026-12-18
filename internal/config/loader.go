@@ -7,7 +7,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"llm-gateway/internal/kernel"
+	"github.com/lelin1997/llm_gateway/internal/kernel"
 )
 
 // ParseGatewayConfig parses either JSON or YAML into a unified GatewayConfig.

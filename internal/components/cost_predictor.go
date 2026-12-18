@@ -3,8 +3,8 @@ package components
 import (
 	"fmt"
 
-	"llm-gateway/internal/core"
-	"llm-gateway/internal/kernel"
+	"github.com/lelin1997/llm_gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/kernel"
 )
 
 const RequestCostPredictorType = "request_cost_predictor"

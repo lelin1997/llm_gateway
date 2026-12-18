@@ -2,7 +2,7 @@
 
 ## 1. 故障注入验证（真实本地 PostgreSQL 14.18 + Redis 8.0.1）
 
-测试位置：[fault_test.go](file:///Users/lelin/antigravity/llm-gateway/internal/fault/fault_test.go)、[redis_quota_test.go](file:///Users/lelin/antigravity/llm-gateway/internal/quota/redis_quota_test.go)、[pg_ledger_test.go](file:///Users/lelin/antigravity/llm-gateway/internal/metering/pg_ledger_test.go)、[kernel_test.go](file:///Users/lelin/antigravity/llm-gateway/internal/kernel/kernel_test.go)。
+测试位置：[fault_test.go](../../internal/fault/fault_test.go)、[redis_quota_test.go](../../internal/quota/redis_quota_test.go)、[pg_ledger_test.go](../../internal/metering/pg_ledger_test.go)、[kernel_test.go](../../internal/kernel/kernel_test.go)。
 
 | 故障场景 | 注入方法 | 预期与实际结果 | 状态 |
 |---|---|---|---|
@@ -27,7 +27,7 @@
 ## 3. Kubernetes 清单与集群验证限制说明
 
 - **已完成**:
-  - 交付完整 [Dockerfile](file:///Users/lelin/antigravity/llm-gateway/Dockerfile)、[docker-compose.yaml](file:///Users/lelin/antigravity/llm-gateway/deploy/docker-compose.yaml) 与 [deploy/k8s/](file:///Users/lelin/antigravity/llm-gateway/deploy/k8s/) 清单（Namespace、ConfigMap、Secret 模板、Service、Control Plane Deployment、Data Plane >=2 副本 Deployment + HPA + PDB + 65s 排空 + 非 Root 安全上下文）。
+  - 交付完整 [Dockerfile](../../Dockerfile)、[docker-compose.yaml](../../deploy/docker-compose.yaml) 与 [deploy/k8s/](../../deploy/k8s/) 清单（Namespace、ConfigMap、Secret 模板、Service、Control Plane Deployment、Data Plane >=2 副本 Deployment + HPA + PDB + 65s 排空 + 非 Root 安全上下文）。
   - `deploy/k8s_validate_test.go` 自动化解析全部 YAML 清单并校验非 Root、探针、副本数及排空期限全部 **PASS**。
 - **环境限制（未验证项）**:
   - 当前宿主机未安装 `kubectl`、`helm`、`kind`、`minikube` 或 `k3d`，因此**未在真实 K8s 集群中执行 `kubectl apply`、真实 Pod `SIGKILL` 演练与 HPA 真实扩缩容**；该部分已通过本地多进程双副本 + 真实 PG/Redis + `Shutdown` 排空与 Redis 租约 TTL 过期等效验证，待接入 K8s 集群后执行最终集群验收。

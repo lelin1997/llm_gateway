@@ -9,11 +9,11 @@ import (
 	"strings"
 	"testing"
 
-	"llm-gateway/internal/admin"
-	"llm-gateway/internal/components"
-	"llm-gateway/internal/core"
-	"llm-gateway/internal/kernel"
-	"llm-gateway/internal/web"
+	"github.com/lelin1997/llm_gateway/internal/admin"
+	"github.com/lelin1997/llm_gateway/internal/components"
+	"github.com/lelin1997/llm_gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/kernel"
+	"github.com/lelin1997/llm_gateway/internal/web"
 )
 
 func TestWebSecurityHeadersAndStaticAudit(t *testing.T) {
@@ -84,12 +84,48 @@ func TestWebSessionCookieLoginCSRFAndLogout(t *testing.T) {
 	}
 	adm := admin.NewHandler(mgr, reg, deps, metrics, audit, nil, cfg)
 
-	// 1. Caller role rejected on login
-	reqBad := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"api_key":"cal-key"}`))
-	wBad := httptest.NewRecorder()
-	adm.ServeHTTP(wBad, reqBad)
-	if wBad.Code != http.StatusForbidden {
-		t.Fatalf("expected caller login 403, got %d", wBad.Code)
+	// 1. Caller role can log in for Self-Service Portal, but remains strictly blocked from Admin APIs
+	reqCalLogin := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"api_key":"cal-key"}`))
+	wCalLogin := httptest.NewRecorder()
+	adm.ServeHTTP(wCalLogin, reqCalLogin)
+	if wCalLogin.Code != http.StatusOK {
+		t.Fatalf("expected caller login 200, got %d body=%s", wCalLogin.Code, wCalLogin.Body.String())
+	}
+	var calLoginResp map[string]any
+	_ = json.Unmarshal(wCalLogin.Body.Bytes(), &calLoginResp)
+	calCSRF, _ := calLoginResp["csrf_token"].(string)
+	var calCookie *http.Cookie
+	for _, c := range wCalLogin.Result().Cookies() {
+		if c.Name == "llmgw_session" {
+			calCookie = c
+		}
+	}
+	if calCookie == nil || calCSRF == "" {
+		t.Fatalf("expected caller session cookie and csrf_token")
+	}
+
+	reqCalSelf := httptest.NewRequest(http.MethodGet, "/api/v1/self/profile", nil)
+	reqCalSelf.AddCookie(calCookie)
+	wCalSelf := httptest.NewRecorder()
+	adm.ServeHTTP(wCalSelf, reqCalSelf)
+	if wCalSelf.Code != http.StatusOK {
+		t.Fatalf("expected caller /api/v1/self/profile 200, got %d body=%s", wCalSelf.Code, wCalSelf.Body.String())
+	}
+
+	reqCalSelfNoCSRF := httptest.NewRequest(http.MethodPost, "/api/v1/self/keys/create", strings.NewReader(`{}`))
+	reqCalSelfNoCSRF.AddCookie(calCookie)
+	wCalSelfNoCSRF := httptest.NewRecorder()
+	adm.ServeHTTP(wCalSelfNoCSRF, reqCalSelfNoCSRF)
+	if wCalSelfNoCSRF.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on caller self/keys/create without X-CSRF-Token, got %d", wCalSelfNoCSRF.Code)
+	}
+
+	reqCalAdmin := httptest.NewRequest(http.MethodGet, "/api/v1/overview", nil)
+	reqCalAdmin.AddCookie(calCookie)
+	wCalAdmin := httptest.NewRecorder()
+	adm.ServeHTTP(wCalAdmin, reqCalAdmin)
+	if wCalAdmin.Code != http.StatusForbidden {
+		t.Fatalf("expected caller admin /api/v1/overview 403, got %d", wCalAdmin.Code)
 	}
 
 	// 2. Admin login returns HttpOnly + SameSite=Strict cookie & CSRF token

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"flag"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -13,23 +14,23 @@ import (
 	"syscall"
 	"time"
 
-	"llm-gateway/internal/admin"
-	"llm-gateway/internal/bundle"
-	"llm-gateway/internal/components"
-	"llm-gateway/internal/config"
-	"llm-gateway/internal/core"
-	"llm-gateway/internal/crypto"
-	"llm-gateway/internal/kernel"
-	"llm-gateway/internal/metering"
-	"llm-gateway/internal/provider"
-	"llm-gateway/internal/quota"
-	"llm-gateway/internal/replica"
-	"llm-gateway/internal/resources"
-	"llm-gateway/internal/rollout"
-	"llm-gateway/internal/telemetry"
-	"llm-gateway/internal/transport"
-	"llm-gateway/internal/web"
-	"llm-gateway/internal/worker"
+	"github.com/lelin1997/llm_gateway/internal/admin"
+	"github.com/lelin1997/llm_gateway/internal/bundle"
+	"github.com/lelin1997/llm_gateway/internal/components"
+	"github.com/lelin1997/llm_gateway/internal/config"
+	"github.com/lelin1997/llm_gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/crypto"
+	"github.com/lelin1997/llm_gateway/internal/kernel"
+	"github.com/lelin1997/llm_gateway/internal/metering"
+	"github.com/lelin1997/llm_gateway/internal/provider"
+	"github.com/lelin1997/llm_gateway/internal/quota"
+	"github.com/lelin1997/llm_gateway/internal/replica"
+	"github.com/lelin1997/llm_gateway/internal/resources"
+	"github.com/lelin1997/llm_gateway/internal/rollout"
+	"github.com/lelin1997/llm_gateway/internal/telemetry"
+	"github.com/lelin1997/llm_gateway/internal/transport"
+	"github.com/lelin1997/llm_gateway/internal/web"
+	"github.com/lelin1997/llm_gateway/internal/worker"
 )
 
 func main() {
@@ -42,6 +43,12 @@ func main() {
 	enableMock := flag.Bool("mock-upstream", true, "Run built-in local mock upstream server on 127.0.0.1")
 	bundlesDir := flag.String("bundles-dir", "var/bundles", "Directory for component ZIP packages and extracted Worker binaries")
 	replicaID := flag.String("replica-id", os.Getenv("POD_NAME"), "Unique replica identifier for multi-replica convergence")
+	prodMode := flag.Bool("prod", strings.EqualFold(os.Getenv("GATEWAY_ENV"), "production"), "Enable strict production security mode (requires GATEWAY_MASTER_KEY)")
+	enableDebugEndpoints := flag.Bool("enable-debug-endpoints", false, "Expose /_debug/chains and /_debug/reload on loopback addresses only")
+	trustProxy := flag.Bool("trust-proxy", false, "Trust X-Forwarded-Proto and X-Forwarded-For headers from a reverse proxy")
+	secureCookie := flag.Bool("secure-cookie", false, "Enforce Secure and __Host- cookie prefix on Web console sessions")
+	workerSandbox := flag.String("worker-sandbox", envOrDefault("GATEWAY_WORKER_SANDBOX", "none"), "Worker OS sandbox mode: none | auto | bwrap (Linux)")
+	bundlePubKey := flag.String("bundle-verify-pubkey", os.Getenv("GATEWAY_BUNDLE_VERIFY_PUBKEY"), "Ed25519 public key(s) (hex/base64 or @file, comma-separated) to enforce signed ZIP component uploads")
 	flag.Parse()
 	if strings.TrimSpace(*replicaID) == "" {
 		host, _ := os.Hostname()
@@ -83,11 +90,13 @@ func main() {
 
 	metrics := core.NewInMemoryMetrics()
 	audit := core.NewInMemoryAudit()
-	creds, err := crypto.NewEncryptedCredentialStoreFromEnv()
+	creds, err := crypto.NewEncryptedCredentialStoreFromEnvStrict(*prodMode)
 	if err != nil {
 		log.Fatalf("init encrypted credential store: %v", err)
 	}
-	_ = creds.SetForTenant("tenant-demo", "mock-upstream-key", "sk-mock-upstream-secret-value")
+	if *enableMock {
+		_ = creds.SetForTenant("tenant-demo", "mock-upstream-key", "sk-mock-upstream-secret-value")
+	}
 
 	tr := transport.NewSafeTransport(creds, transport.Config{
 		ConnectTimeout: 3 * time.Second,
@@ -157,18 +166,20 @@ func main() {
 	}
 
 	resReg := resources.NewRegistry()
-	_ = resReg.Upsert(resources.ApprovedResource{
-		ID:            "mock-detector-local",
-		Type:          "detector",
-		Name:          "Local Mock Safety Detector",
-		TenantID:      "*",
-		Protocol:      "custom_http",
-		EndpointURL:   "http://127.0.0.1:18080/api/v1/health",
-		CredentialRef: "mock-upstream-key",
-		AllowPrivate:  true,
-		Approved:      true,
-		Enabled:       true,
-	})
+	if *enableMock {
+		_ = resReg.Upsert(resources.ApprovedResource{
+			ID:            "mock-detector-local",
+			Type:          "detector",
+			Name:          "Local Mock Safety Detector",
+			TenantID:      "tenant-demo",
+			Protocol:      "custom_http",
+			EndpointURL:   "http://127.0.0.1:18080/api/v1/health",
+			CredentialRef: "mock-upstream-key",
+			AllowPrivate:  true,
+			Approved:      true,
+			Enabled:       true,
+		})
+	}
 
 	var telStore telemetry.Store
 	if *pgDSN != "" {
@@ -201,11 +212,26 @@ func main() {
 	if err != nil {
 		log.Fatalf("init worker supervisor: %v", err)
 	}
+	sbMode, err := worker.ParseSandboxMode(*workerSandbox)
+	if err != nil {
+		log.Fatalf("invalid -worker-sandbox %q: %v", *workerSandbox, err)
+	}
+	if err := sup.SetSandboxConfig(worker.SandboxConfig{Mode: sbMode}); err != nil {
+		log.Fatalf("configure worker sandbox: %v", err)
+	}
 	defer sup.Shutdown()
 
 	bundleStore, err := bundle.NewStore(*bundlesDir, reg, sup)
 	if err != nil {
 		log.Fatalf("init bundle store: %v", err)
+	}
+	if strings.TrimSpace(*bundlePubKey) != "" {
+		pubKeys, err := bundle.ParseEd25519PublicKeys(*bundlePubKey)
+		if err != nil {
+			log.Fatalf("parse -bundle-verify-pubkey: %v", err)
+		}
+		bundleStore.SetTrustedPublicKeys(pubKeys)
+		log.Printf("component bundle Ed25519 signature verification enabled (%d trusted public key(s))", len(pubKeys))
 	}
 	bundleStore.SetTelemetryStore(telStore)
 	if err := bundleStore.RestoreOnStartup(context.Background()); err != nil {
@@ -294,8 +320,18 @@ func main() {
 		return controlHandler.PatchComponentConfig(pctx, pid, iid, "", patch, actor, reason)
 	}, *replicaID, 2*time.Second)
 	controlHandler.SetRolloutController(rolloutCtrl)
+	controlHandler.SetSecurityOptions(*trustProxy, *secureCookie || *prodMode)
 	rolloutCtrl.Start(repCtx)
 	defer rolloutCtrl.Stop()
+
+	if *enableDebugEndpoints {
+		if isLoopbackListenAddr(*listenAddr) {
+			dataHandler.SetDebugEndpointsEnabled(true)
+			log.Printf("WARNING: /_debug/chains and /_debug/reload enabled on loopback address %s", *listenAddr)
+		} else {
+			log.Printf("SECURITY WARNING: ignoring -enable-debug-endpoints on non-loopback address %s", *listenAddr)
+		}
+	}
 
 	webHandler := web.Handler()
 
@@ -334,6 +370,8 @@ func main() {
 		Addr:              *listenAddr,
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 
 	sighup := make(chan os.Signal, 1)
@@ -364,4 +402,24 @@ func main() {
 	defer cancel()
 	_ = srv.Shutdown(ctx)
 	_ = engine.Close(ctx)
+}
+
+func isLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		host = strings.TrimSpace(addr)
+	}
+	host = strings.Trim(host, "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func envOrDefault(key, def string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return def
 }

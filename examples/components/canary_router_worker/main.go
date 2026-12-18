@@ -11,7 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	sdk "llm-gateway/pkg/componentsdk"
+	sdk "github.com/lelin1997/llm_gateway/pkg/componentsdk"
 )
 
 type canaryRule struct {

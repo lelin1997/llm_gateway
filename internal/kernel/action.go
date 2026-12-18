@@ -3,7 +3,7 @@ package kernel
 import (
 	"fmt"
 
-	"llm-gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/core"
 )
 
 // ActionKind defines the allowed Kernel control outcomes returned by Hook handlers.

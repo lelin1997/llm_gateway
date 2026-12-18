@@ -13,7 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"llm-gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/core"
 )
 
 // GatewayConfig is the versioned immutable configuration compiled into a Snapshot.

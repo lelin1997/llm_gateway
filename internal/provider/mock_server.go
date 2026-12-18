@@ -11,7 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"llm-gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/core"
 )
 
 // CapturedUpstreamRequest records what actually reached the upstream wire.

@@ -3,7 +3,7 @@ package core_test
 import (
 	"testing"
 
-	"llm-gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/core"
 )
 
 func TestJSONSchemaValidationDefaultsAndSecurity(t *testing.T) {

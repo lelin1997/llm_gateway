@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"time"
 
-	"llm-gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/core"
 )
 
 // EventSink writes validated downstream events (committing headers on first emission).

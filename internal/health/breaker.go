@@ -6,8 +6,8 @@ import (
 	"sync"
 	"time"
 
-	"llm-gateway/internal/core"
-	"llm-gateway/internal/transport"
+	"github.com/lelin1997/llm_gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/transport"
 )
 
 // State represents the three circuit breaker states.

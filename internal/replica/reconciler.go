@@ -8,9 +8,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"llm-gateway/internal/bundle"
-	"llm-gateway/internal/kernel"
-	"llm-gateway/internal/worker"
+	"github.com/lelin1997/llm_gateway/internal/bundle"
+	"github.com/lelin1997/llm_gateway/internal/kernel"
+	"github.com/lelin1997/llm_gateway/internal/worker"
 )
 
 // Reconciler keeps a single Gateway node converged with the latest desired config revision

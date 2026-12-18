@@ -42,6 +42,12 @@ type CredentialStore interface {
 	Resolve(ref string) (string, error)
 }
 
+// TenantCredentialStore optionally enforces tenant isolation when resolving credential references.
+type TenantCredentialStore interface {
+	CredentialStore
+	ResolveForTenant(tenantID, ref string) (string, error)
+}
+
 // AttemptStatus tracks the lifecycle state of a durable attempt metering record.
 type AttemptStatus string
 
@@ -133,6 +139,7 @@ type QuotaService interface {
 
 // AuxiliaryHTTPRequest is a bounded, SSRF-controlled outbound request for governance components (e.g. SecretGuard).
 type AuxiliaryHTTPRequest struct {
+	TenantID               string
 	Method                 string
 	URL                    string
 	Headers                http.Header

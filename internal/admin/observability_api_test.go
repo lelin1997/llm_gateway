@@ -9,12 +9,12 @@ import (
 	"testing"
 	"time"
 
-	"llm-gateway/internal/admin"
-	"llm-gateway/internal/components"
-	"llm-gateway/internal/core"
-	"llm-gateway/internal/kernel"
-	"llm-gateway/internal/metering"
-	"llm-gateway/internal/telemetry"
+	"github.com/lelin1997/llm_gateway/internal/admin"
+	"github.com/lelin1997/llm_gateway/internal/components"
+	"github.com/lelin1997/llm_gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/kernel"
+	"github.com/lelin1997/llm_gateway/internal/metering"
+	"github.com/lelin1997/llm_gateway/internal/telemetry"
 )
 
 type noopCanaryComp struct{ desc core.ComponentDescriptor }

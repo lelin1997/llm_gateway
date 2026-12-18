@@ -5,7 +5,7 @@ import (
 	"io"
 	"net/http"
 
-	"llm-gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/core"
 )
 
 // Provider adapts a model vendor's native protocol, errors, usage, and SSE stream events.

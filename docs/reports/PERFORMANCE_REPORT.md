@@ -1,6 +1,6 @@
 # LLM Gateway v1.1 — 性能候选基准报告
 
-- **原始数据**: [m4-bench-raw.txt](file:///Users/lelin/antigravity/llm-gateway/docs/evidence/m4-bench-raw.txt)
+- **原始数据**: [m4-bench-raw.txt](../../docs/evidence/m4-bench-raw.txt)
 - **执行工具**: `cmd/bench` via `./scripts/run-bench.sh`
 - **硬件与环境（非 4 vCPU/8 GiB 生产 Pod，需按环境校准）**: macOS (`darwin/arm64`), `GOMAXPROCS=14` (14 CPU), Go `1.24.3`, 本地 `127.0.0.1` Mock Upstream、PostgreSQL `14.18`、Redis `8.0.1`。
 

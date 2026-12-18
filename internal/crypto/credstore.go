@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"llm-gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/core"
 )
 
 type encryptedEntry struct {
@@ -41,6 +41,12 @@ type EncryptedCredentialStore struct {
 // NewEncryptedCredentialStoreFromEnv resolves a 32-byte master key from GATEWAY_MASTER_KEY
 // (hex or base64), or falls back to a cryptographic random ephemeral key with a warning for local dev/test.
 func NewEncryptedCredentialStoreFromEnv() (*EncryptedCredentialStore, error) {
+	return NewEncryptedCredentialStoreFromEnvStrict(false)
+}
+
+// NewEncryptedCredentialStoreFromEnvStrict resolves GATEWAY_MASTER_KEY and fails closed when
+// requireMasterKey is true and GATEWAY_MASTER_KEY is unset.
+func NewEncryptedCredentialStoreFromEnvStrict(requireMasterKey bool) (*EncryptedCredentialStore, error) {
 	if raw := os.Getenv("GATEWAY_MASTER_KEY"); raw != "" {
 		if b, err := hex.DecodeString(raw); err == nil && len(b) == 32 {
 			return NewEncryptedCredentialStore(b)
@@ -49,6 +55,9 @@ func NewEncryptedCredentialStoreFromEnv() (*EncryptedCredentialStore, error) {
 			return NewEncryptedCredentialStore(b)
 		}
 		return nil, fmt.Errorf("GATEWAY_MASTER_KEY must be 32 bytes (64 hex chars or base64)")
+	}
+	if requireMasterKey {
+		return nil, fmt.Errorf("GATEWAY_MASTER_KEY is required in production mode")
 	}
 	log.Printf("WARNING: GATEWAY_MASTER_KEY not set; generating ephemeral CSPRNG master key (instance-isolated)")
 	key := make([]byte, 32)
@@ -172,7 +181,7 @@ func (s *EncryptedCredentialStore) Resolve(ref string) (string, error) {
 	return s.decrypt(ent.TenantID, ref, ent.Ciphertext)
 }
 
-// ResolveForTenant decrypts only if the credential belongs to the caller's tenant.
+// ResolveForTenant decrypts only if the credential belongs to the caller's tenant or platform-wide "*".
 func (s *EncryptedCredentialStore) ResolveForTenant(tenantID, ref string) (string, error) {
 	s.mu.RLock()
 	ent, ok := s.entries[ref]
@@ -180,10 +189,10 @@ func (s *EncryptedCredentialStore) ResolveForTenant(tenantID, ref string) (strin
 	if !ok {
 		return "", core.NewError(core.CodeAuthFailed, core.SourceKernel, "credential reference not found", false)
 	}
-	if ent.TenantID != tenantID {
+	if ent.TenantID != tenantID && ent.TenantID != "*" {
 		return "", core.NewError(core.CodePolicyViolation, core.SourceKernel, "cross-tenant credential access denied", false)
 	}
-	return s.decrypt(tenantID, ref, ent.Ciphertext)
+	return s.decrypt(ent.TenantID, ref, ent.Ciphertext)
 }
 
 func (s *EncryptedCredentialStore) decrypt(tenantID, ref string, ct []byte) (string, error) {

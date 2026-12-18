@@ -14,10 +14,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"llm-gateway/internal/core"
-	"llm-gateway/internal/resources"
-	"llm-gateway/internal/telemetry"
-	sdk "llm-gateway/pkg/componentsdk"
+	"github.com/lelin1997/llm_gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/resources"
+	"github.com/lelin1997/llm_gateway/internal/telemetry"
+	sdk "github.com/lelin1997/llm_gateway/pkg/componentsdk"
 )
 
 const (
@@ -445,6 +445,7 @@ func (c *IPCClient) handleReverseFrame(ctx context.Context, frame sdk.Frame) (sd
 		hdrs := make(http.Header)
 		hdrs.Set("Content-Type", "application/json")
 		status, body, derr := c.deps.AuxClient.Do(callCtx, core.AuxiliaryHTTPRequest{
+			TenantID:               scope.TenantID,
 			Method:                 http.MethodPost,
 			URL:                    res.EndpointURL,
 			Headers:                hdrs,

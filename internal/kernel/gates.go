@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"strings"
 
-	"llm-gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/core"
 )
 
 // BindIdentity authenticates the caller from HTTP headers using constant-time SHA-256 comparison.

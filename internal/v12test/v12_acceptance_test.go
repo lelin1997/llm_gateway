@@ -20,17 +20,17 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"llm-gateway/internal/admin"
-	"llm-gateway/internal/bundle"
-	"llm-gateway/internal/components"
-	"llm-gateway/internal/core"
-	"llm-gateway/internal/kernel"
-	"llm-gateway/internal/provider"
-	"llm-gateway/internal/quota"
-	"llm-gateway/internal/replica"
-	"llm-gateway/internal/resources"
-	"llm-gateway/internal/transport"
-	"llm-gateway/internal/worker"
+	"github.com/lelin1997/llm_gateway/internal/admin"
+	"github.com/lelin1997/llm_gateway/internal/bundle"
+	"github.com/lelin1997/llm_gateway/internal/components"
+	"github.com/lelin1997/llm_gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/kernel"
+	"github.com/lelin1997/llm_gateway/internal/provider"
+	"github.com/lelin1997/llm_gateway/internal/quota"
+	"github.com/lelin1997/llm_gateway/internal/replica"
+	"github.com/lelin1997/llm_gateway/internal/resources"
+	"github.com/lelin1997/llm_gateway/internal/transport"
+	"github.com/lelin1997/llm_gateway/internal/worker"
 )
 
 func compileBinary(t *testing.T, relPkg, ldflags string) []byte {

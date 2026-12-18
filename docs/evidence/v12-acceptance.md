@@ -3,7 +3,7 @@
 ## 1. 全量回归与自动化测试证明
 
 - **全量 PG 14.18 + Redis 8.0.1 + `-race` 回归命令**：`./scripts/run-m2-tests.sh`
-- **原始日志**：[v12-full-test-raw.txt](file:///Users/lelin/antigravity/llm-gateway/docs/evidence/v12-full-test-raw.txt)
+- **原始日志**：[v12-full-test-raw.txt](../../docs/evidence/v12-full-test-raw.txt)
 - **汇总结果**：**`17/17` 有测试文件的包全部 PASS，`PASS_COUNT=46`，`SKIP_COUNT=0`，`FAIL_COUNT=0`，Exit Code `0`**（含 `deploy`, `admin`, `bundle`, `components`, `config`, `core`, `crypto`, `eval`, `fault`, `health`, `kernel`, `metering`, `provider`, `quota`, `v12test`, `web`, `worker`）。
 
 ## 2. 逐项验收对照矩阵（A12-01 – A12-09）
@@ -17,7 +17,7 @@
 | **A12-05** | 同版/跨版配置复用、Nginx 式双代 Worker Reload、非挂载拒绝、依赖阻塞卸载、回滚保留 Key 吊销且 `CancelByAPIKey` 立即中断 | `TestReloadUpgradeConfigReuseRollbackAndUninstallA12_05` (`internal/v12test`) | **PASS** |
 | **A12-06** | Worker SIGKILL fail-closed/fail-open 与恢复、`ApprovedResource` SSRF 拦截、Master 重启恢复、`/readyz` 与 `/api/v1/workers` 状态观测 | `TestWorkerKillRecoveryFailClosedAndMasterRestartA12_06` (`internal/v12test`) | **PASS** |
 | **A12-07** | 双副本（PG+Redis）配置同步、故障制造版本错位可观测、混跑共享额度不放大、自愈后 `/readyz=200` 与独立 Worker PID | `TestTwoReplicaConvergenceMixedVersionsQuotaAndRevokeA12_07` (`internal/v12test`, 真实 PG 14.18 + Redis 8.0.1) | **PASS**（`okCount==4` 共享额度精确命中） |
-| **A12-08** | UDS IPC 吞吐、P50/P99、SSE 并发流、Payload 阶梯及双代 Reload 开销压测 | `go run ./cmd/bench-v12 -json-reqs 1000 -json-conc 32 -sse-streams 200 -sse-events 30` -> [v12-bench-raw.txt](file:///Users/lelin/antigravity/llm-gateway/docs/evidence/v12-bench-raw.txt) | **本地爆发实测 PASS（见 [V12_PERFORMANCE_REPORT.md](file:///Users/lelin/antigravity/llm-gateway/docs/reports/V12_PERFORMANCE_REPORT.md) 外部 15 分钟 K8s Pod 压测边界标注）** |
+| **A12-08** | UDS IPC 吞吐、P50/P99、SSE 并发流、Payload 阶梯及双代 Reload 开销压测 | `go run ./cmd/bench-v12 -json-reqs 1000 -json-conc 32 -sse-streams 200 -sse-events 30` -> [v12-bench-raw.txt](../../docs/evidence/v12-bench-raw.txt) | **本地爆发实测 PASS（见 [V12_PERFORMANCE_REPORT.md](../../docs/reports/V12_PERFORMANCE_REPORT.md) 外部 15 分钟 K8s Pod 压测边界标注）** |
 | **A12-09** | `secret_guard_worker` 与 `echo_guard` / `sse_buf_worker` / `noop_bench_worker` 独立 SDK 实现 | `examples/components/` + 编译打包与实机运行验证 | **PASS** |
 
 ## 3. Web Console 真实浏览器端到端实测记录（1440×900 Chromium）

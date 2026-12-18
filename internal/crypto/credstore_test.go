@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"llm-gateway/internal/core"
-	"llm-gateway/internal/crypto"
+	"github.com/lelin1997/llm_gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/crypto"
 )
 
 func TestEncryptedCredentialStoreRoundTripAndTenantIsolation(t *testing.T) {
@@ -70,5 +70,27 @@ func TestEncryptedCredentialStoreRoundTripAndTenantIsolation(t *testing.T) {
 	}
 	if err := store.DeleteForTenant("tenant-a", "cred-b", true); err != nil {
 		t.Fatalf("platform admin delete failed: %v", err)
+	}
+}
+
+func TestEncryptedCredentialStoreStrictMasterKeyAndWildcard(t *testing.T) {
+	t.Setenv("GATEWAY_MASTER_KEY", "")
+	if _, err := crypto.NewEncryptedCredentialStoreFromEnvStrict(true); err == nil {
+		t.Fatalf("expected error when GATEWAY_MASTER_KEY unset in strict prod mode")
+	}
+
+	key := make([]byte, 32)
+	_, _ = rand.Read(key)
+	t.Setenv("GATEWAY_MASTER_KEY", hex.EncodeToString(key))
+	store, err := crypto.NewEncryptedCredentialStoreFromEnvStrict(true)
+	if err != nil {
+		t.Fatalf("strict mode with key failed: %v", err)
+	}
+	if err := store.SetForTenant("*", "shared-cred", "sk-platform-shared"); err != nil {
+		t.Fatalf("SetForTenant wildcard failed: %v", err)
+	}
+	got, err := store.ResolveForTenant("tenant-any", "shared-cred")
+	if err != nil || got != "sk-platform-shared" {
+		t.Fatalf("ResolveForTenant should allow platform '*' credential, got=%q err=%v", got, err)
 	}
 }

@@ -17,7 +17,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"llm-gateway/internal/bundle"
+	"github.com/lelin1997/llm_gateway/internal/bundle"
 )
 
 func main() {
@@ -31,6 +31,8 @@ func main() {
 		runPack(os.Args[2:])
 	case "verify":
 		runVerify(os.Args[2:])
+	case "keygen":
+		runKeygen(os.Args[2:])
 	default:
 		usage()
 		os.Exit(2)
@@ -40,8 +42,9 @@ func main() {
 func usage() {
 	fmt.Println("compctl - LLM Gateway Component SDK packager")
 	fmt.Println("Usage:")
-	fmt.Println("  compctl pack -src <dir> [-platforms linux/amd64,linux/arm64,darwin/arm64] [-default-config <yaml>] [-protocol 1|2] -out <pkg.zip>")
-	fmt.Println("  compctl verify [-cross] -zip <pkg.zip>")
+	fmt.Println("  compctl keygen -out-priv <priv.key> -out-pub <pub.key>")
+	fmt.Println("  compctl pack -src <dir> [-platforms linux/amd64,linux/arm64,darwin/arm64] [-default-config <yaml>] [-sign-key <priv.key>] [-protocol 1|2] -out <pkg.zip>")
+	fmt.Println("  compctl verify [-cross] [-pubkey <hex|base64|@file>] -zip <pkg.zip>")
 }
 
 func runPack(args []string) {
@@ -57,6 +60,7 @@ func runPack(args []string) {
 	platformsFlag := fs.String("platforms", "", "Comma-separated multi-arch targets e.g. linux/amd64,linux/arm64,darwin/arm64")
 	protocolFlag := fs.String("protocol", "", "Optional sdk_protocol override (\"1\" or \"2\")")
 	ldflags := fs.String("ldflags", "", "Optional go build -ldflags")
+	signKeyPath := fs.String("sign-key", "", "Optional Ed25519 private key file to sign checksums.sha256")
 	_ = fs.Parse(args)
 
 	if *manifestPath == "" {
@@ -222,7 +226,23 @@ func runPack(args []string) {
 		}
 	}
 	sort.Strings(checksumLines)
-	addFile("checksums.sha256", []byte(strings.Join(checksumLines, "\n")+"\n"), 0o444)
+	checksumsBytes := []byte(strings.Join(checksumLines, "\n") + "\n")
+	addFile(bundle.ChecksumsFilename, checksumsBytes, 0o444)
+
+	signed := false
+	if strings.TrimSpace(*signKeyPath) != "" {
+		rawPriv, err := os.ReadFile(strings.TrimSpace(*signKeyPath))
+		if err != nil {
+			log.Fatalf("read sign-key %s: %v", *signKeyPath, err)
+		}
+		priv, err := bundle.ParseEd25519PrivateKey(rawPriv)
+		if err != nil {
+			log.Fatalf("parse sign-key: %v", err)
+		}
+		sigBytes := bundle.SignChecksums(priv, checksumsBytes)
+		addFile(bundle.ChecksumsSigFilename, sigBytes, 0o444)
+		signed = true
+	}
 
 	if err := zw.Close(); err != nil {
 		log.Fatalf("close zip: %v", err)
@@ -233,14 +253,40 @@ func runPack(args []string) {
 
 	zipBytes, _ := os.ReadFile(*outZip)
 	zSum := sha256.Sum256(zipBytes)
-	fmt.Printf("packed %s@%s -> %s (zip_sha256=%s platforms=%d protocol=%s size=%d)\n",
-		m.ID, m.Version, *outZip, hex.EncodeToString(zSum[:]), len(plats), m.SDKProtocol, len(zipBytes))
+	fmt.Printf("packed %s@%s -> %s (zip_sha256=%s platforms=%d protocol=%s signed=%v size=%d)\n",
+		m.ID, m.Version, *outZip, hex.EncodeToString(zSum[:]), len(plats), m.SDKProtocol, signed, len(zipBytes))
+}
+
+func runKeygen(args []string) {
+	fs := flag.NewFlagSet("keygen", flag.ExitOnError)
+	outPriv := fs.String("out-priv", "bundle-signing.key", "Output path for Ed25519 private key (0600)")
+	outPub := fs.String("out-pub", "bundle-signing.pub", "Output path for Ed25519 public key (0644)")
+	_ = fs.Parse(args)
+
+	pub, priv, err := bundle.GenerateEd25519Keypair()
+	if err != nil {
+		log.Fatalf("generate keypair: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(*outPriv), 0o755); err != nil {
+		log.Fatalf("mkdir priv dir: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(*outPub), 0o755); err != nil {
+		log.Fatalf("mkdir pub dir: %v", err)
+	}
+	if err := os.WriteFile(*outPriv, []byte(hex.EncodeToString(priv)+"\n"), 0o600); err != nil {
+		log.Fatalf("write private key: %v", err)
+	}
+	if err := os.WriteFile(*outPub, []byte(hex.EncodeToString(pub)+"\n"), 0o644); err != nil {
+		log.Fatalf("write public key: %v", err)
+	}
+	fmt.Printf("generated Ed25519 keypair: priv=%s pub=%s (pubkey_hex=%s)\n", *outPriv, *outPub, hex.EncodeToString(pub))
 }
 
 func runVerify(args []string) {
 	fs := flag.NewFlagSet("verify", flag.ExitOnError)
 	zipPath := fs.String("zip", "", "Path to .zip package")
 	cross := fs.Bool("cross", false, "Allow foreign-architecture ZIP verification without host OS/Arch match")
+	pubkeySpec := fs.String("pubkey", "", "Optional Ed25519 public key(s) (hex/base64 or @file, comma-separated)")
 	_ = fs.Parse(args)
 	if strings.TrimSpace(*zipPath) == "" {
 		log.Fatalf("-zip is required")
@@ -255,10 +301,17 @@ func runVerify(args []string) {
 	if err != nil {
 		log.Fatalf("store: %v", err)
 	}
+	if strings.TrimSpace(*pubkeySpec) != "" {
+		keys, err := bundle.ParseEd25519PublicKeys(*pubkeySpec)
+		if err != nil {
+			log.Fatalf("parse -pubkey: %v", err)
+		}
+		st.SetTrustedPublicKeys(keys)
+	}
 	rec, err := st.UploadZIPWithOptions(raw, "compctl", *cross)
 	if err != nil {
 		log.Fatalf("package verification failed: %v", err)
 	}
-	fmt.Printf("verified %s@%s (package_sha256=%s platforms=%v protocol=%s hooks=%v)\n",
-		rec.ID, rec.Version, rec.PackageDigest, rec.PlatformDigests, rec.Manifest.SDKProtocol, rec.Manifest.Hooks)
+	fmt.Printf("verified %s@%s (package_sha256=%s platforms=%v protocol=%s signature_verified=%v hooks=%v)\n",
+		rec.ID, rec.Version, rec.PackageDigest, rec.PlatformDigests, rec.Manifest.SDKProtocol, rec.SignatureVerified, rec.Manifest.Hooks)
 }

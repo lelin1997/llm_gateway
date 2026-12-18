@@ -14,3 +14,7 @@ gateway
 .env.*
 var/
 *.local.secret
+*.key
+*.pem
+*.sig
+*.zip

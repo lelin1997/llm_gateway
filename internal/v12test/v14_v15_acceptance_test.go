@@ -21,15 +21,15 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"llm-gateway/internal/admin"
-	"llm-gateway/internal/bundle"
-	"llm-gateway/internal/components"
-	"llm-gateway/internal/core"
-	"llm-gateway/internal/kernel"
-	"llm-gateway/internal/provider"
-	"llm-gateway/internal/telemetry"
-	"llm-gateway/internal/transport"
-	"llm-gateway/internal/worker"
+	"github.com/lelin1997/llm_gateway/internal/admin"
+	"github.com/lelin1997/llm_gateway/internal/bundle"
+	"github.com/lelin1997/llm_gateway/internal/components"
+	"github.com/lelin1997/llm_gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/kernel"
+	"github.com/lelin1997/llm_gateway/internal/provider"
+	"github.com/lelin1997/llm_gateway/internal/telemetry"
+	"github.com/lelin1997/llm_gateway/internal/transport"
+	"github.com/lelin1997/llm_gateway/internal/worker"
 )
 
 func uploadApproveInstall(t *testing.T, bs *bundle.Store, zipBytes []byte) bundle.PackageRecord {
@@ -53,7 +53,7 @@ func uploadApproveInstall(t *testing.T, bs *bundle.Store, zipBytes []byte) bundl
 func buildUnseenExternalWorkerZIP(t *testing.T, id, version string, opts func(m *bundle.Manifest)) []byte {
 	t.Helper()
 	extDir := t.TempDir()
-	goMod := "module example.com/unseencomp\n\ngo 1.24.0\n\nrequire llm-gateway v0.0.0\n\nreplace llm-gateway => " + func() string {
+	goMod := "module example.com/unseencomp\n\ngo 1.24.0\n\nrequire github.com/lelin1997/llm_gateway v0.0.0\n\nreplace github.com/lelin1997/llm_gateway => " + func() string {
 		abs, _ := filepath.Abs(filepath.Join("..", ".."))
 		return abs
 	}() + "\n"
@@ -65,7 +65,7 @@ func buildUnseenExternalWorkerZIP(t *testing.T, id, version string, opts func(m 
 import (
 	"fmt"
 	"os"
-	sdk "llm-gateway/pkg/componentsdk"
+	sdk "github.com/lelin1997/llm_gateway/pkg/componentsdk"
 )
 
 type strangerComp struct{ tag string }

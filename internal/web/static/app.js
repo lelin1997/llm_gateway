@@ -37,6 +37,15 @@
     cluster: null
   };
 
+  let volatileLoginKey = "";
+
+  const CALLER_NAV_TREE = [
+    { id: "self-overview", label: "我的工作台", icon: "grid", tab: "self-overview" },
+    { id: "self-models", label: "可用模型", icon: "route", tab: "self-models" },
+    { id: "self-keys", label: "我的 API Keys", icon: "shield", tab: "self-keys" },
+    { id: "self-usage", label: "个人用量", icon: "activity", tab: "self-usage" }
+  ];
+
   const NAV_TREE = [
     { id: "overview", label: "概览", icon: "grid", tab: "overview" },
     {
@@ -161,6 +170,14 @@
 
   function isPlatformAdmin() {
     return Boolean(state.session && state.session.role === "platform_admin");
+  }
+
+  function isCaller() {
+    return Boolean(state.session && state.session.role === "caller");
+  }
+
+  function activeNavTree() {
+    return isCaller() ? CALLER_NAV_TREE : NAV_TREE;
   }
 
   function deepClone(obj) {
@@ -881,8 +898,9 @@
   }
 
   function findActiveNavLocation() {
-    for (let i = 0; i < NAV_TREE.length; i += 1) {
-      const grp = NAV_TREE[i];
+    const tree = activeNavTree();
+    for (let i = 0; i < tree.length; i += 1) {
+      const grp = tree[i];
       if (!grp.children && grp.tab === state.activeTab) {
         return { parent: grp, child: null };
       }
@@ -894,7 +912,7 @@
         }
       }
     }
-    return { parent: NAV_TREE[0], child: null };
+    return { parent: tree[0], child: null };
   }
 
   function syncPageHeadingAndNav() {
@@ -927,7 +945,7 @@
     const nav = $("nav-tabs");
     clearEl(nav);
 
-    NAV_TREE.forEach(function (grp) {
+    activeNavTree().forEach(function (grp) {
       const groupBox = el("div", "nav-group");
 
       if (!grp.children) {
@@ -988,6 +1006,7 @@
 
   function enterLoginView(errorMsg) {
     state.session = null;
+    volatileLoginKey = "";
     closeDrawer();
     setHidden($("app-shell"), true);
     setHidden($("login-view"), false);
@@ -1005,11 +1024,18 @@
     state.session = sessionInfo;
     setHidden($("login-view"), true);
     setHidden($("app-shell"), false);
-    $("session-subject").textContent = sessionInfo.subject_id || "admin";
+    $("session-subject").textContent = sessionInfo.subject_id || "user";
     $("session-role").textContent = ROLE_LABELS[sessionInfo.role] || sessionInfo.role || "-";
     $("session-tenant").textContent = "租户范围: " + (sessionInfo.tenant_id || "全局");
+    if (sessionInfo.role === "caller") {
+      if (!String(state.activeTab || "").startsWith("self-")) {
+        state.activeTab = "self-overview";
+      }
+    } else if (String(state.activeTab || "").startsWith("self-")) {
+      state.activeTab = "overview";
+    }
     renderSidebar();
-    selectTab(state.activeTab || "overview");
+    selectTab(state.activeTab || (sessionInfo.role === "caller" ? "self-overview" : "overview"));
   }
 
   async function selectTab(tabId, subTabId) {
@@ -1029,6 +1055,18 @@
 
     try {
       switch (state.activeTab) {
+        case "self-overview":
+          await renderSelfOverview();
+          break;
+        case "self-models":
+          await renderSelfModels();
+          break;
+        case "self-keys":
+          await renderSelfKeys();
+          break;
+        case "self-usage":
+          await renderSelfUsage();
+          break;
         case "overview":
           await renderOverview();
           break;
@@ -1142,19 +1180,19 @@
     content.appendChild(recentPanel);
   }
 
-  function openPlaygroundDrawer() {
+  function openPlaygroundDrawer(prefillModel) {
     openDrawer({
       title: "在线调试 Playground",
       subtitle: "直接调用网关数据面 POST /v1/chat/completions 进行真实端到端联调",
       renderBody: function (body) {
         const keyInput = el("input");
         keyInput.type = "text";
-        keyInput.value = "gw-demo-key";
+        keyInput.value = volatileLoginKey || "gw-demo-key";
         keyInput.placeholder = "调用方 API Key（如 gw-demo-key 或新签发的 gw-sk-...）";
 
         const modelInput = el("input");
         modelInput.type = "text";
-        modelInput.value = "gpt-4o-mini";
+        modelInput.value = (typeof prefillModel === "string" && prefillModel) ? prefillModel : "gpt-4o-mini";
         modelInput.placeholder = "如 gpt-4o-mini 或 gpt-mock";
 
         const sysInput = el("input");
@@ -1228,6 +1266,10 @@
             resultBox.appendChild(pre);
             if (res.ok && state.activeTab === "overview") {
               renderOverview();
+            } else if (res.ok && state.activeTab === "self-overview") {
+              renderSelfOverview();
+            } else if (res.ok && state.activeTab === "self-usage") {
+              renderSelfUsage();
             }
           } catch (err) {
             resultBox.appendChild(el("div", "alert alert-danger", "请求失败: " + (err.message || String(err))));
@@ -1241,6 +1283,365 @@
         body.appendChild(resultBox);
       }
     });
+  }
+
+  // ===== Caller 自助工作台 (4 个视图) =====
+  async function copyTextWithToast(text, label) {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(text);
+        showToast((label || "内容") + "已复制到剪贴板", "success");
+        return;
+      }
+    } catch (_e) {
+      // ignore and fall through
+    }
+    showToast("当前浏览器上下文不支持一键复制，请手动选择文本复制", "info");
+  }
+
+  function formatBudgetUSD(microUSD) {
+    const n = Number(microUSD || 0);
+    if (!n) return "不限";
+    return "$" + (n / 1000000).toFixed(2);
+  }
+
+  async function renderSelfOverview() {
+    const prof = await apiFetch("/api/v1/self/profile");
+    const ident = prof.identity || {};
+    const models = prof.models || [];
+    const summary = prof.summary || {};
+    const quota = prof.tenant_quota || {};
+    const groups = prof.groups || [];
+    const firstModel = models.length > 0 ? models[0].logical_model : "gpt-4o-mini";
+
+    setPrimaryCTA("调试对话", function () {
+      openPlaygroundDrawer(firstModel);
+    });
+
+    const content = $("page-content");
+    clearEl(content);
+
+    content.appendChild(buildMetricStrip([
+      {
+        label: "可用模型",
+        value: String(models.length),
+        note: "当前账号与分组授权的可调用模型"
+      },
+      {
+        label: "有效 API Keys",
+        value: String(summary.active_keys || 0),
+        note: summary.revoked_keys ? ("已吊销 " + summary.revoked_keys + " 个") : "个人自助密钥正常"
+      },
+      {
+        label: "个人累计调用",
+        value: String(summary.total_attempts || 0),
+        note: "成功结算 " + (summary.settled_attempts || 0) + " 次"
+      },
+      {
+        label: "个人 Token 消耗",
+        value: String(summary.total_tokens || 0),
+        note: "输入 " + (summary.prompt_tokens || 0) + " / 输出 " + (summary.completion_tokens || 0)
+      }
+    ]));
+
+    const infoPanel = el("div", "panel");
+    const infoHead = el("div", "panel-header");
+    infoHead.appendChild(el("h3", "panel-title", "账号信息与接入配置"));
+    const baseUrl = window.location.origin + "/v1";
+    const copyBaseBtn = el("button", "btn btn-secondary btn-sm", "复制 Base URL");
+    copyBaseBtn.type = "button";
+    copyBaseBtn.addEventListener("click", function () {
+      copyTextWithToast(baseUrl, "Base URL");
+    });
+    infoHead.appendChild(copyBaseBtn);
+    infoPanel.appendChild(infoHead);
+
+    const kv = el("div", "kv-grid");
+    const groupText = groups.length > 0
+      ? groups.map(function (g) { return g.name ? (g.name + " (" + g.id + ")") : g.id; }).join("、")
+      : (ident.group_ids && ident.group_ids.length ? ident.group_ids.join("、") : "默认分组");
+    const quotaText = [
+      "RPM: " + (quota.rpm_limit || "不限"),
+      "TPM: " + (quota.tpm_limit || "不限"),
+      "并发: " + (quota.concurrency_limit || "不限"),
+      "日预算: " + formatBudgetUSD(quota.daily_budget_micro_usd)
+    ].join("  ·  ");
+
+    [
+      ["OpenAI Base URL", baseUrl],
+      ["当前身份", (ident.subject_id || "-") + "  (" + (ident.api_key_id || "-") + ")"],
+      ["所属租户 / 分组", (ident.tenant_id || "-") + " / " + groupText],
+      ["默认处理线路", ident.default_pipeline_id || "系统默认"],
+      ["租户配额策略", quotaText]
+    ].forEach(function (pair) {
+      kv.appendChild(el("div", "kv-label", pair[0]));
+      kv.appendChild(el("div", "mono", pair[1]));
+    });
+    infoPanel.appendChild(kv);
+
+    const snippet = [
+      "curl -s " + baseUrl + "/chat/completions \\",
+      "  -H \"Content-Type: application/json\" \\",
+      "  -H \"Authorization: Bearer <YOUR_API_KEY>\" \\",
+      "  -d '{\"model\":\"" + firstModel + "\",\"messages\":[{\"role\":\"user\",\"content\":\"你好\"}]}'"
+    ].join("\n");
+    const codeWrap = el("div", "stack-sm");
+    codeWrap.style.marginTop = "14px";
+    const codeHead = el("div", "row-between");
+    codeHead.appendChild(el("span", "text-sm muted", "快速调用示例 (OpenAI SDK / curl 兼容)"));
+    const copyCurlBtn = el("button", "btn btn-secondary btn-sm", "复制命令");
+    copyCurlBtn.type = "button";
+    copyCurlBtn.addEventListener("click", function () {
+      copyTextWithToast(snippet, "curl 调用示例");
+    });
+    codeHead.appendChild(copyCurlBtn);
+    codeWrap.appendChild(codeHead);
+    codeWrap.appendChild(el("pre", "pre-box", snippet));
+    infoPanel.appendChild(codeWrap);
+    content.appendChild(infoPanel);
+
+    const quickGrid = el("div", "quick-grid");
+    [
+      { title: "可用模型列表", desc: "查看授权模型与参考费率，直接发起对话试调", fn: function () { selectTab("self-models"); } },
+      { title: "管理我的 API Keys", desc: "自主创建个人子密钥或立即吊销泄露密钥", fn: function () { selectTab("self-keys"); } },
+      { title: "个人用量统计", desc: "按模型与个人密钥核查请求记录与 Token 消耗", fn: function () { selectTab("self-usage"); } },
+      { title: "在线调试 Playground", desc: "免写代码直接测试当前路由与模型回复", fn: function () { openPlaygroundDrawer(firstModel); } }
+    ].forEach(function (it) {
+      const tile = el("button", "quick-tile");
+      tile.type = "button";
+      tile.appendChild(el("div", "quick-tile-title", it.title));
+      tile.appendChild(el("div", "quick-tile-desc", it.desc));
+      tile.addEventListener("click", it.fn);
+      quickGrid.appendChild(tile);
+    });
+    content.appendChild(quickGrid);
+  }
+
+  async function renderSelfModels() {
+    const prof = await apiFetch("/api/v1/self/profile");
+    const models = prof.models || [];
+    const content = $("page-content");
+    clearEl(content);
+
+    setPrimaryCTA("调试对话", function () {
+      openPlaygroundDrawer(models.length > 0 ? models[0].logical_model : "gpt-4o-mini");
+    });
+
+    const panel = el("div", "panel");
+    const head = el("div", "panel-header");
+    head.appendChild(el("h3", "panel-title", "已授权可用模型 (" + models.length + ")"));
+    head.appendChild(el("span", "text-sm muted", "仅展示当前账号授权的逻辑模型与计费参考，屏蔽底层渠道凭证与内部地址"));
+    panel.appendChild(head);
+
+    const rows = models.map(function (m) {
+      const testBtn = el("button", "btn btn-secondary btn-sm", "试一试");
+      testBtn.type = "button";
+      testBtn.addEventListener("click", function () {
+        openPlaygroundDrawer(m.logical_model);
+      });
+      return {
+        cells: [
+          el("span", "mono", m.logical_model || "-"),
+          m.provider || "-",
+          buildStatusTag(m.strategy || "catalog", "neutral"),
+          el("span", "num", m.cost_per_1k_tokens ? ("$" + Number(m.cost_per_1k_tokens).toFixed(4)) : "-"),
+          testBtn
+        ]
+      };
+    });
+    panel.appendChild(buildTable(["逻辑模型", "Provider", "路由策略", "参考单价 ($/1K)", "操作"], rows, {
+      emptyText: "当前账号暂无授权模型，请联系管理员在模型目录或用户分组中配置。"
+    }));
+    content.appendChild(panel);
+  }
+
+  function openSelfCreateKeyDrawer() {
+    openDrawer({
+      title: "创建个人 API Key",
+      subtitle: "新 Key 将严格继承当前账号的租户、分组与模型授权范围，明文仅展示一次",
+      renderBody: function (body) {
+        const idInput = el("input");
+        idInput.type = "text";
+        idInput.placeholder = "可选自定义 ID（如 key-dev-laptop，留空自动生成）";
+        body.appendChild(buildFormField("密钥 ID（可选）", idInput, "仅用于标识用途，不能包含空格。"));
+
+        const errBox = el("div", "alert alert-danger hidden");
+        const revealBox = el("div", "secret-reveal-box hidden");
+        const createBtn = el("button", "btn btn-primary", "确认生成 API Key");
+        createBtn.type = "button";
+
+        createBtn.addEventListener("click", async function () {
+          setHidden(errBox, true);
+          createBtn.disabled = true;
+          createBtn.textContent = "生成中...";
+          try {
+            const res = await apiFetch("/api/v1/self/keys/create", {
+              method: "POST",
+              json: { id: idInput.value.trim() }
+            });
+            clearEl(revealBox);
+            revealBox.appendChild(el("div", "kpi-label", "已生成密钥（仅展示这一次，请立即保存）"));
+            const keyPre = el("pre", "pre-box", res.api_key || "");
+            revealBox.appendChild(keyPre);
+            const copyBtn = el("button", "btn btn-secondary btn-sm", "复制明文 Key");
+            copyBtn.type = "button";
+            copyBtn.addEventListener("click", function () {
+              copyTextWithToast(res.api_key || "", "API Key");
+            });
+            revealBox.appendChild(copyBtn);
+            setHidden(revealBox, false);
+            volatileLoginKey = res.api_key || volatileLoginKey;
+            showToast("个人 Key " + res.key_id + " 已创建", "success");
+            renderSelfKeys();
+          } catch (err) {
+            errBox.textContent = err.message || String(err);
+            setHidden(errBox, false);
+          } finally {
+            createBtn.disabled = false;
+            createBtn.textContent = "确认生成 API Key";
+          }
+        });
+
+        body.appendChild(createBtn);
+        body.appendChild(errBox);
+        body.appendChild(revealBox);
+      }
+    });
+  }
+
+  async function renderSelfKeys() {
+    const res = await apiFetch("/api/v1/self/keys");
+    const keys = res.api_keys || [];
+    const maxKeys = res.max_active_keys || 10;
+    const activeCount = keys.filter(function (k) { return !k.revoked; }).length;
+
+    setPrimaryCTA("创建新 Key", openSelfCreateKeyDrawer);
+
+    const content = $("page-content");
+    clearEl(content);
+
+    const panel = el("div", "panel");
+    const head = el("div", "panel-header");
+    head.appendChild(el("h3", "panel-title", "我的 API Keys（有效 " + activeCount + " / 上限 " + maxKeys + "）"));
+    head.appendChild(el("span", "text-sm muted", "可自助轮换个人密钥；吊销当前登录密钥会立即使当前会话与在途请求失效"));
+    panel.appendChild(head);
+
+    const rows = keys.map(function (k) {
+      const statusWrap = el("div", "row-actions");
+      statusWrap.appendChild(buildStatusTag(k.revoked ? "已吊销" : "有效", k.revoked ? "danger" : "ok"));
+      if (k.is_current) {
+        statusWrap.appendChild(buildStatusTag("当前会话", "info"));
+      }
+      const revokeBtn = el("button", "btn btn-danger btn-sm", "吊销");
+      revokeBtn.type = "button";
+      revokeBtn.disabled = Boolean(k.revoked);
+      revokeBtn.addEventListener("click", async function () {
+        const msg = k.is_current
+          ? ("确认吊销当前正在使用的密钥 " + k.id + "？吊销后将立即退出登录。")
+          : ("确认吊销个人密钥 " + k.id + "？吊销后所有使用该密钥的请求将被立即拒绝。");
+        const ok = await showConfirm({
+          title: "吊销个人 API Key",
+          message: msg,
+          confirmText: "确认吊销",
+          danger: true
+        });
+        if (!ok) return;
+        try {
+          const out = await apiFetch("/api/v1/self/keys/revoke", {
+            method: "POST",
+            json: { key_id: k.id }
+          });
+          showToast("密钥 " + k.id + " 已吊销", "success");
+          if (out && out.self_revoked) {
+            enterLoginView("当前使用的 API Key 已被吊销，请使用新密钥重新登录。");
+            return;
+          }
+          renderSelfKeys();
+        } catch (err) {
+          showToast("吊销失败: " + (err.message || String(err)), "danger");
+        }
+      });
+
+      return {
+        cells: [
+          el("span", "mono", k.id || "-"),
+          statusWrap,
+          (k.group_ids && k.group_ids.length) ? k.group_ids.join(", ") : "-",
+          k.default_pipeline_id || "默认",
+          revokeBtn
+        ]
+      };
+    });
+
+    panel.appendChild(buildTable(["Key ID", "状态", "所属分组", "默认线路", "操作"], rows, {
+      emptyText: "暂无个人 API Key。"
+    }));
+    content.appendChild(panel);
+  }
+
+  async function renderSelfUsage() {
+    const res = await apiFetch("/api/v1/self/usage");
+    const summary = res.summary || {};
+    const byModel = res.by_model || [];
+    const attempts = res.attempts || [];
+
+    setPrimaryCTA("刷新用量", renderSelfUsage);
+
+    const content = $("page-content");
+    clearEl(content);
+
+    content.appendChild(buildMetricStrip([
+      { label: "累计调用", value: String(summary.total_attempts || 0), note: "仅统计本人名下 API Keys" },
+      { label: "成功结算", value: String(summary.settled_attempts || 0), note: "正常完成计费的请求" },
+      { label: "失败 / 拦截", value: String(summary.failed_attempts || 0), note: "含风控拦截或上游异常" },
+      {
+        label: "累计 Tokens",
+        value: String(summary.total_tokens || 0),
+        note: "Prompt " + (summary.prompt_tokens || 0) + " · Completion " + (summary.completion_tokens || 0) + " · Cached " + (summary.cached_tokens || 0)
+      }
+    ]));
+
+    const modelPanel = el("div", "panel");
+    const mh = el("div", "panel-header");
+    mh.appendChild(el("h3", "panel-title", "按模型用量分布"));
+    modelPanel.appendChild(mh);
+    const modelRows = byModel.map(function (m) {
+      return {
+        cells: [
+          el("span", "mono", m.model || "-"),
+          el("span", "num", String(m.attempts || 0)),
+          el("span", "num", String(m.prompt_tokens || 0)),
+          el("span", "num", String(m.completion_tokens || 0)),
+          el("span", "num", String(m.cached_tokens || 0)),
+          el("span", "num", String(m.total_tokens || 0))
+        ]
+      };
+    });
+    modelPanel.appendChild(buildTable(["模型", "调用次数", "输入 Tokens", "输出 Tokens", "缓存命中", "合计 Tokens"], modelRows, {
+      emptyText: "暂无模型用量记录。"
+    }));
+    content.appendChild(modelPanel);
+
+    const attPanel = el("div", "panel");
+    const ah = el("div", "panel-header");
+    ah.appendChild(el("h3", "panel-title", "个人近期调用记录 (" + attempts.length + ")"));
+    attPanel.appendChild(ah);
+    const attRows = attempts.map(function (a) {
+      const isOk = a.outcome === "success" || (!a.error_code && a.status === "settled");
+      return {
+        cells: [
+          el("span", "num text-sm muted", formatTime(a.created_at)),
+          el("span", "mono", a.logical_model || "-"),
+          el("span", "mono text-sm", a.api_key_id || "-"),
+          el("span", "num", String(a.total_tokens || 0)),
+          buildStatusTag(a.error_code || a.outcome || a.status || "-", isOk ? "ok" : "danger")
+        ]
+      };
+    });
+    attPanel.appendChild(buildTable(["时间", "模型", "API Key ID", "Tokens", "状态"], attRows, {
+      emptyText: "暂无个人调用记录，可通过右上角「调试对话」发起请求。"
+    }));
+    content.appendChild(attPanel);
   }
 
   // ===== 2. 模型与渠道 (完整 CRUD) =====
@@ -7461,7 +7862,7 @@
       setHidden(errBox, true);
       const apiKey = $("login-key").value.trim();
       if (!apiKey) {
-        errBox.textContent = "请输入管理员 API Key。";
+        errBox.textContent = "请输入 API Key。";
         setHidden(errBox, false);
         return;
       }
@@ -7470,6 +7871,7 @@
           method: "POST",
           json: { api_key: apiKey }
         });
+        volatileLoginKey = apiKey;
         $("login-key").value = "";
         enterAppView(res);
       } catch (err) {

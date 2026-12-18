@@ -1,6 +1,6 @@
 package components
 
-import "llm-gateway/internal/kernel"
+import "github.com/lelin1997/llm_gateway/internal/kernel"
 
 // RegisterAll registers all built-in M0 governance components into the given Registry.
 func RegisterAll(reg *kernel.Registry) error {

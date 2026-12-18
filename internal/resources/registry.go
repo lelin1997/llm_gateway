@@ -1,12 +1,16 @@
 package resources
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 )
+
+// ErrResourceForbidden indicates a caller tried to overwrite a resource owned by another tenant.
+var ErrResourceForbidden = errors.New("forbidden to modify resource owned by another tenant")
 
 // ApprovedResource describes a centrally governed external dependency (detector, external model, webhook)
 // referenced by resource ID inside component configs without exposing endpoints or raw credentials.
@@ -38,7 +42,7 @@ func NewRegistry() *Registry {
 	}
 }
 
-func (r *Registry) Upsert(res ApprovedResource) error {
+func normalizeAndValidateResource(res *ApprovedResource) error {
 	res.ID = strings.TrimSpace(res.ID)
 	res.Type = strings.TrimSpace(res.Type)
 	res.TenantID = strings.TrimSpace(res.TenantID)
@@ -62,9 +66,31 @@ func (r *Registry) Upsert(res ApprovedResource) error {
 		return fmt.Errorf("model is required when protocol is openai_compatible")
 	}
 	res.UpdatedAt = time.Now().UTC()
+	return nil
+}
+
+func (r *Registry) Upsert(res ApprovedResource) error {
+	if err := normalizeAndValidateResource(&res); err != nil {
+		return err
+	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.items[res.ID] = res
+	return nil
+}
+
+// UpsertScoped validates tenant ownership before overwriting an existing resource ID.
+func (r *Registry) UpsertScoped(res ApprovedResource, callerTenantID string, isPlatformAdmin bool) error {
+	if err := normalizeAndValidateResource(&res); err != nil {
+		return err
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if existing, exists := r.items[res.ID]; exists && !isPlatformAdmin && existing.TenantID != callerTenantID {
+		return fmt.Errorf("%w: %s", ErrResourceForbidden, res.ID)
+	}
 	r.items[res.ID] = res
 	return nil
 }

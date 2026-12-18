@@ -12,10 +12,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"llm-gateway/internal/core"
-	"llm-gateway/internal/provider"
-	"llm-gateway/internal/telemetry"
-	"llm-gateway/internal/transport"
+	"github.com/lelin1997/llm_gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/provider"
+	"github.com/lelin1997/llm_gateway/internal/telemetry"
+	"github.com/lelin1997/llm_gateway/internal/transport"
 )
 
 // ResponseWriterSink abstracts writing the final response so Kernel keeps http.ResponseWriter strictly internal.
@@ -436,7 +436,8 @@ func (e *Engine) executeSingleAttempt(
 	}
 
 	actx.markSentToWire()
-	resp, dispErr := e.transport.Dispatch(rctx.Context(), sealed, actx.nativeRequestInternal())
+	dispCtx := transport.ContextWithTenant(rctx.Context(), rctx.Identity().TenantID)
+	resp, dispErr := e.transport.Dispatch(dispCtx, sealed, actx.nativeRequestInternal())
 	if dispErr != nil {
 		gwErr := toGatewayError(dispErr, core.SourceUpstream, core.CodeUpstreamError, reqID)
 		outcome := core.AttemptFailed

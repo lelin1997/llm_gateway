@@ -6,26 +6,33 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 
-	"llm-gateway/internal/bundle"
-	"llm-gateway/internal/config"
-	"llm-gateway/internal/core"
-	"llm-gateway/internal/crypto"
-	"llm-gateway/internal/kernel"
-	"llm-gateway/internal/replica"
-	"llm-gateway/internal/resources"
-	"llm-gateway/internal/rollout"
-	"llm-gateway/internal/telemetry"
-	"llm-gateway/internal/worker"
+	"github.com/lelin1997/llm_gateway/internal/bundle"
+	"github.com/lelin1997/llm_gateway/internal/config"
+	"github.com/lelin1997/llm_gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/crypto"
+	"github.com/lelin1997/llm_gateway/internal/kernel"
+	"github.com/lelin1997/llm_gateway/internal/replica"
+	"github.com/lelin1997/llm_gateway/internal/resources"
+	"github.com/lelin1997/llm_gateway/internal/rollout"
+	"github.com/lelin1997/llm_gateway/internal/telemetry"
+	"github.com/lelin1997/llm_gateway/internal/worker"
 )
 
-const sessionCookieName = "llmgw_session"
+const (
+	sessionCookieName     = "llmgw_session"
+	hostSessionCookieName = "__Host-llmgw_session"
+	defaultMaxSessions    = 1024
+	loginRateLimitPerMin  = 10
+)
 
 // ConfigVersion stores an immutable configuration snapshot version for audit and rollback.
 type ConfigVersion struct {
@@ -62,15 +69,19 @@ type Handler struct {
 	telemetryIng   *telemetry.Ingester
 	rolloutCtrl    *rollout.Controller
 
-	mode      string
-	startedAt time.Time
+	mode              string
+	startedAt         time.Time
+	trustProxyProto   bool
+	forceSecureCookie bool
+	maxSessions       int
 
-	patchMu    sync.Mutex
-	mu         sync.Mutex
-	history    []ConfigVersion
-	activeCfg  kernel.GatewayConfig
-	rateWindow map[string]*rateBucket
-	sessions   map[string]*adminSession
+	patchMu         sync.Mutex
+	mu              sync.Mutex
+	history         []ConfigVersion
+	activeCfg       kernel.GatewayConfig
+	rateWindow      map[string]*rateBucket
+	loginRateWindow map[string]*rateBucket
+	sessions        map[string]*adminSession
 }
 
 type rateBucket struct {
@@ -95,11 +106,13 @@ func NewHandler(
 		metrics:    metrics,
 		audit:      audit,
 		ledger:     ledger,
-		mode:       "all",
-		startedAt:  time.Now().UTC(),
-		activeCfg:  initialCfg,
-		rateWindow: make(map[string]*rateBucket),
-		sessions:   make(map[string]*adminSession),
+		mode:            "all",
+		startedAt:       time.Now().UTC(),
+		maxSessions:     defaultMaxSessions,
+		activeCfg:       initialCfg,
+		rateWindow:      make(map[string]*rateBucket),
+		loginRateWindow: make(map[string]*rateBucket),
+		sessions:        make(map[string]*adminSession),
 		history: []ConfigVersion{
 			{
 				Version:     initialCfg.Version,
@@ -116,6 +129,23 @@ func (h *Handler) SetMode(mode string) {
 	if mode != "" {
 		h.mode = mode
 	}
+}
+
+// SetSecurityOptions configures proxy header trust and strict Secure/__Host- cookie enforcement.
+func (h *Handler) SetSecurityOptions(trustProxy, forceSecureCookie bool) {
+	h.mu.Lock()
+	h.trustProxyProto = trustProxy
+	h.forceSecureCookie = forceSecureCookie
+	h.mu.Unlock()
+}
+
+// SetMaxSessions overrides the maximum concurrent admin sessions kept in memory.
+func (h *Handler) SetMaxSessions(n int) {
+	h.mu.Lock()
+	if n > 0 {
+		h.maxSessions = n
+	}
+	h.mu.Unlock()
 }
 
 // SetCredentialStore binds the encrypted credential store for control-plane credential management.
@@ -201,6 +231,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusForbidden, "FORBIDDEN", "admin role required")
 			return
 		}
+		if !h.allowRate("metrics:" + id.APIKeyID) {
+			writeJSONError(w, http.StatusTooManyRequests, string(core.CodeRateLimited), "metrics endpoint rate limit exceeded")
+			return
+		}
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
 		if h.metrics != nil {
@@ -209,7 +243,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// All remaining /api/v1/* endpoints require authentication, CSRF (when cookie-authed), rate limit, and RBAC.
+	// All remaining /api/v1/* endpoints require authentication, rate limit, CSRF (when cookie-authed), and role RBAC.
 	id, sess, viaCookie, authErr := h.authenticateRequest(r)
 	if authErr != nil {
 		writeJSONError(w, http.StatusUnauthorized, string(authErr.Code), authErr.Message)
@@ -217,10 +251,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if !h.allowRate(id.APIKeyID) {
 		writeJSONError(w, http.StatusTooManyRequests, string(core.CodeRateLimited), "management API rate limit exceeded")
-		return
-	}
-	if id.Role != core.RolePlatformAdmin && id.Role != core.RoleTenantAdmin {
-		writeJSONError(w, http.StatusForbidden, "FORBIDDEN", "management API requires admin role")
 		return
 	}
 	if viaCookie && isStateChangingMethod(r.Method) {
@@ -232,11 +262,37 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	snap := h.snapshots.Current()
+	// Session & Caller Self-Service endpoints (available to caller, tenant_admin, and platform_admin)
 	switch r.URL.Path {
 	case "/api/v1/auth/logout":
 		h.handleAuthLogout(w, r, sess)
+		return
 	case "/api/v1/auth/me":
 		h.handleAuthMe(w, r, id, sess)
+		return
+	case "/api/v1/self/profile":
+		h.handleSelfProfile(w, r, id, snap)
+		return
+	case "/api/v1/self/keys":
+		h.handleSelfKeys(w, r, id)
+		return
+	case "/api/v1/self/keys/create":
+		h.handleSelfKeyCreate(w, r, id)
+		return
+	case "/api/v1/self/keys/revoke":
+		h.handleSelfKeyRevoke(w, r, id)
+		return
+	case "/api/v1/self/usage":
+		h.handleSelfUsage(w, r, id)
+		return
+	}
+
+	if id.Role != core.RolePlatformAdmin && id.Role != core.RoleTenantAdmin {
+		writeJSONError(w, http.StatusForbidden, "FORBIDDEN", "management API requires admin role")
+		return
+	}
+
+	switch r.URL.Path {
 	case "/api/v1/overview":
 		h.handleOverview(w, r, id, snap)
 	case "/api/v1/models":
@@ -348,8 +404,14 @@ func (h *Handler) authenticateRequest(r *http.Request) (core.Identity, *adminSes
 		id, err := kernel.BindIdentity(r.Header, snap)
 		return id, nil, false, err
 	}
-	cookie, err := r.Cookie(sessionCookieName)
-	if err != nil || strings.TrimSpace(cookie.Value) == "" {
+	var cookie *http.Cookie
+	for _, cname := range []string{hostSessionCookieName, sessionCookieName} {
+		if c, err := r.Cookie(cname); err == nil && strings.TrimSpace(c.Value) != "" {
+			cookie = c
+			break
+		}
+	}
+	if cookie == nil {
 		return core.Identity{}, nil, false, core.NewError(core.CodeAuthFailed, core.SourceKernel, "missing credentials", false)
 	}
 
@@ -376,9 +438,84 @@ func (h *Handler) authenticateRequest(r *http.Request) (core.Identity, *adminSes
 	return sess.Identity.Clone(), sess, true, nil
 }
 
+func (h *Handler) isSecureRequest(r *http.Request) bool {
+	h.mu.Lock()
+	trustProxy := h.trustProxyProto
+	forceSecure := h.forceSecureCookie
+	h.mu.Unlock()
+	if forceSecure || r.TLS != nil {
+		return true
+	}
+	return trustProxy && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+}
+
+func (h *Handler) clientIP(r *http.Request) string {
+	h.mu.Lock()
+	trustProxy := h.trustProxyProto
+	h.mu.Unlock()
+	if trustProxy {
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			if idx := strings.IndexByte(xff, ','); idx >= 0 {
+				xff = xff[:idx]
+			}
+			if ip := strings.TrimSpace(xff); ip != "" {
+				return ip
+			}
+		}
+	}
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err == nil && host != "" {
+		return host
+	}
+	if r.RemoteAddr != "" {
+		return strings.TrimSpace(r.RemoteAddr)
+	}
+	return "unknown"
+}
+
+func (h *Handler) allowLoginRate(ip string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.loginRateWindow == nil {
+		h.loginRateWindow = make(map[string]*rateBucket)
+	}
+	now := time.Now()
+	if len(h.loginRateWindow) > 1024 {
+		for k, b := range h.loginRateWindow {
+			if now.Sub(b.windowStart) >= time.Minute {
+				delete(h.loginRateWindow, k)
+			}
+		}
+	}
+	b, ok := h.loginRateWindow[ip]
+	if !ok || now.Sub(b.windowStart) >= time.Minute {
+		h.loginRateWindow[ip] = &rateBucket{windowStart: now, count: 1}
+		return true
+	}
+	if b.count >= loginRateLimitPerMin {
+		return false
+	}
+	b.count++
+	return true
+}
+
 func (h *Handler) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+		return
+	}
+	ip := h.clientIP(r)
+	if !h.allowLoginRate(ip) {
+		if h.audit != nil {
+			h.audit.Record(r.Context(), core.AuditEvent{
+				Timestamp: time.Now().UTC(),
+				EventType: "auth_login_rate_limited",
+				Outcome:   "blocked",
+				Metadata:  map[string]string{"client_ip": ip},
+			})
+		}
+		w.Header().Set("Retry-After", "60")
+		writeJSONError(w, http.StatusTooManyRequests, string(core.CodeRateLimited), "too many login attempts; please retry later")
 		return
 	}
 	var req struct {
@@ -392,11 +529,19 @@ func (h *Handler) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	snap := h.snapshots.Current()
 	id, authErr := kernel.BindIdentity(hdr, snap)
 	if authErr != nil {
+		if h.audit != nil {
+			h.audit.Record(r.Context(), core.AuditEvent{
+				Timestamp: time.Now().UTC(),
+				EventType: "auth_login_failed",
+				Outcome:   "denied",
+				Metadata:  map[string]string{"client_ip": ip},
+			})
+		}
 		writeJSONError(w, http.StatusUnauthorized, string(authErr.Code), authErr.Message)
 		return
 	}
-	if id.Role != core.RolePlatformAdmin && id.Role != core.RoleTenantAdmin {
-		writeJSONError(w, http.StatusForbidden, "FORBIDDEN", "management console requires admin role")
+	if id.Role != core.RolePlatformAdmin && id.Role != core.RoleTenantAdmin && id.Role != core.RoleCaller {
+		writeJSONError(w, http.StatusForbidden, "FORBIDDEN", "unsupported account role for console login")
 		return
 	}
 
@@ -410,21 +555,48 @@ func (h *Handler) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, string(core.CodeInternalError), "failed creating csrf token")
 		return
 	}
+	now := time.Now().UTC()
 	sess := &adminSession{
 		ID:        sid,
 		CSRFToken: csrf,
 		Identity:  id.Clone(),
-		ExpiresAt: time.Now().UTC().Add(1 * time.Hour),
+		ExpiresAt: now.Add(1 * time.Hour),
 	}
 
 	h.mu.Lock()
+	for k, existing := range h.sessions {
+		if now.After(existing.ExpiresAt) {
+			delete(h.sessions, k)
+		}
+	}
+	maxCap := h.maxSessions
+	if maxCap <= 0 {
+		maxCap = defaultMaxSessions
+	}
+	for len(h.sessions) >= maxCap {
+		oldestKey := ""
+		var oldestExp time.Time
+		for k, existing := range h.sessions {
+			if oldestKey == "" || existing.ExpiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = existing.ExpiresAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(h.sessions, oldestKey)
+	}
 	h.sessions[sid] = sess
 	h.mu.Unlock()
 
-	isSecure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
-	// TODO(security): enforce Secure=true and __Host- cookie prefix behind TLS termination in production.
+	isSecure := h.isSecureRequest(r)
+	cookieName := sessionCookieName
+	if isSecure {
+		cookieName = hostSessionCookieName
+	}
 	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
+		Name:     cookieName,
 		Value:    sid,
 		Path:     "/",
 		MaxAge:   3600,
@@ -438,6 +610,7 @@ func (h *Handler) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		"role":          id.Role,
 		"tenant_id":     id.TenantID,
 		"subject_id":    id.SubjectID,
+		"api_key_id":    id.APIKeyID,
 	})
 }
 
@@ -451,14 +624,18 @@ func (h *Handler) handleAuthLogout(w http.ResponseWriter, r *http.Request, sess 
 		delete(h.sessions, sess.ID)
 		h.mu.Unlock()
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
-		Value:    "",
-		Path:     "/",
-		MaxAge:   -1,
-		HttpOnly: true,
-		SameSite: http.SameSiteStrictMode,
-	})
+	isSecure := h.isSecureRequest(r)
+	for _, cname := range []string{sessionCookieName, hostSessionCookieName} {
+		http.SetCookie(w, &http.Cookie{
+			Name:     cname,
+			Value:    "",
+			Path:     "/",
+			MaxAge:   -1,
+			HttpOnly: true,
+			Secure:   isSecure,
+			SameSite: http.SameSiteStrictMode,
+		})
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"logged_out": true})
 }
 
@@ -485,6 +662,13 @@ func (h *Handler) allowRate(keyID string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	now := time.Now()
+	if len(h.rateWindow) > 1024 {
+		for k, bucket := range h.rateWindow {
+			if now.Sub(bucket.windowStart) >= time.Minute {
+				delete(h.rateWindow, k)
+			}
+		}
+	}
 	b, ok := h.rateWindow[keyID]
 	if !ok || now.Sub(b.windowStart) >= time.Minute {
 		h.rateWindow[keyID] = &rateBucket{windowStart: now, count: 1}
@@ -1320,6 +1504,11 @@ func (h *Handler) handleGroupUpsert(w http.ResponseWriter, r *http.Request, id c
 	updated := false
 	for i := range groupsCopy {
 		if groupsCopy[i].ID == grp.ID {
+			if id.Role != core.RolePlatformAdmin && groupsCopy[i].TenantID != id.TenantID {
+				h.mu.Unlock()
+				writeJSONError(w, http.StatusForbidden, "FORBIDDEN", "cannot overwrite user group of another tenant")
+				return
+			}
 			groupsCopy[i] = grp
 			updated = true
 			break
@@ -1607,15 +1796,17 @@ func (h *Handler) handleCredentialUpsert(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	h.mu.Lock()
-	tenantExists := false
-	for _, t := range h.activeCfg.Tenants {
-		if t.ID == req.TenantID {
-			tenantExists = true
-			break
+	tenantExists := req.TenantID == "*" && id.Role == core.RolePlatformAdmin
+	if !tenantExists {
+		h.mu.Lock()
+		for _, t := range h.activeCfg.Tenants {
+			if t.ID == req.TenantID {
+				tenantExists = true
+				break
+			}
 		}
+		h.mu.Unlock()
 	}
-	h.mu.Unlock()
 	if !tenantExists {
 		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), fmt.Sprintf("tenant %q not found", req.TenantID))
 		return
@@ -1932,8 +2123,27 @@ func (h *Handler) handleResourcesUpsert(w http.ResponseWriter, r *http.Request, 
 			writeJSONError(w, http.StatusForbidden, "FORBIDDEN", "tenant_admin can only manage own-tenant resources")
 			return
 		}
+		if req.AllowPrivate {
+			writeJSONError(w, http.StatusForbidden, "FORBIDDEN", "only platform_admin may enable allow_private on external resources")
+			return
+		}
+		if req.Approved {
+			writeJSONError(w, http.StatusForbidden, "FORBIDDEN", "only platform_admin may approve external resources")
+			return
+		}
+		if ref := strings.TrimSpace(req.CredentialRef); ref != "" && h.creds != nil {
+			owner, exists := h.creds.OwnerTenant(ref)
+			if !exists || (owner != id.TenantID && owner != "*") {
+				writeJSONError(w, http.StatusForbidden, "FORBIDDEN", "credential_ref not found or owned by another tenant")
+				return
+			}
+		}
 	}
-	if err := h.resources.Upsert(req); err != nil {
+	if err := h.resources.UpsertScoped(req, id.TenantID, id.Role == core.RolePlatformAdmin); err != nil {
+		if errors.Is(err, resources.ErrResourceForbidden) {
+			writeJSONError(w, http.StatusForbidden, "FORBIDDEN", err.Error())
+			return
+		}
 		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), err.Error())
 		return
 	}

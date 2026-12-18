@@ -1,7 +1,7 @@
 package main
 
 import (
-	sdk "llm-gateway/pkg/componentsdk"
+	sdk "github.com/lelin1997/llm_gateway/pkg/componentsdk"
 )
 
 // noopFieldMode controls compile-time Handler declaration mode for ablation benchmarks:

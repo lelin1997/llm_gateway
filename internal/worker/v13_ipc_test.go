@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"llm-gateway/internal/core"
-	"llm-gateway/internal/kernel"
-	sdk "llm-gateway/pkg/componentsdk"
+	"github.com/lelin1997/llm_gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/kernel"
+	sdk "github.com/lelin1997/llm_gateway/pkg/componentsdk"
 )
 
 func TestHandlerFieldProjectionA13_04(t *testing.T) {

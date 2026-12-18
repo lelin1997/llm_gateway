@@ -3,7 +3,7 @@
 ## 1. Benchmark Environment & Methodology
 
 - **Benchmark Tool**: `go run ./cmd/bench-v12 -json-reqs 1000 -json-conc 32 -sse-streams 200 -sse-events 30`
-- **Raw Output**: [v12-bench-raw.txt](file:///Users/lelin/antigravity/llm-gateway/docs/evidence/v12-bench-raw.txt)
+- **Raw Output**: [v12-bench-raw.txt](../../docs/evidence/v12-bench-raw.txt)
 - **Host / Runtime**: `go1.24.3`, `darwin/arm64`, `cpus=14`, `GOMAXPROCS=14`
 - **Test Workload**:
   - **Part A (1 KiB JSON Scaling)**: `1000` requests at concurrency `32` against local mock upstream across `0`, `5`, `10`, and `20` Worker components (`noop_bench_worker`, invoking `5` Hooks per request over persistent multiplexed UDS IPC).

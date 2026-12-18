@@ -1,8 +1,8 @@
 # LLM Gateway v1.4 + v1.5 性能评测报告
 
 - **测试机器**: `darwin/arm64`，`14 CPU`，`Go go1.24.3`
-- **基准工具**: [cmd/bench-v14/main.go](file:///Users/lelin/antigravity/llm-gateway/cmd/bench-v14/main.go)
-- **原始日志**: [docs/evidence/v14-v15-bench-raw.txt](file:///Users/lelin/antigravity/llm-gateway/docs/evidence/v14-v15-bench-raw.txt)
+- **基准工具**: [cmd/bench-v14/main.go](../../cmd/bench-v14/main.go)
+- **原始日志**: [docs/evidence/v14-v15-bench-raw.txt](../../docs/evidence/v14-v15-bench-raw.txt)
 
 ## 1. HTTP 多 Worker 扩展性与遥测开关对比（1 KiB Payload，`conc=16`，`reqs=300`）
 

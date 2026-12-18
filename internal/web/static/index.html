@@ -20,18 +20,18 @@
 
       <form id="login-form" class="login-form" novalidate>
         <div class="form-group">
-          <label for="login-key">管理员 API Key</label>
+          <label for="login-key">API Key</label>
           <div class="input-with-action">
             <input
               id="login-key"
               type="password"
-              placeholder="例如 gw-admin-key"
+              placeholder="例如 gw-admin-key 或 gw-demo-key"
               autocomplete="current-password"
               required
             >
             <button id="toggle-key-vis" type="button" class="btn-ghost-inline" aria-label="显示或隐藏密钥">显示</button>
           </div>
-          <p class="field-hint">支持平台管理员（gw-admin-key）或租户管理员 Key，通过 HttpOnly 会话 Cookie 鉴权。</p>
+          <p class="field-hint">支持管理员 Key（gw-admin-key）进入管理台，或调用方 Key（gw-demo-key）进入自助工作台。</p>
         </div>
 
         <button id="login-btn" type="submit" class="btn btn-primary btn-block">登录控制台</button>

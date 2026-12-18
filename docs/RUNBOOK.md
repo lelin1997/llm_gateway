@@ -27,7 +27,7 @@ GATEWAY_MASTER_KEY="<64-hex-key>" docker compose -f deploy/docker-compose.yaml u
 
 ## 3. Kubernetes 部署与升级
 
-部署清单位于 [deploy/k8s/](file:///Users/lelin/antigravity/llm-gateway/deploy/k8s/)：
+部署清单位于 [deploy/k8s/](../deploy/k8s/)：
 - 非 Root 运行（`runAsNonRoot: true`, `runAsUser: 10001`, 只读根文件系统）
 - 数据面默认 `replicas: 2`，配备 HPA（2–10 副本）与 PDB（`minAvailable: 1`）
 - `RollingUpdate`（`maxUnavailable: 0`）+ `preStop: sleep 5` + `terminationGracePeriodSeconds: 65` 保障在途 SSE 流优雅排空

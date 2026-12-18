@@ -1,4 +1,4 @@
-module llm-gateway
+module github.com/lelin1997/llm_gateway
 
 go 1.24
 

@@ -11,7 +11,7 @@ import (
 	"net/http"
 	"strings"
 
-	"llm-gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/core"
 )
 
 const (

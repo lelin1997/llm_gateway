@@ -6,7 +6,7 @@ import (
 	"sort"
 	"sync"
 
-	"llm-gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/core"
 )
 
 // Typed Hook handler signatures.

@@ -7,9 +7,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"llm-gateway/internal/core"
-	"llm-gateway/internal/health"
-	"llm-gateway/internal/kernel"
+	"github.com/lelin1997/llm_gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/health"
+	"github.com/lelin1997/llm_gateway/internal/kernel"
 )
 
 const RouterCatalogType = "router_catalog"

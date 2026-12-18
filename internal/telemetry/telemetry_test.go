@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"llm-gateway/internal/core"
-	"llm-gateway/internal/telemetry"
+	"github.com/lelin1997/llm_gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/telemetry"
 )
 
 func TestValidateComponentDescriptorsSecurityAndSchemaGates(t *testing.T) {

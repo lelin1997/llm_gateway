@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"llm-gateway/internal/core"
-	"llm-gateway/internal/provider"
+	"github.com/lelin1997/llm_gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/provider"
 )
 
 func TestOpenAIProviderFullAgentCapabilities(t *testing.T) {

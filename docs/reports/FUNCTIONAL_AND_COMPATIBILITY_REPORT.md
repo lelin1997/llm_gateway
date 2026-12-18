@@ -16,7 +16,7 @@
 | **PG 持久化计量门禁与恢复** | 已实现并验证 | `internal/metering/pg_ledger_test.go`（外发前落盘阻塞、幂等结算、`pending_reconcile` 恢复与对账）+ V3 变异 | **真实局部 PostgreSQL 14.18** |
 | **Redis 原子配额与双副本一致性** | 已实现并验证 | `internal/quota/redis_quota_test.go` + 双副本 `./bin/gateway` E2E（全局 RPM/并发不放大、TTL 租约回收、fail-closed） | **真实局部 Redis 8.0.1** |
 | **熔断与主动探测** | 已实现并验证 | `internal/health/breaker_test.go` + `router_catalog_test.go` | 真实运行态 |
-| **P1 特色（SecretGuard/AutoModel/TaskInterrupt/CacheMetrics/Canary/Eval）** | 已实现并验证 | `internal/eval/eval_test.go` + [m3-eval-report.json](file:///Users/lelin/antigravity/llm-gateway/docs/evidence/m3-eval-report.json)（10/10）+ V3 变异 | SecretGuard 使用本地 HTTP 端点模拟外部服务 |
+| **P1 特色（SecretGuard/AutoModel/TaskInterrupt/CacheMetrics/Canary/Eval）** | 已实现并验证 | `internal/eval/eval_test.go` + [m3-eval-report.json](../../docs/evidence/m3-eval-report.json)（10/10）+ V3 变异 | SecretGuard 使用本地 HTTP 端点模拟外部服务 |
 | **Web 8 类页面与 RBAC 管理 API** | 已实现并验证 | `internal/admin/admin_test.go`、`internal/web/web_test.go` + 真实浏览器子代理访问全 8 页 | 真实运行实例；浏览器沙盒禁用 JS `evaluate` 检查 Storage，由 `web_test.go` 静态+HTTP 测试补全 |
 
 ## 2. Provider 与 Agent 协议兼容性矩阵

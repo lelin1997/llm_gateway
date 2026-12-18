@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"llm-gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/core"
 )
 
 func TestSchemaValidationAndDefaults(t *testing.T) {

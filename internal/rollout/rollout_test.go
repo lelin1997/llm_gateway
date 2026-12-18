@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"llm-gateway/internal/rollout"
-	"llm-gateway/internal/telemetry"
+	"github.com/lelin1997/llm_gateway/internal/rollout"
+	"github.com/lelin1997/llm_gateway/internal/telemetry"
 )
 
 func TestRolloutControllerProgressionPausePromoteAndAutoRollback(t *testing.T) {

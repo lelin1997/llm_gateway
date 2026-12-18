@@ -10,7 +10,7 @@ import (
 	"net/http"
 	"strings"
 
-	"llm-gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/core"
 )
 
 // OpenAIProvider implements the OpenAI-compatible Chat Completions protocol (/v1/chat/completions).

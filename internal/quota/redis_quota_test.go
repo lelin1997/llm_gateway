@@ -12,13 +12,13 @@ import (
 	"testing"
 	"time"
 
-	"llm-gateway/internal/components"
-	"llm-gateway/internal/core"
-	"llm-gateway/internal/kernel"
-	"llm-gateway/internal/metering"
-	"llm-gateway/internal/provider"
-	"llm-gateway/internal/quota"
-	"llm-gateway/internal/transport"
+	"github.com/lelin1997/llm_gateway/internal/components"
+	"github.com/lelin1997/llm_gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/kernel"
+	"github.com/lelin1997/llm_gateway/internal/metering"
+	"github.com/lelin1997/llm_gateway/internal/provider"
+	"github.com/lelin1997/llm_gateway/internal/quota"
+	"github.com/lelin1997/llm_gateway/internal/transport"
 )
 
 func TestRedisQuotaTwoReplicasAtomicityLeasesAndFailClosed(t *testing.T) {

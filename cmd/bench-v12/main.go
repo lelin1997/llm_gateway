@@ -17,12 +17,12 @@ import (
 	"sync/atomic"
 	"time"
 
-	"llm-gateway/internal/components"
-	"llm-gateway/internal/core"
-	"llm-gateway/internal/kernel"
-	"llm-gateway/internal/provider"
-	"llm-gateway/internal/transport"
-	"llm-gateway/internal/worker"
+	"github.com/lelin1997/llm_gateway/internal/components"
+	"github.com/lelin1997/llm_gateway/internal/core"
+	"github.com/lelin1997/llm_gateway/internal/kernel"
+	"github.com/lelin1997/llm_gateway/internal/provider"
+	"github.com/lelin1997/llm_gateway/internal/transport"
+	"github.com/lelin1997/llm_gateway/internal/worker"
 )
 
 func mustBuildBin(outPath, pkgRel, ldflags string) string {
