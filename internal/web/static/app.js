@@ -18,6 +18,7 @@
       ops: true
     },
     selectedPipelineId: "",
+    selectedPipelineStageIdx: 0,
     installNotice: null,
     overview: null,
     models: [],
@@ -4124,61 +4125,12 @@
       state.subTab.pipelines = "visual";
     }
 
-    let rightPipeTools = null;
-    if (state.subTab.pipelines === "visual") {
-      rightPipeTools = el("div", "toolbar-group");
-      const pipeSel = el("select", "select-inline");
-      chains.forEach(function (c) {
-        const opt = el("option", "", "Pipeline: " + c.pipeline_id);
-        opt.value = c.pipeline_id;
-        pipeSel.appendChild(opt);
-      });
-      pipeSel.value = state.selectedPipelineId;
-      pipeSel.addEventListener("change", function () {
-        state.selectedPipelineId = pipeSel.value;
-        renderPipelineBody();
-      });
-      rightPipeTools.appendChild(pipeSel);
-
-      if (isPlatformAdmin() && state.selectedPipelineId) {
-        const addCompBtn = el("button", "btn btn-secondary btn-sm", "+ 添加组件");
-        addCompBtn.type = "button";
-        addCompBtn.addEventListener("click", function () {
-          openAddComponentToPipelineDrawer(state.selectedPipelineId);
-        });
-        rightPipeTools.appendChild(addCompBtn);
-
-        const editPipeBtn = el("button", "btn btn-secondary btn-sm", "属性与授权");
-        editPipeBtn.type = "button";
-        editPipeBtn.addEventListener("click", function () {
-          openEditPipelineDrawer(state.selectedPipelineId);
-        });
-        rightPipeTools.appendChild(editPipeBtn);
-
-        const clonePipeBtn = el("button", "btn btn-secondary btn-sm", "复制");
-        clonePipeBtn.type = "button";
-        clonePipeBtn.addEventListener("click", function () {
-          openClonePipelineDrawer(state.selectedPipelineId);
-        });
-        rightPipeTools.appendChild(clonePipeBtn);
-
-        const delPipeBtn = el("button", "btn btn-danger-outline btn-sm", "删除");
-        delPipeBtn.type = "button";
-        delPipeBtn.disabled = chains.length <= 1;
-        delPipeBtn.title = chains.length <= 1 ? "至少需要保留一条 Pipeline" : "删除当前 Pipeline";
-        delPipeBtn.addEventListener("click", function () {
-          confirmDeletePipeline(state.selectedPipelineId);
-        });
-        rightPipeTools.appendChild(delPipeBtn);
-      }
-    }
-
     content.appendChild(buildTabBar(tabs, state.subTab.pipelines, function (next) {
       state.subTab.pipelines = next;
       renderPipelines();
-    }, rightPipeTools));
+    }));
 
-    const bodyBox = el("div");
+    const bodyBox = el("div", "dag-layout");
     content.appendChild(bodyBox);
 
     function renderPipelineBody() {
@@ -4193,6 +4145,27 @@
     }
 
     renderPipelineBody();
+  }
+
+  function createArrowIcon(dir) {
+    const svg = createSvgEl("svg", {
+      viewBox: "0 0 16 16",
+      fill: "none",
+      stroke: "currentColor",
+      "stroke-width": "1.6",
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+      class: "dag-arrow",
+      "aria-hidden": "true"
+    });
+    if (dir === "down") {
+      svg.appendChild(createSvgEl("path", { d: "M8 3v10" }));
+      svg.appendChild(createSvgEl("path", { d: "M4.5 9.5 8 13l3.5-3.5" }));
+    } else {
+      svg.appendChild(createSvgEl("path", { d: "M3 8h10" }));
+      svg.appendChild(createSvgEl("path", { d: "M9.5 4.5 13 8l-3.5 3.5" }));
+    }
+    return svg;
   }
 
   function renderPipelineVisual(container) {
@@ -4211,62 +4184,62 @@
       return p.id === chain.pipeline_id;
     });
 
-    if (isPlatformAdmin() && state.activeConfig) {
-      const summaryPanel = el("div", "panel");
-      const sHead = el("div", "panel-header");
-      const sLeft = el("div");
-      const isGlobalDef = state.activeConfig.default_pipeline_id === chain.pipeline_id;
-      const titleRow = el("div", "row-actions");
-      titleRow.appendChild(el("h3", "panel-title", "Pipeline「" + chain.pipeline_id + "」编排属性与授权范围"));
-      if (isGlobalDef) {
-        titleRow.appendChild(buildStatusTag("★ 全局默认线路（所有用户默认走此链）", "ok"));
-      }
-      sLeft.appendChild(titleRow);
+    // 无框顶栏：Pipeline 选择、默认状态、授权概览与常用操作
+    const filterBar = el("div", "filter-bar");
+    const leftGrp = el("div", "toolbar-group");
+    const pipeSel = el("select", "select-inline");
+    chains.forEach(function (c) {
+      const opt = el("option", "", "Pipeline: " + c.pipeline_id);
+      opt.value = c.pipeline_id;
+      pipeSel.appendChild(opt);
+    });
+    pipeSel.value = state.selectedPipelineId;
+    pipeSel.addEventListener("change", function () {
+      state.selectedPipelineId = pipeSel.value;
+      clearEl(container);
+      renderPipelineVisual(container);
+    });
+    leftGrp.appendChild(pipeSel);
 
+    let isGlobalDef = false;
+    let customHooks = [];
+    if (isPlatformAdmin() && state.activeConfig) {
+      isGlobalDef = state.activeConfig.default_pipeline_id === chain.pipeline_id;
+      if (isGlobalDef) {
+        leftGrp.appendChild(buildStatusTag("全局默认", "ok"));
+      }
       const authGroups = (state.activeConfig.user_groups || []).filter(function (g) {
         return (g.allowed_pipelines || []).includes(chain.pipeline_id) || g.default_pipeline_id === chain.pipeline_id;
-      }).map(function (g) {
-        const label = g.name || g.id;
-        return g.default_pipeline_id === chain.pipeline_id ? (label + " (组默认)") : label;
       });
       const authUsers = (state.activeConfig.api_keys || []).filter(function (k) {
         return !k.revoked && ((k.allowed_pipelines || []).includes(chain.pipeline_id) || k.default_pipeline_id === chain.pipeline_id);
-      }).map(function (k) {
-        return k.default_pipeline_id === chain.pipeline_id ? (k.subject_id + " (个人默认)") : k.subject_id;
       });
-      const entryKeys = Object.keys(state.activeConfig.entrypoint_mappings || {}).filter(function (k) {
-        return state.activeConfig.entrypoint_mappings[k] === chain.pipeline_id;
-      });
-      const modelKeys = Object.keys(state.activeConfig.model_mappings || {}).filter(function (k) {
-        return state.activeConfig.model_mappings[k] === chain.pipeline_id;
-      });
-      const customHooks = rawPipe && rawPipe.hook_order ? Object.keys(rawPipe.hook_order) : [];
-
-      sLeft.appendChild(el(
-        "p",
-        "panel-desc",
-        "已挂载 " + ((chain.components && chain.components.length) || 0) + " 个组件 · " +
-        "已授权 " + authGroups.length + " 个分组 / " + authUsers.length + " 个用户" +
-        (entryKeys.length ? (" · 入口: " + entryKeys.join(", ")) : "") +
-        (modelKeys.length ? (" · 模型映射: " + modelKeys.join(", ")) : "")
+      customHooks = rawPipe && rawPipe.hook_order ? Object.keys(rawPipe.hook_order) : [];
+      leftGrp.appendChild(el(
+        "span",
+        "text-sm muted",
+        ((chain.components && chain.components.length) || 0) + " 个组件 · " +
+        authGroups.length + " 个分组 / " + authUsers.length + " 个用户"
       ));
-      sHead.appendChild(sLeft);
+    }
+    filterBar.appendChild(leftGrp);
 
-      const sActions = el("div", "toolbar-group");
-      if (!isGlobalDef) {
-        const setDefBtn = el("button", "btn btn-secondary btn-sm", "设为全局默认");
+    if (isPlatformAdmin()) {
+      const rightGrp = el("div", "toolbar-group");
+      if (!isGlobalDef && state.activeConfig) {
+        const setDefBtn = el("button", "btn btn-secondary btn-sm", "设为默认");
         setDefBtn.type = "button";
         setDefBtn.addEventListener("click", async function () {
           try {
             await mutateAndPublishConfig(function (draft) {
               draft.default_pipeline_id = chain.pipeline_id;
-            }, "已将「" + chain.pipeline_id + "」设为全局默认线路（所有用户默认走此链）");
+            }, "已将「" + chain.pipeline_id + "」设为全局默认线路");
             await renderPipelines();
           } catch (err) {
             showToast("设置全局默认线路失败: " + (err.message || String(err)), "error");
           }
         });
-        sActions.appendChild(setDefBtn);
+        rightGrp.appendChild(setDefBtn);
       }
       if (customHooks.length > 0) {
         const resetOrderBtn = el("button", "btn btn-secondary btn-sm", "重置顺序");
@@ -4282,97 +4255,229 @@
             showToast("重置失败: " + (err.message || String(err)), "error");
           }
         });
-        sActions.appendChild(resetOrderBtn);
+        rightGrp.appendChild(resetOrderBtn);
       }
-      sHead.appendChild(sActions);
-      summaryPanel.appendChild(sHead);
-      container.appendChild(summaryPanel);
+
+      const addCompBtn = el("button", "btn btn-secondary btn-sm", "+ 添加组件");
+      addCompBtn.type = "button";
+      addCompBtn.addEventListener("click", function () {
+        openAddComponentToPipelineDrawer(chain.pipeline_id);
+      });
+      rightGrp.appendChild(addCompBtn);
+
+      const editPipeBtn = el("button", "btn btn-secondary btn-sm", "属性与授权");
+      editPipeBtn.type = "button";
+      editPipeBtn.addEventListener("click", function () {
+        openEditPipelineDrawer(chain.pipeline_id);
+      });
+      rightGrp.appendChild(editPipeBtn);
+
+      const clonePipeBtn = el("button", "btn btn-secondary btn-sm", "复制");
+      clonePipeBtn.type = "button";
+      clonePipeBtn.addEventListener("click", function () {
+        openClonePipelineDrawer(chain.pipeline_id);
+      });
+      rightGrp.appendChild(clonePipeBtn);
+
+      const delPipeBtn = el("button", "btn btn-danger-outline btn-sm", "删除");
+      delPipeBtn.type = "button";
+      delPipeBtn.disabled = chains.length <= 1;
+      delPipeBtn.title = chains.length <= 1 ? "至少需要保留一条 Pipeline" : "删除当前 Pipeline";
+      delPipeBtn.addEventListener("click", function () {
+        confirmDeletePipeline(chain.pipeline_id);
+      });
+      rightGrp.appendChild(delPipeBtn);
+      filterBar.appendChild(rightGrp);
+    }
+    container.appendChild(filterBar);
+
+    if (state.selectedPipelineStageIdx < 0 || state.selectedPipelineStageIdx >= LIFECYCLE_STAGES.length) {
+      state.selectedPipelineStageIdx = 0;
     }
 
-    const grid = el("div", "flow-stage-grid");
-    LIFECYCLE_STAGES.forEach(function (stage) {
-      const stageCol = el("div", "flow-stage");
-      const head = el("div", "flow-stage-header");
-      head.appendChild(el("div", "flow-stage-title", stage.title));
-      head.appendChild(el("div", "flow-stage-sub", stage.subtitle));
-      stageCol.appendChild(head);
+    // 1. 水平 6 阶段有向生命周期 DAG
+    const dagCanvas = el("div", "dag-canvas");
+    const dagTrack = el("div", "dag-track");
+    dagTrack.appendChild(el("span", "dag-terminal", "入口"));
 
-      stage.hooks.forEach(function (hookId) {
-        const lane = el("div", "hook-lane");
-        const laneHead = el("div", "hook-lane-head");
-        laneHead.appendChild(el("span", "", HOOK_NAMES[hookId] || hookId));
-        const orderedIds = (chain.hook_order && chain.hook_order[hookId]) || [];
-        laneHead.appendChild(el("span", "num muted", String(orderedIds.length)));
-        lane.appendChild(laneHead);
+    LIFECYCLE_STAGES.forEach(function (stage, sIdx) {
+      dagTrack.appendChild(createArrowIcon("right"));
 
-        if (orderedIds.length === 0) {
-          lane.appendChild(el("div", "text-sm muted", "无挂载组件"));
-        } else {
-          orderedIds.forEach(function (cid, idx) {
-            const comp = compMap[cid];
-            const node = el("div", "stage-node");
-            const nHead = el("div", "stage-node-head");
-            nHead.appendChild(el("span", "stage-node-id", cid));
-            nHead.appendChild(el("span", "text-sm muted", comp ? comp.type : ""));
-            node.appendChild(nHead);
-
-            if (isPlatformAdmin()) {
-              const actions = el("div", "stage-node-actions");
-              if (orderedIds.length > 1) {
-                const upBtn = el("button", "btn btn-secondary btn-sm", "↑");
-                upBtn.type = "button";
-                upBtn.title = "上移执行优先级";
-                upBtn.disabled = idx === 0;
-                upBtn.addEventListener("click", function () {
-                  reorderHookComponent(chain.pipeline_id, hookId, orderedIds, idx, idx - 1);
-                });
-
-                const downBtn = el("button", "btn btn-secondary btn-sm", "↓");
-                downBtn.type = "button";
-                downBtn.title = "下移执行优先级";
-                downBtn.disabled = idx === orderedIds.length - 1;
-                downBtn.addEventListener("click", function () {
-                  reorderHookComponent(chain.pipeline_id, hookId, orderedIds, idx, idx + 1);
-                });
-
-                actions.appendChild(upBtn);
-                actions.appendChild(downBtn);
-              }
-
-              const cfgBtn = el("button", "btn btn-secondary btn-sm", "配置");
-              cfgBtn.type = "button";
-              cfgBtn.addEventListener("click", function () {
-                const d = comp && descMap[comp.type];
-                const rawInst = state.activeConfig && (state.activeConfig.pipelines || [])
-                  .find(function (p) { return p.id === chain.pipeline_id; });
-                const inst = findPipelineComponentConfig(rawInst, cid);
-                if (d && inst) {
-                  openComponentDrawer("edit", chain.pipeline_id, d, inst);
-                } else {
-                  showToast("未找到组件实例元数据", "warn");
-                }
-              });
-              actions.appendChild(cfgBtn);
-
-              if (comp && !mandatoryList.includes(comp.type)) {
-                const rmBtn = el("button", "btn btn-danger-outline btn-sm", "移除");
-                rmBtn.type = "button";
-                rmBtn.title = "从该 Pipeline 中移除此组件实例";
-                rmBtn.addEventListener("click", function () {
-                  confirmDeleteComponent(chain.pipeline_id, { id: cid, type: comp.type });
-                });
-                actions.appendChild(rmBtn);
-              }
-              node.appendChild(actions);
-            }
-            lane.appendChild(node);
-          });
-        }
-        stageCol.appendChild(lane);
+      const uniqueComps = {};
+      stage.hooks.forEach(function (hid) {
+        const ids = (chain.hook_order && chain.hook_order[hid]) || [];
+        ids.forEach(function (cid) { uniqueComps[cid] = true; });
       });
-      grid.appendChild(stageCol);
+      const compCount = Object.keys(uniqueComps).length;
+
+      const nodeBtn = el("button", "dag-node" + (state.selectedPipelineStageIdx === sIdx ? " active" : ""));
+      nodeBtn.type = "button";
+      nodeBtn.dataset.stageIdx = String(sIdx);
+
+      const topRow = el("div", "dag-node-top");
+      topRow.appendChild(el("span", "dag-step-num", String(sIdx + 1)));
+      topRow.appendChild(el("span", "muted", compCount > 0 ? (compCount + " 组件") : "空闲"));
+      nodeBtn.appendChild(topRow);
+
+      nodeBtn.appendChild(el("div", "dag-node-title", stage.title));
+      nodeBtn.appendChild(el("div", "dag-node-hooks", stage.hooks.join(" · ")));
+
+      nodeBtn.addEventListener("click", function () {
+        state.selectedPipelineStageIdx = sIdx;
+        clearEl(container);
+        renderPipelineVisual(container);
+      });
+      dagTrack.appendChild(nodeBtn);
     });
-    container.appendChild(grid);
+
+    dagTrack.appendChild(createArrowIcon("right"));
+    dagTrack.appendChild(el("span", "dag-terminal", "响应"));
+    dagCanvas.appendChild(dagTrack);
+    container.appendChild(dagCanvas);
+
+    // 2. 当前选中阶段的 Hook 与内部组件链详情
+    const activeStage = LIFECYCLE_STAGES[state.selectedPipelineStageIdx] || LIFECYCLE_STAGES[0];
+    const inspector = el("div", "panel dag-inspector");
+    const inspHead = el("div", "panel-header");
+    const inspLeft = el("div");
+    inspLeft.appendChild(el("h3", "panel-title", "阶段 " + (state.selectedPipelineStageIdx + 1) + " · " + activeStage.title));
+    inspLeft.appendChild(el("p", "panel-desc", activeStage.subtitle));
+    inspHead.appendChild(inspLeft);
+
+    if (isPlatformAdmin()) {
+      const quickAddBtn = el("button", "btn btn-secondary btn-sm", "+ 挂载组件到当前 Pipeline");
+      quickAddBtn.type = "button";
+      quickAddBtn.addEventListener("click", function () {
+        openAddComponentToPipelineDrawer(chain.pipeline_id);
+      });
+      inspHead.appendChild(quickAddBtn);
+    }
+    inspector.appendChild(inspHead);
+
+    const hooksStack = el("div", "dag-hooks-stack");
+    activeStage.hooks.forEach(function (hookId, hIdx) {
+      if (hIdx > 0) {
+        const conn = el("div", "dag-hook-connector");
+        conn.appendChild(createArrowIcon("down"));
+        hooksStack.appendChild(conn);
+      }
+
+      const hookCard = el("div", "dag-hook-card");
+      const hHead = el("div", "dag-hook-head");
+      const titleWrap = el("div", "dag-hook-title-wrap");
+      titleWrap.appendChild(el("span", "dag-hook-badge", hookId));
+      const cleanName = (HOOK_NAMES[hookId] || hookId).replace(hookId + " ", "");
+      titleWrap.appendChild(el("span", "dag-hook-name", cleanName));
+      hHead.appendChild(titleWrap);
+
+      const orderedIds = (chain.hook_order && chain.hook_order[hookId]) || [];
+      hHead.appendChild(el("span", "text-sm muted", orderedIds.length > 0 ? (orderedIds.length + " 个组件按序执行") : "未挂载"));
+      hookCard.appendChild(hHead);
+
+      if (orderedIds.length === 0) {
+        hookCard.appendChild(el("div", "text-sm muted", "此 Hook 暂未挂载组件"));
+      } else {
+        const compChain = el("div", "dag-comp-chain");
+        orderedIds.forEach(function (cid, idx) {
+          if (idx > 0) {
+            const arrWrap = el("span", "dag-comp-arrow");
+            arrWrap.appendChild(createArrowIcon("right"));
+            compChain.appendChild(arrWrap);
+          }
+
+          const comp = compMap[cid];
+          const compNode = el("div", "dag-comp-node");
+          const topBlock = el("div");
+
+          const cHead = el("div", "dag-comp-head");
+          const idRow = el("div", "dag-comp-id-row");
+          idRow.appendChild(el("span", "text-sm muted num", "#" + (idx + 1)));
+          idRow.appendChild(el("span", "mono", cid));
+          cHead.appendChild(idRow);
+
+          if (comp && mandatoryList.includes(comp.type)) {
+            cHead.appendChild(buildStatusTag("强制", "mandatory"));
+          }
+          topBlock.appendChild(cHead);
+          topBlock.appendChild(el("div", "mono text-sm muted", comp ? comp.type : "-"));
+          compNode.appendChild(topBlock);
+
+          const actions = el("div", "dag-comp-actions");
+          if (isPlatformAdmin() && orderedIds.length > 1) {
+            const leftBtn = el("button", "btn btn-secondary btn-sm", "←");
+            leftBtn.type = "button";
+            leftBtn.title = "前移执行顺序";
+            leftBtn.disabled = idx === 0;
+            leftBtn.addEventListener("click", function () {
+              reorderHookComponent(chain.pipeline_id, hookId, orderedIds, idx, idx - 1);
+            });
+
+            const rightBtn = el("button", "btn btn-secondary btn-sm", "→");
+            rightBtn.type = "button";
+            rightBtn.title = "后移执行顺序";
+            rightBtn.disabled = idx === orderedIds.length - 1;
+            rightBtn.addEventListener("click", function () {
+              reorderHookComponent(chain.pipeline_id, hookId, orderedIds, idx, idx + 1);
+            });
+
+            actions.appendChild(leftBtn);
+            actions.appendChild(rightBtn);
+          }
+
+          const rawInst = state.activeConfig && (state.activeConfig.pipelines || [])
+            .find(function (p) { return p.id === chain.pipeline_id; });
+          const inst = findPipelineComponentConfig(rawInst, cid);
+          const d = comp && descMap[comp.type];
+
+          const detailBtn = el("button", "btn btn-secondary btn-sm", "详情");
+          detailBtn.type = "button";
+          detailBtn.addEventListener("click", function () {
+            openComponentDetailDrawer({
+              component_id: comp ? comp.type : cid,
+              instance_id: cid,
+              pipeline_id: chain.pipeline_id,
+              version: (inst && inst.version) || (d && d.version) || "",
+              inst: inst,
+              desc: d,
+              initialTab: "dashboard"
+            });
+          });
+          actions.appendChild(detailBtn);
+
+          if (isPlatformAdmin()) {
+            const cfgBtn = el("button", "btn btn-secondary btn-sm", "配置");
+            cfgBtn.type = "button";
+            cfgBtn.addEventListener("click", function () {
+              if (d && inst) {
+                openComponentDrawer("edit", chain.pipeline_id, d, inst);
+              } else {
+                showToast("未找到组件实例元数据", "warn");
+              }
+            });
+            actions.appendChild(cfgBtn);
+
+            if (comp && !mandatoryList.includes(comp.type)) {
+              const rmBtn = el("button", "btn btn-danger-outline btn-sm", "移除");
+              rmBtn.type = "button";
+              rmBtn.title = "从该 Pipeline 中移除此组件实例";
+              rmBtn.addEventListener("click", function () {
+                confirmDeleteComponent(chain.pipeline_id, { id: cid, type: comp.type });
+              });
+              actions.appendChild(rmBtn);
+            }
+          }
+
+          compNode.appendChild(actions);
+          compChain.appendChild(compNode);
+        });
+        hookCard.appendChild(compChain);
+      }
+
+      hooksStack.appendChild(hookCard);
+    });
+
+    inspector.appendChild(hooksStack);
+    container.appendChild(inspector);
   }
 
   async function reorderHookComponent(pipelineId, hookId, currentOrder, fromIdx, toIdx) {
