@@ -7,7 +7,15 @@
     subTab: {
       components: "instances",
       pipelines: "visual",
-      tenants: "keys"
+      tenants: "keys",
+      traces: "gateway",
+      cluster: "replicas"
+    },
+    expandedGroups: {
+      routing: true,
+      extensions: true,
+      access: false,
+      ops: true
     },
     selectedPipelineId: "",
     installNotice: null,
@@ -28,29 +36,48 @@
     cluster: null
   };
 
-  const NAV_GROUPS = [
+  const NAV_TREE = [
+    { id: "overview", label: "概览", icon: "grid", tab: "overview" },
     {
-      label: "工作台",
-      items: [{ id: "overview", label: "概览", subtitle: "网关运行态势、快捷入口与在线调试" }]
-    },
-    {
-      label: "流量与治理",
-      items: [
-        { id: "models", label: "模型与渠道", subtitle: "管理逻辑模型映射、上游渠道、Endpoint 与权重" },
-        { id: "components", label: "组件中心", subtitle: "管理已挂载组件实例与插件市场 Schema 接入" },
-        { id: "pipelines", label: "Pipeline 编排", subtitle: "6 阶段生命周期、Hook 顺序编排、源码发布与版本回滚" }
+      id: "routing",
+      label: "流量路由",
+      icon: "route",
+      children: [
+        { id: "models", label: "模型与渠道", tab: "models" },
+        { id: "pipelines", label: "Pipeline 编排", tab: "pipelines" }
       ]
     },
     {
-      label: "权限与安全",
-      items: [{ id: "tenants", label: "租户与密钥", subtitle: "签发与吊销 API Key，配置租户默认路由与白名单" }]
+      id: "extensions",
+      label: "组件扩展",
+      icon: "blocks",
+      children: [
+        { id: "comp-instances", label: "已挂载实例", tab: "components", subTab: "instances" },
+        { id: "comp-packages", label: "组件包与安装", tab: "components", subTab: "packages" },
+        { id: "comp-market", label: "插件市场", tab: "components", subTab: "market" },
+        { id: "comp-workers", label: "Worker 状态", tab: "components", subTab: "workers" }
+      ]
     },
     {
+      id: "access",
+      label: "权限与安全",
+      icon: "shield",
+      children: [
+        { id: "ten-keys", label: "API Keys", tab: "tenants", subTab: "keys" },
+        { id: "ten-groups", label: "用户分组", tab: "tenants", subTab: "groups" },
+        { id: "ten-tenants", label: "租户与配额", tab: "tenants", subTab: "tenants" },
+        { id: "ten-creds", label: "外部凭证库", tab: "tenants", subTab: "credentials" },
+        { id: "ten-res", label: "受信外部资源", tab: "tenants", subTab: "resources" }
+      ]
+    },
+    {
+      id: "ops",
       label: "观测与运维",
-      items: [
-        { id: "usage", label: "用量与成本", subtitle: "查看请求 Attempt 账本、对账状态与 Token 消耗明细" },
-        { id: "traces", label: "请求追踪", subtitle: "按 Request ID 关联排查鉴权、风控、路由与上游耗时" },
-        { id: "cluster", label: "集群与审计", subtitle: "节点运行时状态、Prometheus 指标与安全审计日志" }
+      icon: "activity",
+      children: [
+        { id: "usage", label: "用量与成本", tab: "usage" },
+        { id: "traces", label: "请求追踪", tab: "traces" },
+        { id: "cluster", label: "集群与审计", tab: "cluster" }
       ]
     }
   ];
@@ -336,6 +363,43 @@
       bar.appendChild(btn);
     });
     return bar;
+  }
+
+  function buildTabBar(items, activeId, onChange, rightNode) {
+    const bar = el("div", "tab-bar");
+    const list = el("div", "tab-list");
+    items.forEach(function (it) {
+      const btn = el("button", "tab-btn" + (it.id === activeId ? " active" : ""), it.label);
+      btn.type = "button";
+      btn.addEventListener("click", function () {
+        if (it.id !== activeId) onChange(it.id);
+      });
+      list.appendChild(btn);
+    });
+    bar.appendChild(list);
+    if (rightNode) bar.appendChild(rightNode);
+    return bar;
+  }
+
+  function buildMetricStrip(cells) {
+    const strip = el("div", "metric-strip");
+    cells.forEach(function (c) {
+      const cell = el("div", "metric-cell");
+      cell.appendChild(el("div", "metric-label", c.label));
+      cell.appendChild(el("div", "metric-value", c.value));
+      if (c.note) cell.appendChild(el("div", "metric-note", c.note));
+      strip.appendChild(cell);
+    });
+    return strip;
+  }
+
+  function formatDuration(sec) {
+    const n = Number(sec || 0);
+    if (n < 60) return n + "s";
+    if (n < 3600) return Math.floor(n / 60) + "m " + (n % 60) + "s";
+    const h = Math.floor(n / 3600);
+    const m = Math.floor((n % 3600) / 60);
+    return h + "h " + m + "m";
   }
 
   function buildFormField(labelText, inputNode, hintText) {
@@ -727,39 +791,172 @@
     setHidden($("sidebar-backdrop"), false);
   }
 
+  function createSvgEl(tag, attrs) {
+    const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    Object.keys(attrs || {}).forEach(function (k) {
+      node.setAttribute(k, String(attrs[k]));
+    });
+    return node;
+  }
+
+  function createNavIcon(name) {
+    const svg = createSvgEl("svg", {
+      viewBox: "0 0 16 16",
+      fill: "none",
+      stroke: "currentColor",
+      "stroke-width": "1.5",
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+      class: "nav-icon",
+      "aria-hidden": "true"
+    });
+    if (name === "grid") {
+      svg.appendChild(createSvgEl("rect", { x: 2, y: 2, width: 5, height: 5, rx: 1 }));
+      svg.appendChild(createSvgEl("rect", { x: 9, y: 2, width: 5, height: 5, rx: 1 }));
+      svg.appendChild(createSvgEl("rect", { x: 2, y: 9, width: 5, height: 5, rx: 1 }));
+      svg.appendChild(createSvgEl("rect", { x: 9, y: 9, width: 5, height: 5, rx: 1 }));
+    } else if (name === "route") {
+      svg.appendChild(createSvgEl("circle", { cx: 3.5, cy: 4, r: 1.5 }));
+      svg.appendChild(createSvgEl("circle", { cx: 12.5, cy: 12, r: 1.5 }));
+      svg.appendChild(createSvgEl("path", { d: "M5 4h3.5a2 2 0 0 1 2 2v4a2 2 0 0 0 2 2" }));
+      svg.appendChild(createSvgEl("path", { d: "M3.5 5.5v6.5" }));
+    } else if (name === "blocks") {
+      svg.appendChild(createSvgEl("path", { d: "M8 2 13.5 5v6L8 14 2.5 11V5L8 2z" }));
+      svg.appendChild(createSvgEl("path", { d: "M2.5 5 8 8l5.5-3" }));
+      svg.appendChild(createSvgEl("path", { d: "M8 8v6" }));
+    } else if (name === "shield") {
+      svg.appendChild(createSvgEl("path", { d: "M8 2 13 4.2v3.6c0 3.2-2.1 5.6-5 6.4-2.9-.8-5-3.2-5-6.4V4.2L8 2z" }));
+    } else {
+      svg.appendChild(createSvgEl("path", { d: "M2 9h2.5l1.8-4.5 2.4 7 1.8-3.5H14" }));
+    }
+    return svg;
+  }
+
+  function createChevronIcon() {
+    const svg = createSvgEl("svg", {
+      viewBox: "0 0 16 16",
+      fill: "none",
+      stroke: "currentColor",
+      "stroke-width": "1.6",
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+      class: "nav-chevron",
+      "aria-hidden": "true"
+    });
+    svg.appendChild(createSvgEl("path", { d: "M6 4l4 4-4 4" }));
+    return svg;
+  }
+
+  function isNavChildActive(child) {
+    if (child.tab !== state.activeTab) return false;
+    if (child.subTab) return state.subTab[child.tab] === child.subTab;
+    return true;
+  }
+
+  function findActiveNavLocation() {
+    for (let i = 0; i < NAV_TREE.length; i += 1) {
+      const grp = NAV_TREE[i];
+      if (!grp.children && grp.tab === state.activeTab) {
+        return { parent: grp, child: null };
+      }
+      if (grp.children) {
+        for (let j = 0; j < grp.children.length; j += 1) {
+          if (isNavChildActive(grp.children[j])) {
+            return { parent: grp, child: grp.children[j] };
+          }
+        }
+      }
+    }
+    return { parent: NAV_TREE[0], child: null };
+  }
+
+  function syncPageHeadingAndNav() {
+    const loc = findActiveNavLocation();
+    if (loc.parent && loc.parent.children) {
+      state.expandedGroups[loc.parent.id] = true;
+    }
+    const parentEl = $("page-parent");
+    const sepEl = $("page-sep");
+    const titleEl = $("page-title");
+    if (loc.child) {
+      if (parentEl) {
+        parentEl.textContent = loc.parent.label;
+        setHidden(parentEl, false);
+      }
+      if (sepEl) setHidden(sepEl, false);
+      if (titleEl) titleEl.textContent = loc.child.label;
+    } else {
+      if (parentEl) {
+        parentEl.textContent = "";
+        setHidden(parentEl, true);
+      }
+      if (sepEl) setHidden(sepEl, true);
+      if (titleEl) titleEl.textContent = loc.parent.label;
+    }
+    renderSidebar();
+  }
+
   function renderSidebar() {
     const nav = $("nav-tabs");
     clearEl(nav);
 
-    NAV_GROUPS.forEach(function (grp) {
+    NAV_TREE.forEach(function (grp) {
       const groupBox = el("div", "nav-group");
-      groupBox.appendChild(el("div", "nav-group-label", grp.label));
-      const list = el("div", "nav-group-list");
 
-      grp.items.forEach(function (item) {
-        const btn = el("button", "nav-item" + (state.activeTab === item.id ? " active" : ""), item.label);
+      if (!grp.children) {
+        const isAct = state.activeTab === grp.tab;
+        const btn = el("button", "nav-primary" + (isAct ? " active" : ""));
         btn.type = "button";
-        btn.dataset.tab = item.id;
+        btn.dataset.tab = grp.tab;
+        const left = el("span", "nav-primary-left");
+        left.appendChild(createNavIcon(grp.icon));
+        left.appendChild(el("span", "", grp.label));
+        btn.appendChild(left);
         btn.addEventListener("click", function () {
           closeMobileSidebar();
-          selectTab(item.id);
+          selectTab(grp.tab);
         });
-        list.appendChild(btn);
-      });
+        groupBox.appendChild(btn);
+        nav.appendChild(groupBox);
+        return;
+      }
 
-      groupBox.appendChild(list);
+      const hasActiveChild = grp.children.some(isNavChildActive);
+      const isExpanded = Boolean(state.expandedGroups[grp.id]);
+      const parentBtn = el(
+        "button",
+        "nav-primary" + (isExpanded ? " expanded" : "") + (hasActiveChild ? " has-active" : "")
+      );
+      parentBtn.type = "button";
+      parentBtn.setAttribute("aria-expanded", String(isExpanded));
+      const left = el("span", "nav-primary-left");
+      left.appendChild(createNavIcon(grp.icon));
+      left.appendChild(el("span", "", grp.label));
+      parentBtn.appendChild(left);
+      parentBtn.appendChild(createChevronIcon());
+
+      parentBtn.addEventListener("click", function () {
+        state.expandedGroups[grp.id] = !state.expandedGroups[grp.id];
+        renderSidebar();
+      });
+      groupBox.appendChild(parentBtn);
+
+      const childList = el("div", "nav-children" + (isExpanded ? "" : " hidden"));
+      grp.children.forEach(function (child) {
+        const active = isNavChildActive(child);
+        const subBtn = el("button", "nav-sub-item" + (active ? " active" : ""), child.label);
+        subBtn.type = "button";
+        subBtn.dataset.tab = child.tab;
+        if (child.subTab) subBtn.dataset.subtab = child.subTab;
+        subBtn.addEventListener("click", function () {
+          closeMobileSidebar();
+          selectTab(child.tab, child.subTab);
+        });
+        childList.appendChild(subBtn);
+      });
+      groupBox.appendChild(childList);
       nav.appendChild(groupBox);
     });
-  }
-
-  function findNavItem(tabId) {
-    for (let i = 0; i < NAV_GROUPS.length; i += 1) {
-      const found = NAV_GROUPS[i].items.find(function (it) {
-        return it.id === tabId;
-      });
-      if (found) return found;
-    }
-    return NAV_GROUPS[0].items[0];
   }
 
   function enterLoginView(errorMsg) {
@@ -788,13 +985,13 @@
     selectTab(state.activeTab || "overview");
   }
 
-  async function selectTab(tabId) {
+  async function selectTab(tabId, subTabId) {
     state.activeTab = tabId;
-    const meta = findNavItem(tabId);
-    $("page-title").textContent = meta.label;
-    $("page-subtitle").textContent = meta.subtitle || "";
+    if (subTabId) {
+      state.subTab[tabId] = subTabId;
+    }
     setPrimaryCTA(null);
-    renderSidebar();
+    syncPageHeadingAndNav();
     await loadCurrentTab();
   }
 
@@ -841,65 +1038,58 @@
 
   // ===== 1. 概览 + 在线调试 Playground 抽屉 =====
   async function renderOverview() {
-    const [ov, auditRes] = await Promise.all([
+    const [ov, modelsRes, auditRes] = await Promise.all([
       apiFetch("/api/v1/overview"),
+      apiFetch("/api/v1/models").catch(function () { return { models: [] }; }),
       apiFetch("/api/v1/audit")
     ]);
     state.overview = ov;
+    state.models = (modelsRes && modelsRes.models) || [];
     state.auditEvents = auditRes.events || [];
-    $("snapshot-indicator").textContent = "Snapshot: " + (ov.snapshot_version || "-");
 
-    setPrimaryCTA("调试对话 (Playground)", openPlaygroundDrawer);
+    setPrimaryCTA("调试对话", openPlaygroundDrawer);
 
     const content = $("page-content");
     clearEl(content);
 
-    const kpiGrid = el("div", "kpi-grid");
-    const kpis = [
-      { label: "当前生效版本", value: ov.snapshot_version || "-", caption: "Policy: " + (ov.policy_version || "-") },
-      { label: "已激活 Pipeline", value: String(ov.pipeline_count || 0), caption: "编译于 " + formatTime(ov.compiled_at) },
-      { label: "累计上游 Attempt", value: String(ov.total_attempts || 0), caption: "作用域: " + (ov.tenant_scope || "全局") },
-      { label: "待对账记录", value: String(ov.pending_reconcile || 0), caption: (ov.pending_reconcile || 0) > 0 ? "建议在用量与成本页排查" : "账本状态健康" }
-    ];
-    kpis.forEach(function (k) {
-      const card = el("div", "kpi-card");
-      card.appendChild(el("div", "kpi-label", k.label));
-      card.appendChild(el("div", "kpi-value", k.value));
-      card.appendChild(el("div", "kpi-caption", k.caption));
-      kpiGrid.appendChild(card);
-    });
-    content.appendChild(kpiGrid);
+    const pendingReconcile = Number(ov.pending_reconcile || 0);
+    content.appendChild(buildMetricStrip([
+      {
+        label: "已接入模型",
+        value: String(state.models.length),
+        note: "已配置的逻辑模型与上游渠道"
+      },
+      {
+        label: "活跃线路",
+        value: String(ov.pipeline_count || 0),
+        note: "正在提供路由与治理的 Pipeline"
+      },
+      {
+        label: "运行状态",
+        value: pendingReconcile > 0 ? ("待对账 " + pendingReconcile) : "运行正常",
+        note: pendingReconcile > 0 ? "可在用量与成本页面核查" : ("近期审计记录 " + state.auditEvents.length + " 条")
+      }
+    ]));
 
-    const quickPanel = el("div", "panel");
-    const qHeader = el("div", "panel-header");
-    const qLeft = el("div");
-    qLeft.appendChild(el("h3", "panel-title", "常用运维工作流"));
-    qLeft.appendChild(el("p", "panel-desc", "快速跳转到高频配置页面或直接发起真实网关推理请求。"));
-    qHeader.appendChild(qLeft);
-    quickPanel.appendChild(qHeader);
-
-    const quickActions = el("div", "toolbar-group");
+    const quickGrid = el("div", "quick-grid");
     [
-      { label: "模型与渠道配置", fn: function () { selectTab("models"); } },
-      { label: "接入治理组件", fn: function () { state.subTab.components = "market"; selectTab("components"); } },
-      { label: "编排 Pipeline 链路", fn: function () { selectTab("pipelines"); } },
-      { label: "签发调用方 API Key", fn: function () { selectTab("tenants"); } },
-      { label: "打开 Playground 联调", primary: true, fn: openPlaygroundDrawer }
-    ].forEach(function (act) {
-      const btn = el("button", "btn " + (act.primary ? "btn-primary" : "btn-secondary"), act.label);
-      btn.type = "button";
-      btn.addEventListener("click", act.fn);
-      quickActions.appendChild(btn);
+      { title: "模型与渠道", desc: "管理逻辑模型映射、上游渠道与权重", fn: function () { selectTab("models"); } },
+      { title: "组件扩展", desc: "挂载、配置与管理治理插件实例", fn: function () { selectTab("components", "market"); } },
+      { title: "Pipeline 编排", desc: "编排处理链路顺序与线路授权", fn: function () { selectTab("pipelines"); } },
+      { title: "权限与密钥", desc: "签发调用方 API Key 与配置租户", fn: function () { selectTab("tenants", "keys"); } }
+    ].forEach(function (it) {
+      const tile = el("button", "quick-tile");
+      tile.type = "button";
+      tile.appendChild(el("div", "quick-tile-title", it.title));
+      tile.appendChild(el("div", "quick-tile-desc", it.desc));
+      tile.addEventListener("click", it.fn);
+      quickGrid.appendChild(tile);
     });
-    quickPanel.appendChild(quickActions);
-    content.appendChild(quickPanel);
+    content.appendChild(quickGrid);
 
     const recentPanel = el("div", "panel");
     const rHeader = el("div", "panel-header");
-    const rLeft = el("div");
-    rLeft.appendChild(el("h3", "panel-title", "最近审计动态"));
-    rLeft.appendChild(el("p", "panel-desc", "展示最近 5 条网关请求与安全控制事件，可前往请求追踪查看完整调用链。"));
-    rHeader.appendChild(rLeft);
+    rHeader.appendChild(el("h3", "panel-title", "最近动态"));
     const viewAllBtn = el("button", "btn btn-secondary btn-sm", "查看全部追踪");
     viewAllBtn.type = "button";
     viewAllBtn.addEventListener("click", function () { selectTab("traces"); });
@@ -909,16 +1099,18 @@
     const recent = state.auditEvents.slice(-5).reverse();
     const rows = recent.map(function (ev) {
       const ok = !ev.error_code && ev.outcome !== "error" && ev.outcome !== "blocked";
-      return [
-        el("span", "num text-sm", formatTime(ev.timestamp)),
-        el("span", "mono", ev.request_id || "-"),
-        ev.event_type || "-",
-        buildStatusTag(ev.error_code || ev.outcome || "ok", ok ? "ok" : "danger"),
-        (ev.model || "-") + " / " + (ev.channel || "-")
-      ];
+      return {
+        onClick: ev.request_id ? function () { openTraceTimelineDrawer(ev.request_id, null); } : null,
+        cells: [
+          el("span", "num text-sm muted", formatTime(ev.timestamp)),
+          el("span", "mono", (ev.model || "-") + " / " + (ev.channel || "-")),
+          ev.event_type || "-",
+          buildStatusTag(ev.error_code || ev.outcome || "ok", ok ? "ok" : "danger")
+        ]
+      };
     });
-    recentPanel.appendChild(buildTable(["时间", "Request ID", "事件类型", "状态", "模型 / 渠道"], rows, {
-      emptyText: "暂无请求审计记录，可通过右上角「调试对话 (Playground)」发送一条测试请求。"
+    recentPanel.appendChild(buildTable(["时间", "模型 / 渠道", "事件类型", "状态"], rows, {
+      emptyText: "暂无近期动态，可通过右上角「调试对话」发起一次测试请求。"
     }));
     content.appendChild(recentPanel);
   }
@@ -1045,7 +1237,6 @@
     state.tenantsData = results[3];
     if (results[4]) {
       state.activeConfig = results[4].config;
-      $("snapshot-indicator").textContent = "Snapshot: " + (results[4].version || "-");
     }
 
     setPrimaryCTA("+ 新增模型渠道", function () {
@@ -1059,13 +1250,12 @@
       content.appendChild(el("div", "alert alert-info", "当前为租户管理员视角，仅展示授权范围内的模型与渠道；平台管理员可执行增删改操作。"));
     }
 
-    const toolbarPanel = el("div", "panel");
-    const toolbar = el("div", "toolbar");
+    const filterBar = el("div", "filter-bar");
     const leftGrp = el("div", "toolbar-group");
 
     const searchInput = el("input", "search-input");
     searchInput.type = "text";
-    searchInput.placeholder = "搜索逻辑模型、目标模型、渠道或 Provider";
+    searchInput.placeholder = "搜索模型、渠道或 Provider";
     searchInput.value = modelsSearchQuery;
     searchInput.addEventListener("input", function () {
       modelsSearchQuery = searchInput.value;
@@ -1089,9 +1279,8 @@
 
     leftGrp.appendChild(searchInput);
     leftGrp.appendChild(pipeSel);
-    toolbar.appendChild(leftGrp);
-    toolbarPanel.appendChild(toolbar);
-    content.appendChild(toolbarPanel);
+    filterBar.appendChild(leftGrp);
+    content.appendChild(filterBar);
 
     const tablePanel = el("div", "panel");
     content.appendChild(tablePanel);
@@ -1134,32 +1323,41 @@
           actionCell.appendChild(el("span", "muted text-sm", "只读"));
         }
 
-        let scopeCell;
+        const modelCell = el("div", "cell-stack");
+        modelCell.appendChild(el("span", "mono", m.logical_model || "-"));
+        if (m.target_model && m.target_model !== m.logical_model) {
+          modelCell.appendChild(el("span", "text-sm muted mono", "→ " + m.target_model));
+        }
+
+        const channelCell = el("div", "cell-stack");
+        channelCell.appendChild(el("span", "mono", m.channel || "-"));
+        channelCell.appendChild(el("span", "text-sm muted", m.provider || "-"));
+
+        const endpointCell = el("div", "cell-ellipsis mono text-sm muted", m.endpoint_url || "-");
+        if (m.endpoint_url) endpointCell.title = m.endpoint_url;
+
+        let scopeText = "全局";
         if (m.scope === "global") {
           const ps = (m.pipelines || []).filter(function (x) { return x && x !== "*"; });
-          if (ps.length === 0 || (m.pipelines || []).includes("*")) {
-            scopeCell = buildStatusTag("全部 Pipeline（全局共享）", "ok");
-          } else {
-            scopeCell = el("span", "mono text-sm", "指定 Pipeline: " + ps.join(", "));
+          if (ps.length > 0 && !(m.pipelines || []).includes("*")) {
+            scopeText = ps.join(", ");
           }
         } else {
-          scopeCell = el("span", "mono text-sm", "局部: " + (m.pipeline_id || "-") + " / " + (m.router_id || "-"));
+          scopeText = m.pipeline_id || "-";
         }
 
         return [
-          el("span", "mono", m.logical_model || "-"),
-          el("span", "mono", m.target_model || "-"),
-          el("span", "mono", m.channel || "-"),
-          m.provider || "-",
-          buildStatusTag(m.strategy || "-", "neutral"),
-          el("span", "mono", m.endpoint_url || "-"),
-          scopeCell,
+          modelCell,
+          channelCell,
+          el("span", "text-sm", m.strategy || "-"),
+          endpointCell,
+          el("span", "text-sm muted", scopeText),
           actionCell
         ];
       });
 
       tablePanel.appendChild(buildTable(
-        ["逻辑模型", "目标模型", "渠道", "Provider", "策略", "Endpoint URL", "生效范围 (Pipeline)", "操作"],
+        ["模型", "渠道 / Provider", "策略", "Endpoint", "生效范围", "操作"],
         rows,
         { emptyText: "没有匹配条件的模型路由条目。" }
       ));
@@ -1576,9 +1774,9 @@
     state.packages = results[4].packages || [];
     state.workers = results[5].workers || [];
     state.resources = results[6].resources || [];
+    syncPageHeadingAndNav();
     if (results[7]) {
       state.activeConfig = results[7].config;
-      $("snapshot-indicator").textContent = "Snapshot: " + (results[7].version || "-");
     }
 
     const activePipelines = (state.activeConfig && state.activeConfig.pipelines) ||
@@ -1593,8 +1791,7 @@
       setPrimaryCTA("上传组件包 (.zip)", openUploadPackageDrawer, !isPlatformAdmin());
     } else {
       setPrimaryCTA("+ 接入新组件", function () {
-        state.subTab.components = "market";
-        renderComponents();
+        selectTab("components", "market");
       }, !isPlatformAdmin());
     }
 
@@ -1602,71 +1799,58 @@
     clearEl(content);
 
     if (!isPlatformAdmin()) {
-      content.appendChild(el("div", "alert alert-info", "当前为租户管理员只读视图；平台管理员可上传组件包、审批安装、配置 Schema 参数、启停或卸载组件。"));
-    }
-
-    const topPanel = el("div", "panel");
-    const toolbar = el("div", "toolbar");
-
-    toolbar.appendChild(buildSegmented([
-      { id: "instances", label: "已挂载实例" },
-      { id: "packages", label: "组件包与安装 (" + state.packages.length + ")" },
-      { id: "market", label: "组件插件市场" },
-      { id: "workers", label: "Worker 运行态 (" + state.workers.length + ")" }
-    ], state.subTab.components, function (next) {
-      state.subTab.components = next;
-      renderComponents();
-    }));
-
-    const rightGrp = el("div", "toolbar-group");
-    if (state.subTab.components === "instances" || state.subTab.components === "market") {
-      const pipeSel = el("select", "select-inline");
-      activePipelines.forEach(function (p) {
-        const pid = p.id || p.pipeline_id;
-        const opt = el("option", "", "Pipeline: " + pid);
-        opt.value = pid;
-        pipeSel.appendChild(opt);
-      });
-      pipeSel.value = state.selectedPipelineId;
-      pipeSel.addEventListener("change", function () {
-        state.selectedPipelineId = pipeSel.value;
-        renderComponentsBody();
-      });
-      rightGrp.appendChild(pipeSel);
+      content.appendChild(el("div", "alert alert-info", "当前为租户管理员只读视图；平台管理员可上传组件包、审批安装、配置参数、启停或卸载组件。"));
     }
 
     if (state.subTab.components !== "workers") {
+      const filterBar = el("div", "filter-bar");
+      const leftGrp = el("div", "toolbar-group");
+      if (state.subTab.components === "instances" || state.subTab.components === "market") {
+        const pipeSel = el("select", "select-inline");
+        activePipelines.forEach(function (p) {
+          const pid = p.id || p.pipeline_id;
+          const opt = el("option", "", "Pipeline: " + pid);
+          opt.value = pid;
+          pipeSel.appendChild(opt);
+        });
+        pipeSel.value = state.selectedPipelineId;
+        pipeSel.addEventListener("change", function () {
+          state.selectedPipelineId = pipeSel.value;
+          renderComponentsBody();
+        });
+        leftGrp.appendChild(pipeSel);
+      }
+
       const searchInput = el("input", "search-input");
       searchInput.type = "text";
       searchInput.placeholder = state.subTab.components === "packages"
-        ? "搜索包 ID、版本或摘要"
-        : (state.subTab.components === "instances" ? "搜索实例 ID 或组件类型" : "搜索插件名称、类型或能力说明");
+        ? "搜索包 ID 或版本"
+        : (state.subTab.components === "instances" ? "搜索实例 ID 或组件类型" : "搜索插件名称或说明");
       searchInput.value = componentSearchQuery;
       searchInput.addEventListener("input", function () {
         componentSearchQuery = searchInput.value;
         renderComponentsBody();
       });
-      rightGrp.appendChild(searchInput);
-    }
+      leftGrp.appendChild(searchInput);
 
-    if (state.subTab.components === "market") {
-      const catSel = el("select", "select-inline");
-      ["全部", "安全治理", "路由与弹性", "计费与配额", "缓存与转换", "其他扩展"].forEach(function (cat) {
-        const opt = el("option", "", cat === "全部" ? "全部分类" : cat);
-        opt.value = cat;
-        catSel.appendChild(opt);
-      });
-      catSel.value = componentCategoryFilter;
-      catSel.addEventListener("change", function () {
-        componentCategoryFilter = catSel.value;
-        renderComponentsBody();
-      });
-      rightGrp.appendChild(catSel);
-    }
+      if (state.subTab.components === "market") {
+        const catSel = el("select", "select-inline");
+        ["全部", "安全治理", "路由与弹性", "计费与配额", "缓存与转换", "其他扩展"].forEach(function (cat) {
+          const opt = el("option", "", cat === "全部" ? "全部分类" : cat);
+          opt.value = cat;
+          catSel.appendChild(opt);
+        });
+        catSel.value = componentCategoryFilter;
+        catSel.addEventListener("change", function () {
+          componentCategoryFilter = catSel.value;
+          renderComponentsBody();
+        });
+        leftGrp.appendChild(catSel);
+      }
 
-    toolbar.appendChild(rightGrp);
-    topPanel.appendChild(toolbar);
-    content.appendChild(topPanel);
+      filterBar.appendChild(leftGrp);
+      content.appendChild(filterBar);
+    }
 
     const bodyBox = el("div");
     content.appendChild(bodyBox);
@@ -1751,10 +1935,7 @@
 
     const panel = el("div", "panel");
     const header = el("div", "panel-header");
-    const hLeft = el("div");
-    hLeft.appendChild(el("h3", "panel-title", "Pipeline「" + (state.selectedPipelineId || "-") + "」已挂载组件 (" + filtered.length + ")"));
-    hLeft.appendChild(el("p", "panel-desc", "支持实时编辑 Schema 参数、启用/禁用或卸载非强制组件；强制安全组件受内核门禁保护。"));
-    header.appendChild(hLeft);
+    header.appendChild(el("h3", "panel-title", "Pipeline「" + (state.selectedPipelineId || "-") + "」已挂载实例 (" + filtered.length + ")"));
     panel.appendChild(header);
 
     const rows = filtered.map(function (inst) {
@@ -1765,21 +1946,14 @@
       const statusCell = el("div", "row-actions");
       statusCell.appendChild(buildStatusTag(isEnabled ? "已启用" : "已禁用", isEnabled ? "ok" : "neutral"));
       if (isMandatory) {
-        statusCell.appendChild(buildStatusTag("平台强制", "mandatory"));
+        statusCell.appendChild(buildStatusTag("强制", "mandatory"));
       }
 
-      const hookCell = el("div", "hook-list");
       const hooks = (desc && desc.mounted_hooks) || inst.mounted_hooks || [];
-      if (hooks.length === 0) {
-        hookCell.textContent = "-";
-      } else {
-        hooks.forEach(function (hk) {
-          hookCell.appendChild(el("span", "hook-chip", hk));
-        });
-      }
+      const hookText = hooks.length ? hooks.join(" · ") : "-";
 
       const actionCell = el("div", "row-actions");
-      const detailBtn = el("button", "btn btn-primary btn-sm", "详情 / 监控");
+      const detailBtn = el("button", "btn btn-secondary btn-sm", "详情 / 监控");
       detailBtn.type = "button";
       detailBtn.addEventListener("click", function () {
         openComponentDetailDrawer({
@@ -1795,7 +1969,7 @@
       actionCell.appendChild(detailBtn);
 
       if (isPlatformAdmin()) {
-        const editBtn = el("button", "btn btn-secondary btn-sm", "编辑配置");
+        const editBtn = el("button", "btn btn-secondary btn-sm", "配置");
         editBtn.type = "button";
         editBtn.addEventListener("click", function () {
           if (!desc) {
@@ -1816,11 +1990,11 @@
           });
         }
 
-        const delBtn = el("button", "btn btn-danger-outline btn-sm", "删除");
+        const delBtn = el("button", "btn btn-danger-outline btn-sm", "移除");
         delBtn.type = "button";
         delBtn.disabled = isMandatory;
         if (isMandatory) {
-          delBtn.title = "平台强制组件不可删除";
+          delBtn.title = "平台强制组件不可移除";
         } else {
           delBtn.addEventListener("click", function () {
             confirmDeleteComponent(state.selectedPipelineId, inst);
@@ -1836,14 +2010,13 @@
         el("span", "mono", inst.id),
         el("span", "mono", inst.type),
         statusCell,
-        hookCell,
-        el("span", "text-sm muted", summarizeConfig(inst.config)),
+        el("span", "mono text-sm muted", hookText),
         actionCell
       ];
     });
 
-    panel.appendChild(buildTable(["实例 ID", "组件类型", "状态与约束", "挂载 Hook", "关键配置", "操作"], rows, {
-      emptyText: "当前 Pipeline 暂无匹配的组件实例，可切换到「组件插件市场」接入新组件。"
+    panel.appendChild(buildTable(["实例 ID", "组件类型", "状态", "挂载 Hook", "操作"], rows, {
+      emptyText: "当前 Pipeline 暂无匹配的组件实例，可前往「插件市场」接入新组件。"
     }));
     container.appendChild(panel);
   }
@@ -1885,11 +2058,10 @@
 
       top.appendChild(el("p", "plugin-desc", d.description || "无描述"));
 
-      const hooksBox = el("div", "hook-list");
-      (d.mounted_hooks || []).forEach(function (hk) {
-        hooksBox.appendChild(el("span", "hook-chip", HOOK_NAMES[hk] || hk));
+      const hookList = (d.mounted_hooks || []).map(function (hk) {
+        return HOOK_NAMES[hk] || hk;
       });
-      top.appendChild(hooksBox);
+      top.appendChild(el("div", "hook-line", "Hook: " + (hookList.length ? hookList.join(" · ") : "-")));
       card.appendChild(top);
 
       const foot = el("div", "plugin-foot");
@@ -2382,7 +2554,7 @@
 
         function renderHeaderTabs() {
           clearEl(tabsSlot);
-          tabsSlot.appendChild(buildSegmented([
+          tabsSlot.appendChild(buildTabBar([
             { id: "config", label: "配置" },
             { id: "logs", label: "组件日志" },
             { id: "dashboard", label: "运营统计" }
@@ -3928,7 +4100,6 @@
     }
     if (results[2]) {
       state.activeConfig = results[2].config;
-      $("snapshot-indicator").textContent = "Snapshot: " + (results[2].version || "-");
     }
     if (results[3]) {
       state.versionsData = results[3];
@@ -3944,25 +4115,18 @@
     const content = $("page-content");
     clearEl(content);
 
-    const topPanel = el("div", "panel");
-    const toolbar = el("div", "toolbar");
-
-    const tabs = [{ id: "visual", label: "可视化生命周期链" }];
+    const tabs = [{ id: "visual", label: "可视化编排" }];
     if (isPlatformAdmin()) {
-      tabs.push({ id: "source", label: "JSON / YAML 源码" });
-      tabs.push({ id: "versions", label: "版本历史与回滚" });
+      tabs.push({ id: "source", label: "源码配置" });
+      tabs.push({ id: "versions", label: "版本历史" });
     }
     if (!tabs.some(function (t) { return t.id === state.subTab.pipelines; })) {
       state.subTab.pipelines = "visual";
     }
 
-    toolbar.appendChild(buildSegmented(tabs, state.subTab.pipelines, function (next) {
-      state.subTab.pipelines = next;
-      renderPipelines();
-    }));
-
+    let rightPipeTools = null;
     if (state.subTab.pipelines === "visual") {
-      const pipeTools = el("div", "toolbar-group");
+      rightPipeTools = el("div", "toolbar-group");
       const pipeSel = el("select", "select-inline");
       chains.forEach(function (c) {
         const opt = el("option", "", "Pipeline: " + c.pipeline_id);
@@ -3974,44 +4138,45 @@
         state.selectedPipelineId = pipeSel.value;
         renderPipelineBody();
       });
-      pipeTools.appendChild(pipeSel);
+      rightPipeTools.appendChild(pipeSel);
 
       if (isPlatformAdmin() && state.selectedPipelineId) {
-        const editPipeBtn = el("button", "btn btn-secondary btn-sm", "编辑 Pipeline");
-        editPipeBtn.type = "button";
-        editPipeBtn.addEventListener("click", function () {
-          openEditPipelineDrawer(state.selectedPipelineId);
-        });
-        pipeTools.appendChild(editPipeBtn);
-
         const addCompBtn = el("button", "btn btn-secondary btn-sm", "+ 添加组件");
         addCompBtn.type = "button";
         addCompBtn.addEventListener("click", function () {
           openAddComponentToPipelineDrawer(state.selectedPipelineId);
         });
-        pipeTools.appendChild(addCompBtn);
+        rightPipeTools.appendChild(addCompBtn);
 
-        const clonePipeBtn = el("button", "btn btn-secondary btn-sm", "复制 Pipeline");
+        const editPipeBtn = el("button", "btn btn-secondary btn-sm", "属性与授权");
+        editPipeBtn.type = "button";
+        editPipeBtn.addEventListener("click", function () {
+          openEditPipelineDrawer(state.selectedPipelineId);
+        });
+        rightPipeTools.appendChild(editPipeBtn);
+
+        const clonePipeBtn = el("button", "btn btn-secondary btn-sm", "复制");
         clonePipeBtn.type = "button";
         clonePipeBtn.addEventListener("click", function () {
           openClonePipelineDrawer(state.selectedPipelineId);
         });
-        pipeTools.appendChild(clonePipeBtn);
+        rightPipeTools.appendChild(clonePipeBtn);
 
-        const delPipeBtn = el("button", "btn btn-danger-outline btn-sm", "删除 Pipeline");
+        const delPipeBtn = el("button", "btn btn-danger-outline btn-sm", "删除");
         delPipeBtn.type = "button";
         delPipeBtn.disabled = chains.length <= 1;
         delPipeBtn.title = chains.length <= 1 ? "至少需要保留一条 Pipeline" : "删除当前 Pipeline";
         delPipeBtn.addEventListener("click", function () {
           confirmDeletePipeline(state.selectedPipelineId);
         });
-        pipeTools.appendChild(delPipeBtn);
+        rightPipeTools.appendChild(delPipeBtn);
       }
-      toolbar.appendChild(pipeTools);
     }
 
-    topPanel.appendChild(toolbar);
-    content.appendChild(topPanel);
+    content.appendChild(buildTabBar(tabs, state.subTab.pipelines, function (next) {
+      state.subTab.pipelines = next;
+      renderPipelines();
+    }, rightPipeTools));
 
     const bodyBox = el("div");
     content.appendChild(bodyBox);
@@ -4080,18 +4245,16 @@
       sLeft.appendChild(el(
         "p",
         "panel-desc",
-        "组件实例: " + ((chain.components && chain.components.length) || 0) +
-        " · 授权分组: " + (authGroups.length ? authGroups.join(", ") : "未单独按组授权") +
-        " · 授权个人: " + (authUsers.length ? authUsers.join(", ") : "无") +
-        " · 入口映射: " + (entryKeys.length ? entryKeys.join(", ") : "无") +
-        " · 模型映射: " + (modelKeys.length ? modelKeys.join(", ") : "无") +
-        (customHooks.length ? (" · 自定义顺序 Hook: " + customHooks.join(", ")) : " · 默认顺序")
+        "已挂载 " + ((chain.components && chain.components.length) || 0) + " 个组件 · " +
+        "已授权 " + authGroups.length + " 个分组 / " + authUsers.length + " 个用户" +
+        (entryKeys.length ? (" · 入口: " + entryKeys.join(", ")) : "") +
+        (modelKeys.length ? (" · 模型映射: " + modelKeys.join(", ")) : "")
       ));
       sHead.appendChild(sLeft);
 
       const sActions = el("div", "toolbar-group");
       if (!isGlobalDef) {
-        const setDefBtn = el("button", "btn btn-secondary btn-sm", "设为全局默认线路");
+        const setDefBtn = el("button", "btn btn-secondary btn-sm", "设为全局默认");
         setDefBtn.type = "button";
         setDefBtn.addEventListener("click", async function () {
           try {
@@ -4106,7 +4269,7 @@
         sActions.appendChild(setDefBtn);
       }
       if (customHooks.length > 0) {
-        const resetOrderBtn = el("button", "btn btn-secondary btn-sm", "重置 Hook 顺序");
+        const resetOrderBtn = el("button", "btn btn-secondary btn-sm", "重置顺序");
         resetOrderBtn.type = "button";
         resetOrderBtn.addEventListener("click", async function () {
           try {
@@ -4121,19 +4284,10 @@
         });
         sActions.appendChild(resetOrderBtn);
       }
-      const quickEditBtn = el("button", "btn btn-primary btn-sm", "修改属性 / 绑定 / 顺序");
-      quickEditBtn.type = "button";
-      quickEditBtn.addEventListener("click", function () {
-        openEditPipelineDrawer(chain.pipeline_id);
-      });
-      sActions.appendChild(quickEditBtn);
       sHead.appendChild(sActions);
       summaryPanel.appendChild(sHead);
       container.appendChild(summaryPanel);
     }
-
-    const infoBar = el("div", "alert alert-info", "遵循网关内核约束：H08 与 H09 阶段上的同组件相对顺序自动保持一致，支持直接上移/下移 Hook 执行优先级、新增或移除组件并热更新。");
-    container.appendChild(infoBar);
 
     const grid = el("div", "flow-stage-grid");
     LIFECYCLE_STAGES.forEach(function (stage) {
@@ -5253,6 +5407,7 @@
     state.pipelinesData = results[1];
     state.credentials = results[2].credentials || [];
     state.resources = results[3].resources || [];
+    syncPageHeadingAndNav();
 
     if (state.subTab.tenants === "tenants") {
       setPrimaryCTA("+ 新建租户", function () { openTenantDrawer(null); }, !isPlatformAdmin());
@@ -5269,20 +5424,8 @@
     const content = $("page-content");
     clearEl(content);
 
-    const topPanel = el("div", "panel");
-    const toolbar = el("div", "toolbar");
-    toolbar.appendChild(buildSegmented([
-      { id: "keys", label: "API Keys / 用户" },
-      { id: "groups", label: "用户分组" },
-      { id: "tenants", label: "租户与配额策略" },
-      { id: "credentials", label: "外部服务凭证库" },
-      { id: "resources", label: "受信外部资源" }
-    ], state.subTab.tenants, function (next) {
-      state.subTab.tenants = next;
-      renderTenants();
-    }));
-
     if (state.subTab.tenants === "keys") {
+      const filterBar = el("div", "filter-bar");
       const grp = el("div", "toolbar-group");
       const searchInput = el("input", "search-input");
       searchInput.type = "text";
@@ -5311,11 +5454,9 @@
 
       grp.appendChild(searchInput);
       grp.appendChild(statusSel);
-      toolbar.appendChild(grp);
+      filterBar.appendChild(grp);
+      content.appendChild(filterBar);
     }
-
-    topPanel.appendChild(toolbar);
-    content.appendChild(topPanel);
 
     const bodyBox = el("div");
     content.appendChild(bodyBox);
@@ -6454,28 +6595,18 @@
       }
     });
 
-    const kpiGrid = el("div", "kpi-grid");
-    [
-      { label: "当前列表 Attempt 数", value: String(state.attempts.length), caption: "按时间记录真实上游调用" },
-      { label: "已结算 (Settled)", value: String(settledCount), caption: "已完成记账确认" },
-      { label: "待对账 (Pending Reconcile)", value: String(pendingCount), caption: "可点击行查看中断原因" },
-      { label: "累计 Token 消耗", value: totalTokens.toLocaleString("zh-CN"), caption: "Prompt + Completion" }
-    ].forEach(function (k) {
-      const card = el("div", "kpi-card");
-      card.appendChild(el("div", "kpi-label", k.label));
-      card.appendChild(el("div", "kpi-value", k.value));
-      card.appendChild(el("div", "kpi-caption", k.caption));
-      kpiGrid.appendChild(card);
-    });
-    content.appendChild(kpiGrid);
+    content.appendChild(buildMetricStrip([
+      { label: "调用记录", value: String(state.attempts.length), note: "已结算 " + settledCount + " 条" },
+      { label: "累计 Token", value: totalTokens.toLocaleString("zh-CN"), note: "输入 + 输出 Token" },
+      { label: "对账状态", value: pendingCount > 0 ? ("待对账 " + pendingCount) : "全部已结算", note: pendingCount > 0 ? "点击记录查看详情" : "账本状态健康" }
+    ]));
 
-    const filterPanel = el("div", "panel");
-    const toolbar = el("div", "toolbar");
+    const filterBar = el("div", "filter-bar");
     const grp = el("div", "toolbar-group");
 
     const searchInput = el("input", "search-input");
     searchInput.type = "text";
-    searchInput.placeholder = "搜索 Request ID、Attempt ID、模型或租户";
+    searchInput.placeholder = "搜索模型、渠道、租户或 Request ID";
     searchInput.value = usageSearchQuery;
     searchInput.addEventListener("input", function () {
       usageSearchQuery = searchInput.value;
@@ -6485,9 +6616,9 @@
     const stSel = el("select", "select-inline");
     [
       { v: "", l: "全部状态" },
-      { v: "settled", l: "已结算 (settled)" },
-      { v: "pending_reconcile", l: "待对账 (pending_reconcile)" },
-      { v: "pending", l: "进行中 (pending)" }
+      { v: "settled", l: "已结算" },
+      { v: "pending_reconcile", l: "待对账" },
+      { v: "pending", l: "进行中" }
     ].forEach(function (it) {
       const o = el("option", "", it.l);
       o.value = it.v;
@@ -6501,10 +6632,9 @@
 
     grp.appendChild(searchInput);
     grp.appendChild(stSel);
-    toolbar.appendChild(grp);
-    toolbar.appendChild(el("span", "text-sm muted", "点击任意行查看 Attempt 账本详情"));
-    filterPanel.appendChild(toolbar);
-    content.appendChild(filterPanel);
+    filterBar.appendChild(grp);
+    filterBar.appendChild(el("span", "text-sm muted", "点击任意行查看完整明细"));
+    content.appendChild(filterBar);
 
     const tablePanel = el("div", "panel");
     content.appendChild(tablePanel);
@@ -6531,22 +6661,20 @@
         return {
           onClick: function () { openAttemptDetailDrawer(a); },
           cells: [
-            el("span", "mono", intent.attempt_id || "-"),
-            el("span", "mono", intent.request_id || "-"),
-            el("span", "mono", intent.tenant_id || "-"),
-            (intent.model || "-") + " / " + (intent.channel || "-"),
-            buildStatusTag(a.status || "-", statusKind),
-            set.outcome ? buildStatusTag(set.outcome, set.outcome === "success" ? "ok" : "danger") : "-",
+            el("span", "num text-sm muted", formatTime(a.updated_at)),
+            el("span", "mono", (intent.model || "-") + " / " + (intent.channel || "-")),
+            el("span", "mono text-sm", intent.tenant_id || "-"),
             el("span", "num", (usage.prompt_tokens || 0) + " / " + (usage.completion_tokens || 0) + " (共 " + (usage.total_tokens || 0) + ")"),
-            el("span", "num text-sm", formatTime(a.updated_at))
+            set.outcome ? buildStatusTag(set.outcome, set.outcome === "success" ? "ok" : "danger") : "-",
+            buildStatusTag(a.status || "-", statusKind)
           ]
         };
       });
 
       tablePanel.appendChild(buildTable(
-        ["Attempt ID", "Request ID", "租户", "模型 / 渠道", "账本状态", "上游结果", "Tokens (输入 / 输出)", "更新时间"],
+        ["时间", "模型 / 渠道", "租户", "Tokens (输入 / 输出)", "上游结果", "账本状态"],
         rows,
-        { emptyText: "暂无匹配的用量 Attempt 记录。" }
+        { emptyText: "暂无匹配的用量记录。" }
       ));
     }
 
@@ -6601,13 +6729,19 @@
     const content = $("page-content");
     clearEl(content);
 
-    const filterPanel = el("div", "panel");
-    const toolbar = el("div", "toolbar");
-    const grp = el("div", "toolbar-group");
+    content.appendChild(buildTabBar([
+      { id: "gateway", label: "请求链路 (" + state.gatewayTraces.length + ")" },
+      { id: "audit", label: "事件明细 (" + state.auditEvents.length + ")" }
+    ], state.subTab.traces || "gateway", function (next) {
+      state.subTab.traces = next;
+      renderTraces();
+    }));
 
+    const filterBar = el("div", "filter-bar");
+    const filterGroup = el("div", "toolbar-group");
     const searchInput = el("input", "search-input");
     searchInput.type = "text";
-    searchInput.placeholder = "按 Trace ID、Request ID、模型、渠道或错误码检索";
+    searchInput.placeholder = "按 Trace ID、Request ID、模型或错误码检索";
     searchInput.value = tracesSearchQuery;
     searchInput.addEventListener("input", function () {
       tracesSearchQuery = searchInput.value;
@@ -6623,55 +6757,49 @@
       updateTracesTable();
     });
     errLbl.appendChild(errCheck);
-    errLbl.appendChild(el("span", "", "仅显示异常 / 拦截事件"));
+    errLbl.appendChild(el("span", "", "仅显示异常"));
+    filterGroup.appendChild(searchInput);
+    filterGroup.appendChild(errLbl);
+    filterBar.appendChild(filterGroup);
+    content.appendChild(filterBar);
 
-    grp.appendChild(searchInput);
-    grp.appendChild(errLbl);
-    toolbar.appendChild(grp);
-    toolbar.appendChild(el("span", "text-sm muted", "网关层 Trace 仅展示请求边界与 Hook 摘要；点击行可按需下钻组件内部日志与 Span"));
-    filterPanel.appendChild(toolbar);
-    content.appendChild(filterPanel);
-
-    const gwTracePanel = el("div", "panel");
     const tablePanel = el("div", "panel");
-    content.appendChild(gwTracePanel);
     content.appendChild(tablePanel);
 
     function updateTracesTable() {
-      clearEl(gwTracePanel);
       clearEl(tablePanel);
       const q = tracesSearchQuery.trim().toLowerCase();
 
-      gwTracePanel.appendChild(el("div", "panel-title", "网关层请求轨迹 (Gateway Traces · 入口与 Hook 边界)"));
-      const filteredTraces = (state.gatewayTraces || []).filter(function (tr) {
-        const isErr = Boolean(tr.error_code || (tr.outcome && tr.outcome !== "ok" && tr.outcome !== "succeeded"));
-        if (tracesOnlyError && !isErr) return false;
-        if (!q) return true;
-        return [tr.trace_id, tr.request_id, tr.pipeline_id, tr.model, tr.channel, tr.error_code, tr.tenant_id]
-          .some(function (v) { return String(v || "").toLowerCase().includes(q); });
-      });
-      const trRows = filteredTraces.map(function (tr) {
-        const isErr = Boolean(tr.error_code || (tr.outcome && tr.outcome !== "ok" && tr.outcome !== "succeeded"));
-        return {
-          onClick: function () { openTraceTimelineDrawer(tr.request_id, tr); },
-          cells: [
-            el("span", "num text-sm", formatTime(tr.created_at)),
-            el("span", "mono text-sm", tr.trace_id || tr.request_id || "-"),
-            el("span", "mono text-sm", (tr.pipeline_id || "-") + " @ " + (tr.snapshot_version || "-")),
-            el("span", "mono text-sm", (tr.model || "-") + " / " + (tr.channel || "-")),
-            buildStatusTag(tr.error_code || tr.outcome || "ok", isErr ? "danger" : "ok"),
-            el("span", "num", (tr.duration_ms || 0) + " ms" + (tr.ttft_ms ? (" (TTFT " + tr.ttft_ms + "ms)") : "")),
-            el("span", "num", String((tr.hook_summary && tr.hook_summary.length) || 0) + " Hook 节点")
-          ]
-        };
-      });
-      gwTracePanel.appendChild(buildTable(
-        ["时间", "Trace ID", "Pipeline @ 快照", "模型 / 渠道", "结果 / 错误码", "网关耗时", "Hook 边界"],
-        trRows,
-        { emptyText: "暂无采样网关 Trace 记录。" }
-      ));
+      if ((state.subTab.traces || "gateway") === "gateway") {
+        const filteredTraces = (state.gatewayTraces || []).filter(function (tr) {
+          const isErr = Boolean(tr.error_code || (tr.outcome && tr.outcome !== "ok" && tr.outcome !== "succeeded"));
+          if (tracesOnlyError && !isErr) return false;
+          if (!q) return true;
+          return [tr.trace_id, tr.request_id, tr.pipeline_id, tr.model, tr.channel, tr.error_code, tr.tenant_id]
+            .some(function (v) { return String(v || "").toLowerCase().includes(q); });
+        });
+        const trRows = filteredTraces.map(function (tr) {
+          const isErr = Boolean(tr.error_code || (tr.outcome && tr.outcome !== "ok" && tr.outcome !== "succeeded"));
+          return {
+            onClick: function () { openTraceTimelineDrawer(tr.request_id, tr); },
+            cells: [
+              el("span", "num text-sm muted", formatTime(tr.created_at)),
+              el("span", "mono text-sm", tr.request_id || tr.trace_id || "-"),
+              el("span", "mono text-sm", tr.pipeline_id || "-"),
+              el("span", "mono text-sm", (tr.model || "-") + " / " + (tr.channel || "-")),
+              buildStatusTag(tr.error_code || tr.outcome || "ok", isErr ? "danger" : "ok"),
+              el("span", "num", (tr.duration_ms || 0) + " ms" + (tr.ttft_ms ? (" · TTFT " + tr.ttft_ms + "ms") : ""))
+            ]
+          };
+        });
+        tablePanel.appendChild(buildTable(
+          ["时间", "Request ID", "Pipeline", "模型 / 渠道", "状态", "耗时"],
+          trRows,
+          { emptyText: "暂无采样请求链路记录。" }
+        ));
+        return;
+      }
 
-      tablePanel.appendChild(el("div", "panel-title", "审计与结算事件明细"));
       const filtered = state.auditEvents.slice().reverse().filter(function (ev) {
         const isErr = Boolean(ev.error_code || ev.outcome === "error" || ev.outcome === "blocked");
         if (tracesOnlyError && !isErr) return false;
@@ -6686,11 +6814,11 @@
         return {
           onClick: function () { openTraceTimelineDrawer(ev.request_id, matchedTrace); },
           cells: [
-            el("span", "num text-sm", formatTime(ev.timestamp)),
-            el("span", "mono", ev.request_id || "-"),
+            el("span", "num text-sm muted", formatTime(ev.timestamp)),
+            el("span", "mono text-sm", ev.request_id || "-"),
             ev.event_type || "-",
             ev.pipeline_id || "-",
-            (ev.model || "-") + " / " + (ev.channel || "-"),
+            el("span", "mono text-sm", (ev.model || "-") + " / " + (ev.channel || "-")),
             buildStatusTag(ev.error_code || ev.outcome || "ok", isErr ? "danger" : "ok"),
             el("span", "num", ev.usage ? String(ev.usage.total_tokens || 0) : "-")
           ]
@@ -6698,9 +6826,9 @@
       });
 
       tablePanel.appendChild(buildTable(
-        ["时间", "Request ID", "事件类型", "Pipeline", "模型 / 渠道", "结果 / 错误码", "Tokens"],
+        ["时间", "Request ID", "事件类型", "Pipeline", "模型 / 渠道", "状态", "Tokens"],
         rows,
-        { emptyText: "暂无匹配的请求轨迹事件。" }
+        { emptyText: "暂无匹配的事件明细。" }
       ));
     }
 
@@ -6850,75 +6978,59 @@
     state.cluster = cl;
     state.auditEvents = auditRes.events || [];
     state.replicas = (repRes && repRes.replicas) || [];
-    $("snapshot-indicator").textContent = "Snapshot: " + (cl.snapshot_version || "-");
 
-    setPrimaryCTA("查看 Prometheus /metrics", openMetricsDrawer);
+    setPrimaryCTA("查看 /metrics", openMetricsDrawer);
 
     const content = $("page-content");
     clearEl(content);
 
-    const kpiGrid = el("div", "kpi-grid");
-    [
-      { label: "集群运行模式", value: cl.mode || "-", caption: "当前角色: " + (ROLE_LABELS[cl.role] || cl.role || "-") },
-      { label: "Snapshot / Policy", value: cl.snapshot_version || "-", caption: "Policy: " + (cl.policy_version || "-") },
-      { label: "节点运行时长", value: String(cl.uptime_seconds || 0) + "s", caption: "编译时间: " + formatTime(cl.compiled_at) },
-      { label: "历史配置版本数", value: String(cl.version_count || 0), caption: "激活 Pipeline: " + String(cl.pipeline_count || 0) }
-    ].forEach(function (k) {
-      const card = el("div", "kpi-card");
-      card.appendChild(el("div", "kpi-label", k.label));
-      card.appendChild(el("div", "kpi-value", k.value));
-      card.appendChild(el("div", "kpi-caption", k.caption));
-      kpiGrid.appendChild(card);
-    });
-    content.appendChild(kpiGrid);
+    const readyReplicas = state.replicas.filter(function (r) { return r.ready; }).length;
+    content.appendChild(buildMetricStrip([
+      { label: "运行模式", value: cl.mode || "-", note: ROLE_LABELS[cl.role] || cl.role || "-" },
+      { label: "在线副本", value: readyReplicas + " / " + state.replicas.length, note: "可用 Pipeline " + String(cl.pipeline_count || 0) + " 条" },
+      { label: "运行时长", value: formatDuration(cl.uptime_seconds || 0), note: "历史配置 " + String(cl.version_count || 0) + " 个" }
+    ]));
 
-    const repPanel = el("div", "panel");
-    const repHead = el("div", "panel-header");
-    const repLeft = el("div");
-    repLeft.appendChild(el("h3", "panel-title", "多副本状态与版本收敛 (" + state.replicas.length + ")"));
-    repLeft.appendChild(el("p", "panel-desc", "各独立网关副本独立拉取期望快照与已审批组件包并在本地 Reload，不跨节点共享 Worker 进程。"));
-    repHead.appendChild(repLeft);
-    repPanel.appendChild(repHead);
-
-    const repRows = state.replicas.map(function (r) {
-      return [
-        el("span", "mono", r.replica_id || "-"),
-        el("span", "mono", r.desired_version || "-"),
-        el("span", "mono", r.active_version || "-"),
-        r.ready ? buildStatusTag("Ready", "ok") : buildStatusTag("收敛中 / 未就绪", "warn"),
-        el("span", "num", String(r.worker_count || 0)),
-        el("span", "num text-sm", formatTime(r.updated_at)),
-        el("span", "text-sm muted", r.last_error || "-")
-      ];
-    });
-    repPanel.appendChild(buildTable(["Replica ID", "期望版本 (Desired)", "生效版本 (Active)", "就绪门禁", "本地 Worker 数", "最近上报时间", "异常"], repRows, {
-      emptyText: "暂无副本状态记录。"
+    content.appendChild(buildTabBar([
+      { id: "replicas", label: "副本状态 (" + state.replicas.length + ")" },
+      { id: "audit", label: "安全审计日志" }
+    ], state.subTab.cluster || "replicas", function (next) {
+      state.subTab.cluster = next;
+      renderCluster();
     }));
-    content.appendChild(repPanel);
 
-    const panel = el("div", "panel");
-    const header = el("div", "panel-header");
-    const hLeft = el("div");
-    hLeft.appendChild(el("h3", "panel-title", "安全与系统审计事件全集"));
-    hLeft.appendChild(el("p", "panel-desc", "展示最近记录的请求、风控拦截与上游调用审计日志（已自动脱敏）。"));
-    header.appendChild(hLeft);
-    panel.appendChild(header);
-
-    const rows = state.auditEvents.slice(-50).reverse().map(function (ev) {
-      const isErr = Boolean(ev.error_code || ev.outcome === "error" || ev.outcome === "blocked");
-      return [
-        el("span", "num text-sm", formatTime(ev.timestamp)),
-        el("span", "mono", ev.request_id || "-"),
-        el("span", "mono", ev.tenant_id || "-"),
-        ev.event_type || "-",
-        buildStatusTag(ev.error_code || ev.outcome || "ok", isErr ? "danger" : "ok"),
-        ev.snapshot_version || "-"
-      ];
-    });
-    panel.appendChild(buildTable(["时间", "Request ID", "租户", "事件类型", "结果 / 错误码", "快照版本"], rows, {
-      emptyText: "暂无审计日志。"
-    }));
-    content.appendChild(panel);
+    const bodyPanel = el("div", "panel");
+    if ((state.subTab.cluster || "replicas") === "replicas") {
+      const repRows = state.replicas.map(function (r) {
+        return [
+          el("span", "mono", r.replica_id || "-"),
+          el("span", "mono text-sm", r.desired_version || "-"),
+          el("span", "mono text-sm", r.active_version || "-"),
+          r.ready ? buildStatusTag("Ready", "ok") : buildStatusTag("收敛中", "warn"),
+          el("span", "num", String(r.worker_count || 0)),
+          el("span", "num text-sm muted", formatTime(r.updated_at)),
+          el("span", "text-sm muted", r.last_error || "-")
+        ];
+      });
+      bodyPanel.appendChild(buildTable(["Replica ID", "期望版本", "生效版本", "就绪状态", "Worker 数", "更新时间", "异常"], repRows, {
+        emptyText: "暂无副本状态记录。"
+      }));
+    } else {
+      const rows = state.auditEvents.slice(-50).reverse().map(function (ev) {
+        const isErr = Boolean(ev.error_code || ev.outcome === "error" || ev.outcome === "blocked");
+        return [
+          el("span", "num text-sm muted", formatTime(ev.timestamp)),
+          el("span", "mono text-sm", ev.request_id || "-"),
+          el("span", "mono text-sm", ev.tenant_id || "-"),
+          ev.event_type || "-",
+          buildStatusTag(ev.error_code || ev.outcome || "ok", isErr ? "danger" : "ok")
+        ];
+      });
+      bodyPanel.appendChild(buildTable(["时间", "Request ID", "租户", "事件类型", "状态"], rows, {
+        emptyText: "暂无审计日志。"
+      }));
+    }
+    content.appendChild(bodyPanel);
   }
 
   async function openMetricsDrawer() {

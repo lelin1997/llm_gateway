@@ -31,7 +31,7 @@
             >
             <button id="toggle-key-vis" type="button" class="btn-ghost-inline" aria-label="显示或隐藏密钥">显示</button>
           </div>
-          <p class="field-hint">支持平台管理员（gw-admin-key）或租户管理员（gw-tenant-admin-key），通过 HttpOnly 会话 Cookie 鉴权。</p>
+          <p class="field-hint">支持平台管理员（gw-admin-key）或租户管理员 Key，通过 HttpOnly 会话 Cookie 鉴权。</p>
         </div>
 
         <button id="login-btn" type="submit" class="btn btn-primary btn-block">登录控制台</button>
@@ -50,7 +50,6 @@
           <div class="brand-mark brand-mark-sm" aria-hidden="true">GW</div>
           <div class="brand-meta">
             <div class="brand-name">LLM Gateway</div>
-            <div class="brand-version">Control Plane</div>
           </div>
         </div>
         <button id="sidebar-close-btn" type="button" class="btn-icon mobile-only" aria-label="关闭菜单">✕</button>
@@ -74,13 +73,13 @@
       <header class="topbar">
         <div class="topbar-left">
           <button id="mobile-menu-btn" type="button" class="btn btn-secondary btn-sm mobile-only" aria-label="打开导航菜单">菜单</button>
-          <div class="topbar-titles">
+          <div class="page-heading">
+            <span id="page-parent" class="page-parent hidden"></span>
+            <span id="page-sep" class="page-sep hidden">/</span>
             <h2 id="page-title" class="page-title">概览</h2>
-            <p id="page-subtitle" class="page-subtitle"></p>
           </div>
         </div>
         <div class="topbar-actions">
-          <span id="snapshot-indicator" class="snapshot-meta">Snapshot: -</span>
           <button id="refresh-btn" type="button" class="btn btn-secondary btn-sm">刷新</button>
           <div id="topbar-primary-slot" class="topbar-primary-slot"></div>
         </div>
