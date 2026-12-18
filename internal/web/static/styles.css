@@ -41,7 +41,7 @@ body {
   font-family: var(--font-sans);
   font-size: 14px;
   line-height: 1.5;
-  overflow-x: hidden;
+  overflow-x: clip;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -335,16 +335,22 @@ textarea.code-editor {
 }
 
 .sidebar {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  height: 100dvh;
   width: 260px;
   flex-shrink: 0;
   background-color: var(--surface);
   border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
+  overflow: hidden;
   padding: 22px 16px 18px;
 }
 
 .sidebar-header {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -368,8 +374,10 @@ textarea.code-editor {
 }
 
 .nav-groups {
-  flex: 1;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
+  padding-right: 2px;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -500,6 +508,7 @@ textarea.code-editor {
 }
 
 .sidebar-footer {
+  flex-shrink: 0;
   border-top: 1px solid var(--border);
   padding-top: 14px;
   margin-top: 14px;
@@ -1500,6 +1509,7 @@ tbody tr.clickable-row {
     top: 0;
     left: 0;
     bottom: 0;
+    height: 100dvh;
     z-index: 50;
     transform: translateX(-100%);
     transition: transform 0.2s ease;
