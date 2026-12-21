@@ -143,19 +143,27 @@ export GATEWAY_MASTER_KEY="$(openssl rand -hex 32)"
 docker compose -f deploy/docker-compose.yaml up --build
 ```
 
+### 生产配置体系（2+1 分离）
+
+覆盖优先级严格遵循：**CLI Flag > 环境变量 > `server.yaml` > 内置默认值**。
+
+- **[`configs/server.example.yaml`](configs/server.example.yaml)**（`-server-config`）：进程与基础设施配置（监听地址、TLS、优雅停机、PostgreSQL 连接池上限、Redis URL/密码/DB/TLS、上游超时与内网 CIDR 白名单、`bwrap` 沙箱配额、遥测保留时长）。
+- **[`configs/gateway.example.yaml`](configs/gateway.example.yaml)**（`-config`）：业务治理配置（全局模型目录、Pipeline 编排、租户、分组与 API Keys，支持 `SIGHUP` 热重载）。
+- **[`.env.example`](.env.example)**：所有敏感凭证与环境变量模板（`GATEWAY_MASTER_KEY`、`GATEWAY_PG_DSN`、`GATEWAY_REDIS_URL` 等）。
+
 ### Kubernetes 与生产启动参数
 
-K8s 生产清单位于 [`deploy/k8s/`](deploy/k8s/)。生产启动建议开启 `-prod`、`-worker-sandbox=bwrap` 与 `-bundle-verify-pubkey`：
+K8s 生产清单位于 [`deploy/k8s/`](deploy/k8s/)。生产启动建议加载独立 `server.yaml` 并开启 `-prod`、`-worker-sandbox=bwrap` 与 `-bundle-verify-pubkey`：
 
 ```bash
 export GATEWAY_MASTER_KEY="<64位hex主密钥>"
+export GATEWAY_PG_DSN="postgres://llmgw:<PASS>@pg:5432/llmgw?sslmode=require"
+export GATEWAY_REDIS_URL="rediss://:<PASS>@redis:6380/0"
 ./bin/gateway \
+  -server-config /etc/llmgw/server.yaml \
+  -config /etc/llmgw/gateway.yaml \
   -prod \
   -mock-upstream=false \
-  -addr 0.0.0.0:8080 \
-  -config /etc/llmgw/config.yaml \
-  -pg-dsn "$GATEWAY_PG_DSN" \
-  -redis-addr "$GATEWAY_REDIS_ADDR" \
   -worker-sandbox=bwrap \
   -bundle-verify-pubkey=@/etc/llmgw/bundle-signing.pub \
   -trust-proxy=true

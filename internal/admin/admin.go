@@ -74,6 +74,10 @@ type Handler struct {
 	trustProxyProto   bool
 	forceSecureCookie bool
 	maxSessions       int
+	loginRateLimit    int
+	apiRateLimit      int
+	sessionTTL        time.Duration
+	maxSelfKeys       int
 
 	patchMu         sync.Mutex
 	mu              sync.Mutex
@@ -109,6 +113,10 @@ func NewHandler(
 		mode:            "all",
 		startedAt:       time.Now().UTC(),
 		maxSessions:     defaultMaxSessions,
+		loginRateLimit:  loginRateLimitPerMin,
+		apiRateLimit:    120,
+		sessionTTL:      1 * time.Hour,
+		maxSelfKeys:     maxSelfActiveKeys,
 		activeCfg:       initialCfg,
 		rateWindow:      make(map[string]*rateBucket),
 		loginRateWindow: make(map[string]*rateBucket),
@@ -144,6 +152,27 @@ func (h *Handler) SetMaxSessions(n int) {
 	h.mu.Lock()
 	if n > 0 {
 		h.maxSessions = n
+	}
+	h.mu.Unlock()
+}
+
+// SetLimits configures control plane rate limits, session capacity/TTL, and caller self-service key cap.
+func (h *Handler) SetLimits(loginPerMin, apiPerMin, maxSessions int, sessionTTL time.Duration, maxSelfKeys int) {
+	h.mu.Lock()
+	if loginPerMin > 0 {
+		h.loginRateLimit = loginPerMin
+	}
+	if apiPerMin > 0 {
+		h.apiRateLimit = apiPerMin
+	}
+	if maxSessions > 0 {
+		h.maxSessions = maxSessions
+	}
+	if sessionTTL > 0 {
+		h.sessionTTL = sessionTTL
+	}
+	if maxSelfKeys > 0 {
+		h.maxSelfKeys = maxSelfKeys
 	}
 	h.mu.Unlock()
 }
@@ -492,7 +521,11 @@ func (h *Handler) allowLoginRate(ip string) bool {
 		h.loginRateWindow[ip] = &rateBucket{windowStart: now, count: 1}
 		return true
 	}
-	if b.count >= loginRateLimitPerMin {
+	limit := h.loginRateLimit
+	if limit <= 0 {
+		limit = loginRateLimitPerMin
+	}
+	if b.count >= limit {
 		return false
 	}
 	b.count++
@@ -556,14 +589,17 @@ func (h *Handler) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().UTC()
+	h.mu.Lock()
+	ttl := h.sessionTTL
+	if ttl <= 0 {
+		ttl = 1 * time.Hour
+	}
 	sess := &adminSession{
 		ID:        sid,
 		CSRFToken: csrf,
 		Identity:  id.Clone(),
-		ExpiresAt: now.Add(1 * time.Hour),
+		ExpiresAt: now.Add(ttl),
 	}
-
-	h.mu.Lock()
 	for k, existing := range h.sessions {
 		if now.After(existing.ExpiresAt) {
 			delete(h.sessions, k)
@@ -599,7 +635,7 @@ func (h *Handler) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		Name:     cookieName,
 		Value:    sid,
 		Path:     "/",
-		MaxAge:   3600,
+		MaxAge:   int(ttl.Seconds()),
 		HttpOnly: true,
 		Secure:   isSecure,
 		SameSite: http.SameSiteStrictMode,
@@ -674,7 +710,11 @@ func (h *Handler) allowRate(keyID string) bool {
 		h.rateWindow[keyID] = &rateBucket{windowStart: now, count: 1}
 		return true
 	}
-	if b.count >= 120 {
+	limit := h.apiRateLimit
+	if limit <= 0 {
+		limit = 120
+	}
+	if b.count >= limit {
 		return false
 	}
 	b.count++

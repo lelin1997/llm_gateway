@@ -1,0 +1,73 @@
+# LLM Gateway 进程与基础设施配置模板（通过 -server-config 或 GATEWAY_SERVER_CONFIG 加载）
+# 覆盖优先级：CLI Flag > 环境变量 > 本文件 > 内置默认值
+
+server:
+  addr: "0.0.0.0:8080"
+  mode: "all" # all | data | control
+  replica_id: "" # 留空则自动取 hostname-1（K8s 下可用 POD_NAME 注入）
+  gateway_config: "configs/gateway.example.yaml"
+  mock_upstream: false
+  shutdown_timeout: "30s" # 与 K8s terminationGracePeriodSeconds 对齐，避免切断长 SSE 流
+  # 原生 HTTPS 监听（留空则走明文 HTTP，由反向代理/Ingress 终止 TLS）
+  tls_cert_file: ""
+  tls_key_file: ""
+  trust_proxy: false # 仅在受信任的反向代理后设为 true
+  secure_cookie: true
+  enable_debug_endpoints: false # 生产务必关闭；开启后也仅限 loopback 地址生效
+
+storage:
+  postgres:
+    # 推荐通过环境变量 GATEWAY_PG_DSN 注入，切勿把真实密码提交到 Git
+    dsn: "" # 例如 postgres://llmgw:REPLACE_PASSWORD@127.0.0.1:5432/llmgw?sslmode=require
+    ledger_max_conns: 25
+    replica_max_conns: 16
+    telemetry_max_conns: 6
+    rollout_max_conns: 4
+
+  redis:
+    # 推荐通过环境变量 GATEWAY_REDIS_URL 注入（支持 redis:// 与 rediss:// ACL/密码/DB/TLS）
+    url: "" # 例如 rediss://:REPLACE_PASSWORD@redis.example.com:6380/0
+    addr: "" # 备选：裸 host:port（如 127.0.0.1:6379）
+    username: ""
+    password: ""
+    db: 0
+    prefix: "llmgw"
+    tls: false
+
+  local:
+    ledger_path: "var/attempt-ledger.jsonl"
+    bundles_dir: "var/bundles"
+
+transport:
+  connect_timeout: "5s"
+  ttfb_timeout: "60s" # 推理/慢思考模型可调大至 90s~120s
+  idle_timeout: "60s"
+  max_response_bytes: 16777216 # 16 MiB
+  # 限制 allow_private=true 端点仅允许访问指定内网网段（留空表示不额外收窄）
+  allowed_private_cidrs: [] # 例如 ["10.20.0.0/16", "192.168.100.0/24"]
+
+security:
+  prod: true # 开启后强制要求环境变量 GATEWAY_MASTER_KEY（32 字节 hex/base64）
+  bundle_verify_pubkey: "" # 例如 "@/etc/llmgw/bundle-signing.pub" 或逗号分隔多个 hex/base64 公钥
+  login_rate_limit_per_min: 10
+  api_rate_limit_per_min: 120
+  max_sessions: 1024
+  session_ttl: "1h"
+  max_self_keys: 10
+
+worker_sandbox:
+  mode: "auto" # none | auto | bwrap（Linux 生产强烈建议设为 bwrap）
+  bwrap_path: ""
+  prlimit_path: ""
+  max_open_files: 256
+  max_processes: 64
+  max_file_size_bytes: 67108864 # 64 MiB
+  max_address_space_bytes: 0 # 0 表示不设 RLIMIT_AS（避免影响 Go 虚拟堆保留）
+
+telemetry:
+  batch_size: 256
+  retention: "24h"
+
+sync:
+  reconcile_interval: "2s"
+  rollout_interval: "2s"

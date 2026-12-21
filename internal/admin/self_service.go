@@ -295,6 +295,10 @@ func (h *Handler) handleSelfKeys(w http.ResponseWriter, r *http.Request, id core
 	}
 	h.mu.Lock()
 	owned, _ := h.ownedKeysLocked(id)
+	maxKeys := h.maxSelfKeys
+	if maxKeys <= 0 {
+		maxKeys = maxSelfActiveKeys
+	}
 	h.mu.Unlock()
 
 	type selfKeyView struct {
@@ -327,7 +331,7 @@ func (h *Handler) handleSelfKeys(w http.ResponseWriter, r *http.Request, id core
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	writeJSON(w, http.StatusOK, map[string]any{
 		"api_keys":        out,
-		"max_active_keys": maxSelfActiveKeys,
+		"max_active_keys": maxKeys,
 	})
 }
 
@@ -370,9 +374,13 @@ func (h *Handler) handleSelfKeyCreate(w http.ResponseWriter, r *http.Request, id
 			activeCount++
 		}
 	}
-	if activeCount >= maxSelfActiveKeys {
+	maxKeys := h.maxSelfKeys
+	if maxKeys <= 0 {
+		maxKeys = maxSelfActiveKeys
+	}
+	if activeCount >= maxKeys {
 		h.mu.Unlock()
-		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), fmt.Sprintf("active self-service API key limit (%d) reached; please revoke unused keys first", maxSelfActiveKeys))
+		writeJSONError(w, http.StatusBadRequest, string(core.CodeInvalidRequest), fmt.Sprintf("active self-service API key limit (%d) reached; please revoke unused keys first", maxKeys))
 		return
 	}
 	for _, k := range cfgCopy.APIKeys {

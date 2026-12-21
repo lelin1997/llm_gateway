@@ -42,6 +42,22 @@ func NewPGStore(ctx context.Context, dsn string) (*PGStore, error) {
 	return s, nil
 }
 
+// SetPoolLimits configures PostgreSQL connection pool bounds dynamically.
+func (p *PGStore) SetPoolLimits(maxOpen, maxIdle int) {
+	if p == nil || p.db == nil {
+		return
+	}
+	if maxOpen > 0 {
+		p.db.SetMaxOpenConns(maxOpen)
+		if maxIdle > maxOpen {
+			maxIdle = maxOpen
+		}
+	}
+	if maxIdle > 0 {
+		p.db.SetMaxIdleConns(maxIdle)
+	}
+}
+
 func (p *PGStore) StorageMode() string { return "postgres" }
 
 func (p *PGStore) Close() error {

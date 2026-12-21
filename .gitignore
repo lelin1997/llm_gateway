@@ -12,6 +12,7 @@ gateway
 # Local runtime & secrets
 .env
 .env.*
+!.env.example
 var/
 *.local.secret
 *.key

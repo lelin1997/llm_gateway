@@ -35,6 +35,22 @@ func NewPGLedger(ctx context.Context, dsn string) (*PGLedger, error) {
 	return &PGLedger{db: db}, nil
 }
 
+// SetPoolLimits configures PostgreSQL connection pool bounds dynamically.
+func (p *PGLedger) SetPoolLimits(maxOpen, maxIdle int) {
+	if p == nil || p.db == nil {
+		return
+	}
+	if maxOpen > 0 {
+		p.db.SetMaxOpenConns(maxOpen)
+		if maxIdle > maxOpen {
+			maxIdle = maxOpen
+		}
+	}
+	if maxIdle > 0 {
+		p.db.SetMaxIdleConns(maxIdle)
+	}
+}
+
 func (p *PGLedger) Close() error {
 	if p != nil && p.db != nil {
 		return p.db.Close()
